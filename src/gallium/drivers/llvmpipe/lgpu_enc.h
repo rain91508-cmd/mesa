@@ -28,6 +28,30 @@
 #define LGPU_RTWRITE_FUNCT3 0u
 #define LGPU_ZWRITE_FUNCT3 1u
 
+/* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op). */
+#define LGPU_TEX_FUNCT5 0x03u
+#define LGPU_TEX_F3_SAMPLE 0u
+#define LGPU_TEX_F3_SAMPLE_LOD 1u
+#define LGPU_TEX_F3_SAMPLE_BIAS 2u
+#define LGPU_TEX_F3_GATHER 3u
+#define LGPU_TEX_F3_FETCH 4u
+#define LGPU_TEX_F3_LOAD 5u
+#define LGPU_TEX_F3_STORE 6u
+#define LGPU_TEX_F3_SIZE 7u
+#define LGPU_TEX_AUX_SIZE 0u
+#define LGPU_TEX_AUX_LEVELS 1u
+
+/* Descriptor sizes (D-ISA-13; isa/lgpu_isa.py IMG/SAMP_DESC_FIELDS). */
+#define LGPU_IMG_DESC_SIZE 32u
+#define LGPU_SAMP_DESC_SIZE 16u
+
+/* Param-block handle area qwords (FS; isa/lgpu_isa.py). */
+#define LGPU_PARAM_IMG_TABLE_BASE_QW 0u
+#define LGPU_PARAM_IMG_TABLE_BYTES_QW 1u
+#define LGPU_PARAM_SAMP_TABLE_BASE_QW 2u
+#define LGPU_PARAM_SAMP_TABLE_BYTES_QW 3u
+#define LGPU_PARAM_FIRST_HANDLE_QW 4u
+
 /* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */
 #define LGPU_CSR_LANEID 0x8C0u
 #define LGPU_CSR_PIX_X 0x8D0u

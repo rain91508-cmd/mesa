@@ -32,6 +32,27 @@
 typedef bool (*lp_lgpu_csr_read_fn)(void *opaque, unsigned lane,
                                     uint32_t csr, uint64_t *value);
 
+struct lp_lgpu_warp_state;
+
+/* Tex op descriptor handed to the shim's tex callback (S3). The run
+ * loop fills the masks from its locals at dispatch; group_base is the
+ * f-register group base (sample-class) or x-register destination
+ * (tex.size/tex.levels, funct3 == LGPU_TEX_F3_SIZE). */
+struct lp_lgpu_tex_op {
+   unsigned funct3;
+   unsigned aux;
+   unsigned group_base;
+   unsigned rs1;
+   unsigned rs2;
+   unsigned rd;
+   uint32_t active;
+   uint32_t dead;
+   uint32_t exited;
+};
+
+typedef bool (*lp_lgpu_tex_fn)(void *opaque, struct lp_lgpu_warp_state *w,
+                               const struct lp_lgpu_tex_op *op);
+
 struct lp_lgpu_warp_state {
    /* Register files, lane-major. f[] holds raw bit patterns; 32-bit
     * float values are NaN-boxed in the low half (FLEN=64 semantics). */
@@ -39,6 +60,18 @@ struct lp_lgpu_warp_state {
    uint64_t f[LP_LGPU_WARP_WIDTH][32];
 
    uint32_t initial_mask;          /**< lanes active at warp launch */
+   uint32_t initial_dead;          /**< lanes born dead (helpers): they
+                                    * execute data flow but have no side
+                                    * effects; seeded into dead at start */
+
+   /* Tex channel (S3): callback + resident descriptor tables the
+    * callback validates handles against. */
+   lp_lgpu_tex_fn tex_op;
+   void *tex_opaque;
+   const uint8_t *tex_img_table;
+   uint32_t tex_img_table_bytes;
+   const uint8_t *tex_samp_table;
+   uint32_t tex_samp_table_bytes;
    lp_lgpu_csr_read_fn csr_read;
    void *csr_opaque;
 

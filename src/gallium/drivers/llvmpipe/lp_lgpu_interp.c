@@ -242,7 +242,7 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
    const uint32_t prog_bytes = prog_words * 4;
    uint32_t active = w->initial_mask;
    uint32_t exited = 0;
-   uint32_t dead = 0;
+   uint32_t dead = w->initial_dead;
    uint32_t pc = 0;
    uint32_t pending_recon = RECON_NONE;
    struct mask_frame stack[MASK_STACK_MAX];
@@ -858,6 +858,26 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
                }
                w->f[l][rd] = box_f32(v);
             }
+            break;
+         }
+         if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
+            /* tex group (S3): funct7 = (aux<<5)|0x03. tex.store is
+             * dispatched like the rest; the callback declines it
+             * (returns false), which faults the warp. */
+            if (!w->tex_op)
+               FAULT();
+            struct lp_lgpu_tex_op op;
+            op.funct3 = f3;
+            op.aux = f7 >> 5;
+            op.group_base = rd;
+            op.rs1 = rs1;
+            op.rs2 = rs2;
+            op.rd = rd;
+            op.active = active;
+            op.dead = dead;
+            op.exited = exited;
+            if (!w->tex_op(w->tex_opaque, w, &op))
+               FAULT();
             break;
          }
          if (f7 != GFXIO_FUNCT7)

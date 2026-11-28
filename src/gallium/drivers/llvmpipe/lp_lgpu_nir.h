@@ -23,6 +23,20 @@
 
 struct nir_shader;
 
+/* S3 tex: one resident-table slot per distinct bindless handle the
+ * translated program can reference. A slot names a descriptor inside
+ * a constant buffer of the draw's lp_jit_resources: the FS shim
+ * resolves it per draw (constants[cbuf_idx] base + offset) into an
+ * lp_image_descriptor / lp_sampler_descriptor and builds the LGPU
+ * resident tables from the state found there. */
+#define LP_LGPU_MAX_TEX_SLOTS 32
+
+struct lp_lgpu_tex_slot {
+   uint8_t cbuf_idx;
+   uint32_t offset;
+   bool is_image;
+};
+
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
@@ -33,6 +47,13 @@ struct lp_lgpu_program {
    unsigned nr_output_slots;
    /** VS: number of input slots (driver_location space) read. */
    unsigned nr_input_slots;
+   /* S3: texture sampling. tex_slots are discovered by the
+    * translator from the tex instructions' bindless handle chains
+    * (see lp_lgpu_nir.c); param-block qword 4 + slot holds the slot's
+    * LGPU handle at run time. */
+   bool uses_textures;
+   unsigned nr_tex_slots;
+   struct lp_lgpu_tex_slot tex_slots[LP_LGPU_MAX_TEX_SLOTS];
 };
 
 /* True when LGPU_DEBUG is set in the environment (read once, cached). */
