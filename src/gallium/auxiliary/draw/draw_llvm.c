@@ -27,6 +27,21 @@
 
 #include "draw_llvm.h"
 
+/* LGPU sim hooks (drivers/llvmpipe/lp_lgpu.c, lp_lgpu_vs.c).
+ * Declared locally: libgallium cannot include llvmpipe headers. */
+extern bool lp_lgpu_sim_enabled(void);
+extern bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
+extern bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
+                                const struct lp_jit_resources *resources,
+                                struct vertex_header *io,
+                                const struct draw_vertex_buffer *vbuffers,
+                                unsigned count, unsigned start, unsigned stride,
+                                struct pipe_vertex_buffer *vertex_buffers,
+                                unsigned instance_id, unsigned vertex_id_offset,
+                                unsigned start_instance,
+                                const unsigned *fetch_elts,
+                                unsigned draw_id, unsigned view_id);
+
 #include "draw_context.h"
 #include "draw_vs.h"
 #include "draw_gs.h"
@@ -562,6 +577,9 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
 
    variant->jit_func = (draw_jit_vert_func)
          gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
+
+   if (lp_lgpu_sim_enabled() && lp_lgpu_vs_variant_supported(&variant->key))
+      variant->jit_func = lp_lgpu_vs_jit_func;
 
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,

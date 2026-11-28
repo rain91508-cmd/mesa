@@ -34,9 +34,16 @@
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
 #include "draw/draw_pt.h"
+
 #include "draw/draw_prim_assembler.h"
 #include "draw/draw_vs.h"
 #include "draw/draw_llvm.h"
+
+/* LGPU sim hooks (drivers/llvmpipe/lp_lgpu.c, lp_lgpu_vs.c).
+ * Declared locally: libgallium cannot include llvmpipe headers. */
+extern bool lp_lgpu_sim_enabled(void);
+extern void lp_lgpu_vs_prepare(struct draw_context *draw,
+                               const struct draw_llvm_variant_key *key);
 #include "gallivm/lp_bld_init.h"
 #include "gallivm/lp_bld_debug.h"
 
@@ -377,6 +384,8 @@ llvm_pipeline_generic(struct draw_pt_middle_end *middle,
          elts = fetch_info->elts;
       }
       /* Run vertex fetch shader */
+      if (lp_lgpu_sim_enabled())
+         lp_lgpu_vs_prepare(draw, &fpme->current_variant->key);
       clipped = fpme->current_variant->jit_func(&fpme->llvm->vs_jit_context,
                                                 &fpme->llvm->jit_resources[MESA_SHADER_VERTEX],
                                                 llvm_vert_info.verts,
@@ -391,6 +400,7 @@ llvm_pipeline_generic(struct draw_pt_middle_end *middle,
                                                 elts,
                                                 draw->pt.user.drawid,
                                                 draw->pt.user.viewid);
+
 
       /* Finished with fetch and vs */
       fetch_info = NULL;

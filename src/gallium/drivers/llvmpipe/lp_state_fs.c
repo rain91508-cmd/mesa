@@ -95,6 +95,7 @@
 #include "lp_bld_depth.h"
 #include "lp_bld_interp.h"
 #include "lp_context.h"
+#include "lp_lgpu.h"
 #include "lp_debug.h"
 #include "lp_perf.h"
 #include "lp_setup.h"
@@ -4055,6 +4056,12 @@ generate_variant(struct llvmpipe_context *lp,
    } else if (!variant->jit_function[RAST_WHOLE]) {
       variant->jit_function[RAST_WHOLE] = (lp_jit_frag_func)
          variant->jit_function[RAST_EDGE_TEST];
+   }
+
+   if (lp_lgpu_sim_enabled() &&
+       lp_lgpu_fs_variant_supported(&variant->key)) {
+      variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
+      variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
    }
 
    if (linear_pipeline) {

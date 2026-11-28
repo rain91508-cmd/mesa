@@ -32,6 +32,7 @@
 #include "draw/draw_vertex.h"
 #include "draw/draw_private.h"
 #include "lp_context.h"
+#include "lp_lgpu.h"
 #include "lp_screen.h"
 #include "lp_setup.h"
 #include "lp_state.h"
@@ -242,7 +243,8 @@ check_linear_rasterizer(struct llvmpipe_context *lp)
    const bool permit_linear = (!lp->framebuffer.zsbuf.texture &&
                                valid_cb_format &&
                                single_vp &&
-                               lp_setup_linear_rasterizer_supported());
+                               lp_setup_linear_rasterizer_supported() &&
+                               !lp_lgpu_sim_enabled());
 
    /* Tell draw that we're happy doing our own x/y clipping.
     */
