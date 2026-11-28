@@ -44,6 +44,7 @@
 #include "lp_query.h"
 #include "lp_rast.h"
 #include "lp_rast_priv.h"
+#include "lp_lgpu.h"
 #include "gallivm/lp_bld_format.h"
 #include "gallivm/lp_bld_debug.h"
 #include "lp_scene.h"
@@ -369,6 +370,8 @@ lp_rast_shade_tile(struct lp_rasterizer_task *task,
          lp_rast_task_init_thread_data(&task->thread_data, inputs);
 
          /* run shader on 4x4 block */
+         if (variant->lgpu_prog)
+            lp_lgpu_fs_prepare(variant->lgpu_prog);
          BEGIN_JIT_CALL(state, task);
          variant->jit_function[RAST_WHOLE](&state->jit_context,
                                            &state->jit_resources,
@@ -477,6 +480,8 @@ lp_rast_shade_quads_mask_sample(struct lp_rasterizer_task *task,
       lp_rast_task_init_thread_data(&task->thread_data, inputs);
 
       /* run shader on 4x4 block */
+      if (variant->lgpu_prog)
+         lp_lgpu_fs_prepare(variant->lgpu_prog);
       BEGIN_JIT_CALL(state, task);
       variant->jit_function[RAST_EDGE_TEST](&state->jit_context,
                                             &state->jit_resources,

@@ -51,6 +51,24 @@ struct lp_lgpu_warp_state {
    float depth_value[LP_LGPU_WARP_WIDTH];
    uint32_t depth_written;                    /**< per-lane bitmask */
 
+   /* Interp channel (S2): coefficient triples per flat FS input
+    * channel (attr = input_slot*4 + component, position slot
+    * excluded — see isa/lgpu_isa.py enc_interp), plus the
+    * perspective w plane triple (position slot channel 3) and the
+    * per-lane pixel coordinates the plane evaluation needs. The
+    * interpreter evaluates interp with exactly llvmpipe's native
+    * float sequence (lp_bld_interp.c): a = fmaf(dadx, x, a0) then
+    * fmaf(dady, y, a); for perspective modes additionally
+    * w = fmaf(dwdx, x, w0), fmaf(dwdy, y, w) and a *= 1.0f/w with
+    * the divide exact (lp_build_rcp is an IEEE fdiv). */
+   const float *interp_a0;
+   const float *interp_dadx;
+   const float *interp_dady;
+   unsigned interp_channels;
+   float interp_w_a0, interp_w_dadx, interp_w_dady;
+   uint32_t interp_pix_x[LP_LGPU_WARP_WIDTH];
+   uint32_t interp_pix_y[LP_LGPU_WARP_WIDTH];
+
    /* Fault reporting (lp_lgpu_warp_run return != 0). */
    uint32_t fault_pc;
    uint32_t fault_word;
@@ -62,3 +80,4 @@ int lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
                      const uint32_t *prog, unsigned prog_words);
 
 #endif
+

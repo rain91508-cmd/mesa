@@ -31,6 +31,11 @@ bool lp_lgpu_sim_enabled(void);
 /* Fragment side (lp_lgpu_fs.c). */
 bool lp_lgpu_fs_variant_supported(const struct lp_fragment_shader_variant_key *key);
 
+/* Rasterizer call-site hook: hands the current variant's translated
+ * program (struct lp_lgpu_program, lp_lgpu_nir.h) to the FS shim on
+ * the rasterizer thread, immediately before the JIT pointer runs. */
+void lp_lgpu_fs_prepare(const void *prog);
+
 void lp_lgpu_frag_func(const struct lp_jit_context *context,
                        const struct lp_jit_resources *res,
                        uint32_t x, uint32_t y, uint32_t facing,
@@ -52,7 +57,8 @@ bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
  * context carries no vertex-element layout, so the shim's layout is
  * stashed here (thread-local) immediately before jit_func runs. */
 void lp_lgpu_vs_prepare(struct draw_context *draw,
-                        const struct draw_llvm_variant_key *key);
+                        const struct draw_llvm_variant_key *key,
+                        const void *prog);
 
 bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                          const struct lp_jit_resources *resources,

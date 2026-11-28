@@ -109,6 +109,8 @@ shade_quads(struct lp_rasterizer_task *task,
    /* run shader on 4x4 block */
    BEGIN_JIT_CALL(state, task);
    const unsigned fn_index = mask == 0xffff ? RAST_WHOLE : RAST_EDGE_TEST;
+   if (variant->lgpu_prog)
+      lp_lgpu_fs_prepare(variant->lgpu_prog);
    variant->jit_function[fn_index](&state->jit_context,
                                    &state->jit_resources,
                                    x, y,

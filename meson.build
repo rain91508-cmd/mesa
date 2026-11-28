@@ -1973,6 +1973,10 @@ if with_clc
 endif
 if draw_with_llvm
   llvm_modules += 'native'
+  # LGPU sim (S2): the llvmpipe LGPU backend emits RISC-V objects
+  # in-process (lp_lgpu_nir.c), so the RISC-V target must be linked
+  # alongside the native one.
+  llvm_modules += ['riscvcodegen', 'riscvdesc', 'riscvinfo', 'riscvasmparser']
   # lto is needded with LLVM>=15, but we don't know what LLVM verrsion we are using yet
   llvm_optional_modules += ['lto']
   if host_machine.system() == 'darwin'

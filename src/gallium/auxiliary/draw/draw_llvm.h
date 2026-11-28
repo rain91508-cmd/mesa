@@ -382,6 +382,10 @@ struct draw_llvm_variant
    char *function_name;
    draw_jit_vert_func jit_func;
 
+   /* LGPU sim (S2): translated Xlgpu program for this variant
+    * (struct lp_lgpu_program in drivers/llvmpipe), or NULL. */
+   void *lgpu_prog;
+
    struct llvm_vertex_shader *shader;
 
    /* key is variable-sized, must be last */

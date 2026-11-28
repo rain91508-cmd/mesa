@@ -96,6 +96,7 @@
 #include "lp_bld_interp.h"
 #include "lp_context.h"
 #include "lp_lgpu.h"
+#include "lp_lgpu_nir.h"
 #include "lp_debug.h"
 #include "lp_perf.h"
 #include "lp_setup.h"
@@ -3851,6 +3852,11 @@ generate_variant(struct llvmpipe_context *lp,
 
    memcpy(&variant->key, key, shader->variant_key_size);
 
+   if (getenv("LGPU_DUMP_NIR") && nir) {
+      fprintf(stderr, "=== LGPU_DUMP_NIR FS ===\n");
+      nir_print_shader(nir, stderr);
+   }
+
    struct llvmpipe_screen *screen = llvmpipe_screen(lp->pipe.screen);
    struct lp_cached_code cached = { 0 };
    unsigned char ir_blake3_cache_key[BLAKE3_KEY_LEN];
@@ -4060,8 +4066,20 @@ generate_variant(struct llvmpipe_context *lp,
 
    if (lp_lgpu_sim_enabled() &&
        lp_lgpu_fs_variant_supported(&variant->key)) {
-      variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
-      variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
+      /* S2: install the sim shim only when the real shader's NIR
+       * translated to an Xlgpu program; otherwise the variant keeps
+       * the native JIT (clean per-variant fallback). Centroid /
+       * at-sample evaluation differs from the native path only when
+       * coverage_samples > 1, so require the single-sample config. */
+      struct lp_lgpu_program *prog = NULL;
+      if (key->coverage_samples == 1)
+         prog = lp_lgpu_translate_nir(shader->base.ir.nir,
+                                      MESA_SHADER_FRAGMENT);
+      if (prog) {
+         variant->lgpu_prog = prog;
+         variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
+         variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
+      }
    }
 
    if (linear_pipeline) {
@@ -4228,6 +4246,8 @@ fs_destroy_cb(struct util_shader_variant *base)
                    variant->shader->variants.count, variant->nr_instrs);
    }
 
+   if (variant->lgpu_prog)
+      lp_lgpu_program_destroy(variant->lgpu_prog);
    gallivm_destroy(variant->gallivm);
    lp_fs_reference(NULL, &variant->shader, NULL);
    FREE(variant);

@@ -31,6 +31,7 @@
  * Declared locally: libgallium cannot include llvmpipe headers. */
 extern bool lp_lgpu_sim_enabled(void);
 extern bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
+extern void *lp_lgpu_translate_nir(void *nir, unsigned stage);
 extern bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                                 const struct lp_jit_resources *resources,
                                 struct vertex_header *io,
@@ -538,6 +539,7 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
       return NULL;
 
    variant->shader = shader;
+   variant->lgpu_prog = NULL; /* variant is not zero-initialized */
    memcpy(&variant->key, key, shader->variant_key_size);
 
    snprintf(module_name, sizeof(module_name), "draw_llvm_vs_variant%u",
@@ -568,6 +570,12 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
       draw_llvm_dump_variant_key(&variant->key);
    }
 
+   if (getenv("LGPU_DUMP_NIR") &&
+       llvm->draw->vs.vertex_shader->state.type == PIPE_SHADER_IR_NIR) {
+      fprintf(stderr, "=== LGPU_DUMP_NIR VS ===\n");
+      nir_print_shader(llvm->draw->vs.vertex_shader->state.ir.nir, stderr);
+   }
+
    variant->vertex_header_type = lp_build_create_jit_vertex_header_type(variant->gallivm, num_inputs);
    variant->vertex_header_ptr_type = LLVMPointerType(variant->vertex_header_type, 0);
 
@@ -578,8 +586,19 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
    variant->jit_func = (draw_jit_vert_func)
          gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
 
-   if (lp_lgpu_sim_enabled() && lp_lgpu_vs_variant_supported(&variant->key))
-      variant->jit_func = lp_lgpu_vs_jit_func;
+   if (lp_lgpu_sim_enabled() && lp_lgpu_vs_variant_supported(&variant->key)) {
+      /* S2: install the sim shim only when the real shader's NIR
+       * translated; otherwise keep the native JIT for this variant. */
+      void *prog = NULL;
+      if (llvm->draw->vs.vertex_shader->state.type == PIPE_SHADER_IR_NIR)
+         prog = lp_lgpu_translate_nir(
+            llvm->draw->vs.vertex_shader->state.ir.nir,
+            0 /* MESA_SHADER_VERTEX */);
+      if (prog) {
+         variant->lgpu_prog = prog;
+         variant->jit_func = lp_lgpu_vs_jit_func;
+      }
+   }
 
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
@@ -2295,6 +2314,10 @@ draw_llvm_destroy_variant(struct draw_llvm_variant *variant)
       debug_printf("Deleting VS variant\n");
 
    gallivm_destroy(variant->gallivm);
+   if (variant->lgpu_prog) {
+      extern void lp_lgpu_program_destroy(void *prog);
+      lp_lgpu_program_destroy(variant->lgpu_prog);
+   }
    FREE(variant->function_name);
    FREE(variant);
 }

@@ -1,23 +1,31 @@
 /*
- * lp_lgpu_interp.c — LGPU Xlgpu warp interpreter (Mesa LGPU sim, S1).
- * See lp_lgpu_interp.h for the execution model. Encodings of the Xlgpu
- * custom instructions match isa/lgpu_isa.py in the LGPU repo exactly.
+ * lp_lgpu_interp.c — LGPU Xlgpu warp interpreter (Mesa LGPU sim,
+ * S1 + S2). See lp_lgpu_interp.h for the execution model. Encodings
+ * of the Xlgpu custom instructions match isa/lgpu_isa.py in the LGPU
+ * repo exactly (via the generated lgpu_enc.h). S2 adds the full F/D
+ * arithmetic set (OP-FP + the fmadd family) and the interp
+ * instruction, covering what the NIR translator's RISC-V output uses.
  */
 
 #include "lp_lgpu_interp.h"
 
+#include <math.h>
 #include <string.h>
 
-/* Xlgpu encodings (lgpu_isa.py): custom-0 = 0x0B, custom-1 = 0x2B. */
-#define OP_CUSTOM0 0x0Bu
-#define OP_CUSTOM1 0x2Bu
-#define SETRECON_FUNCT7 0x00u
-#define MASKCTL_FUNCT7 0x03u
-#define KILL_FUNCT3 0u
-#define ENDPGM_FUNCT3 1u
-#define GFXIO_FUNCT7 0x02u
-#define RTWRITE_FUNCT3 0u
-#define ZWRITE_FUNCT3 1u
+/* Xlgpu encodings come from lgpu_enc.h, generated from the LGPU
+ * repo's isa/lgpu_isa.py (the single source of truth). The S1 local
+ * names are kept as aliases of the generated constants. */
+#include "lgpu_enc.h"
+#define OP_CUSTOM0 LGPU_OP_CUSTOM0
+#define OP_CUSTOM1 LGPU_OP_CUSTOM1
+#define SETRECON_FUNCT7 LGPU_SETRECON_FUNCT7
+#define MASKCTL_FUNCT7 LGPU_MASKCTL_FUNCT7
+#define KILL_FUNCT3 LGPU_KILL_FUNCT3
+#define ENDPGM_FUNCT3 LGPU_ENDPGM_FUNCT3
+#define GFXIO_FUNCT7 LGPU_GFXIO_FUNCT7
+#define RTWRITE_FUNCT3 LGPU_RTWRITE_FUNCT3
+#define ZWRITE_FUNCT3 LGPU_ZWRITE_FUNCT3
+#define INTERP_FUNCT7 LGPU_INTERP_FUNCT7
 
 #define RECON_NONE 0xFFFFFFFFu
 #define MAX_WARP_STEPS 1000000u
@@ -69,6 +77,128 @@ store_mem(struct lp_lgpu_warp_state *w, uint64_t addr, uint64_t v,
           unsigned size)
 {
    memcpy(translate(w, addr), &v, size);
+}
+
+/* FP register helpers. f[] holds FLEN=64 values; 32-bit floats are
+ * NaN-boxed (upper bits all ones) per the RISC-V spec. */
+static float
+f32_of(uint64_t v)
+{
+   const uint32_t bits = (uint32_t)v;
+   float f;
+   memcpy(&f, &bits, 4);
+   return f;
+}
+
+static uint64_t
+box_f32(float f)
+{
+   uint32_t bits;
+   memcpy(&bits, &f, 4);
+   return 0xFFFFFFFF00000000ull | bits;
+}
+
+static double
+f64_of(uint64_t v)
+{
+   double d;
+   memcpy(&d, &v, 8);
+   return d;
+}
+
+static uint64_t
+bits_f64(double d)
+{
+   uint64_t bits;
+   memcpy(&bits, &d, 8);
+   return bits;
+}
+
+/* RISC-V fmin/fmax: a NaN operand yields the other operand (both NaN
+ * yields the canonical NaN); -0 orders below +0. */
+static float
+fmin_s(float a, float b)
+{
+   if (isnan(a) && isnan(b))
+      return f32_of(0x7FC00000u);
+   if (isnan(a))
+      return b;
+   if (isnan(b))
+      return a;
+   if (a == 0.0f && b == 0.0f)
+      return signbit(a) ? a : b; /* -0 wins */
+   return a < b ? a : b;
+}
+
+static float
+fmax_s(float a, float b)
+{
+   if (isnan(a) && isnan(b))
+      return f32_of(0x7FC00000u);
+   if (isnan(a))
+      return b;
+   if (isnan(b))
+      return a;
+   if (a == 0.0f && b == 0.0f)
+      return signbit(a) ? b : a; /* +0 wins */
+   return a > b ? a : b;
+}
+
+static double
+fmin_d(double a, double b)
+{
+   if (isnan(a) && isnan(b))
+      return f64_of(0x7FF8000000000000ull);
+   if (isnan(a))
+      return b;
+   if (isnan(b))
+      return a;
+   if (a == 0.0 && b == 0.0)
+      return signbit(a) ? a : b;
+   return a < b ? a : b;
+}
+
+static double
+fmax_d(double a, double b)
+{
+   if (isnan(a) && isnan(b))
+      return f64_of(0x7FF8000000000000ull);
+   if (isnan(a))
+      return b;
+   if (isnan(b))
+      return a;
+   if (a == 0.0 && b == 0.0)
+      return signbit(a) ? b : a;
+   return a > b ? a : b;
+}
+
+/* RISC-V arithmetic produces the canonical NaN for NaN results;
+ * x86 host ops propagate payloads instead. Canonicalize. */
+static float
+canon_s(float f)
+{
+   return isnan(f) ? f32_of(0x7FC00000u) : f;
+}
+
+static double
+canon_d(double d)
+{
+   return isnan(d) ? f64_of(0x7FF8000000000000ull) : d;
+}
+
+/* fcvt float -> integer with RISC-V saturation. rm: 0 = round to
+ * nearest even, 1 = truncate toward zero, 7 = dynamic (host mode,
+ * which is nearest-even here). Other fixed modes fault the caller. */
+static bool
+fcvt_ok_rm(unsigned rm)
+{
+   return rm == 0 || rm == 1 || rm == 7;
+}
+
+static double
+fcvt_round(double v, unsigned rm)
+{
+   return rm == 1 ? trunc(v) : nearbyint(v);
 }
 
 /* Arrival processing when the running side reaches a frame's
@@ -429,17 +559,218 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
          }
          break;
       }
-      case 0x53: { /* FP misc: FMV.W.X / FMV.X.W */
-         if (f7 == 0x70 && f3 == 0) { /* fmv.w.x */
-            for (unsigned l = 0; l < 32; l++)
-               if (active & (1u << l))
-                  w->f[l][rd] = 0xFFFFFFFF00000000ull | (uint32_t)w->x[l][rs1];
-         } else if (f7 == 0x78 && f3 == 0) { /* fmv.x.w */
-            for (unsigned l = 0; l < 32; l++)
-               if (active & (1u << l))
-                  w->x[l][rd] = (uint64_t)(int64_t)(int32_t)(uint32_t)w->f[l][rs1];
-         } else {
+      case 0x53: { /* OP-FP: F/D arithmetic, conversions, moves */
+         /* NOTE: S1 had the fmv funct7 pair swapped (it decoded 0x70
+          * as fmv.w.x); the RISC-V spec — and LLVM's output, checked
+          * against llvm-mc — is 0x70 = FMV.X.W, 0x78 = FMV.W.X. S1's
+          * shaders never used either form, so the swap was latent;
+          * S2's translated code uses both heavily. Fixed here. */
+         const unsigned rs2f = (insn >> 20) & 0x1F;
+         for (unsigned l = 0; l < 32; l++) {
+            if (!(active & (1u << l)))
+               continue;
+            const uint64_t fa = w->f[l][rs1], fb = w->f[l][rs2];
+            switch (f7) {
+            case 0x00: w->f[l][rd] = box_f32(canon_s(f32_of(fa) + f32_of(fb))); break;
+            case 0x01: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) + f64_of(fb))); break;
+            case 0x04: w->f[l][rd] = box_f32(canon_s(f32_of(fa) - f32_of(fb))); break;
+            case 0x05: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) - f64_of(fb))); break;
+            case 0x08: w->f[l][rd] = box_f32(canon_s(f32_of(fa) * f32_of(fb))); break;
+            case 0x09: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) * f64_of(fb))); break;
+            case 0x0C: w->f[l][rd] = box_f32(canon_s(f32_of(fa) / f32_of(fb))); break;
+            case 0x0D: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) / f64_of(fb))); break;
+            case 0x2C:
+               if (rs2f != 0) FAULT();
+               w->f[l][rd] = box_f32(canon_s(sqrtf(f32_of(fa))));
+               break;
+            case 0x2D:
+               if (rs2f != 1) FAULT();
+               w->f[l][rd] = bits_f64(canon_d(sqrt(f64_of(fa))));
+               break;
+            case 0x10: case 0x11: { /* fsgnj.s / fsgnj.d */
+               const bool dbl = f7 == 0x11;
+               const uint64_t mask = dbl ? 0x7FFFFFFFFFFFFFFFull
+                                         : 0x7FFFFFFFull;
+               const uint64_t sign = dbl ? 0x8000000000000000ull
+                                         : 0x80000000ull;
+               uint64_t r;
+               const uint64_t av = dbl ? fa : (uint32_t)fa;
+               const uint64_t bv = dbl ? fb : (uint32_t)fb;
+               switch (f3) {
+               case 0: r = (av & mask) | (bv & sign); break;
+               case 1: r = (av & mask) | (~bv & sign); break;
+               case 2: r = (av & mask) | ((av ^ bv) & sign); break;
+               default: FAULT();
+               }
+               w->f[l][rd] = dbl ? r : (0xFFFFFFFF00000000ull | r);
+               break;
+            }
+            case 0x14:
+               if (f3 == 0) w->f[l][rd] = box_f32(fmin_s(f32_of(fa), f32_of(fb)));
+               else if (f3 == 1) w->f[l][rd] = box_f32(fmax_s(f32_of(fa), f32_of(fb)));
+               else FAULT();
+               break;
+            case 0x15:
+               if (f3 == 0) w->f[l][rd] = bits_f64(fmin_d(f64_of(fa), f64_of(fb)));
+               else if (f3 == 1) w->f[l][rd] = bits_f64(fmax_d(f64_of(fa), f64_of(fb)));
+               else FAULT();
+               break;
+            case 0x20: /* fcvt.s.d */
+               if (rs2f != 1) FAULT();
+               w->f[l][rd] = box_f32(canon_s((float)f64_of(fa)));
+               break;
+            case 0x21: /* fcvt.d.s */
+               if (rs2f != 0) FAULT();
+               w->f[l][rd] = bits_f64(canon_d((double)f32_of(fa)));
+               break;
+            case 0x50: case 0x51: { /* feq/flt/fle .s (0x50) / .d (0x51) */
+               bool cond;
+               if (f7 == 0x50) {
+                  const float a = f32_of(fa), b = f32_of(fb);
+                  cond = f3 == 2 ? a == b : f3 == 1 ? a < b : a <= b;
+               } else {
+                  const double a = f64_of(fa), b = f64_of(fb);
+                  cond = f3 == 2 ? a == b : f3 == 1 ? a < b : a <= b;
+               }
+               if (f3 > 2) FAULT();
+               w->x[l][rd] = cond ? 1 : 0;
+               break;
+            }
+            case 0x60: case 0x61: { /* fcvt.{w,wu,l,lu}.s / .d */
+               if (!fcvt_ok_rm(f3)) FAULT();
+               const double v = fcvt_round(f7 == 0x60 ? (double)f32_of(fa)
+                                                      : f64_of(fa), f3);
+               switch (rs2f) {
+               case 0:
+                  w->x[l][rd] = (uint64_t)(int64_t)
+                     (isnan(v) ? 0 : v >= 2147483648.0 ? INT32_MAX
+                                   : v < -2147483648.0 ? INT32_MIN
+                                   : (int32_t)v);
+                  break;
+               case 1:
+                  w->x[l][rd] = (uint64_t)(int64_t)(int32_t)
+                     (isnan(v) ? 0u : v >= 4294967296.0 ? UINT32_MAX
+                                    : v <= -1.0 ? 0u : (uint32_t)v);
+                  break;
+               case 2:
+                  w->x[l][rd] = (uint64_t)
+                     (isnan(v) ? 0 : v >= 9223372036854775808.0 ? INT64_MAX
+                                   : v < -9223372036854775808.0 ? INT64_MIN
+                                   : (int64_t)v);
+                  break;
+               case 3:
+                  w->x[l][rd] =
+                     isnan(v) ? 0 : v >= 18446744073709551616.0 ? UINT64_MAX
+                                    : v <= -1.0 ? 0 : (uint64_t)v;
+                  break;
+               default: FAULT();
+               }
+               break;
+            }
+            case 0x68: case 0x69: { /* fcvt.s.{w,wu,l,lu} / fcvt.d.* */
+               const uint64_t xv = w->x[l][rs1];
+               if (f7 == 0x68) {
+                  /* Convert directly (a double intermediate would
+                   * double-round the 64-bit forms). */
+                  float v;
+                  switch (rs2f) {
+                  case 0: v = (float)(int32_t)xv; break;
+                  case 1: v = (float)(uint32_t)xv; break;
+                  case 2: v = (float)(int64_t)xv; break;
+                  case 3: v = (float)xv; break;
+                  default: FAULT();
+                  }
+                  w->f[l][rd] = box_f32(v);
+               } else {
+                  double v;
+                  switch (rs2f) {
+                  case 0: v = (double)(int32_t)xv; break;
+                  case 1: v = (double)(uint32_t)xv; break;
+                  case 2: v = (double)(int64_t)xv; break;
+                  case 3: v = (double)xv; break;
+                  default: FAULT();
+                  }
+                  w->f[l][rd] = bits_f64(v);
+               }
+               break;
+            }
+            case 0x70: /* fmv.x.w (f3=0) / fclass.s (f3=1) */
+               if (rs2f != 0) FAULT();
+               if (f3 == 0) {
+                  w->x[l][rd] = (uint64_t)(int64_t)(int32_t)(uint32_t)fa;
+               } else if (f3 == 1) {
+                  const float a = f32_of(fa);
+                  unsigned cls;
+                  if (isinf(a)) cls = signbit(a) ? 0x01 : 0x80;
+                  else if (isnan(a)) cls = (uint32_t)fa & 0x400000 ? 0x200 : 0x100;
+                  else if (a == 0.0f) cls = signbit(a) ? 0x08 : 0x10;
+                  else if (fpclassify(a) == FP_SUBNORMAL) cls = signbit(a) ? 0x04 : 0x20;
+                  else cls = signbit(a) ? 0x02 : 0x40;
+                  w->x[l][rd] = cls;
+               } else FAULT();
+               break;
+            case 0x71: /* fmv.x.d (f3=0) / fclass.d (f3=1) */
+               if (rs2f != 1) FAULT();
+               if (f3 == 0) {
+                  w->x[l][rd] = fa;
+               } else if (f3 == 1) {
+                  const double a = f64_of(fa);
+                  unsigned cls;
+                  if (isinf(a)) cls = signbit(a) ? 0x01 : 0x80;
+                  else if (isnan(a)) cls = fa & 0x8000000000000ull ? 0x200 : 0x100;
+                  else if (a == 0.0) cls = signbit(a) ? 0x08 : 0x10;
+                  else if (fpclassify(a) == FP_SUBNORMAL) cls = signbit(a) ? 0x04 : 0x20;
+                  else cls = signbit(a) ? 0x02 : 0x40;
+                  w->x[l][rd] = cls;
+               } else FAULT();
+               break;
+            case 0x78: /* fmv.w.x */
+               if (f3 != 0 || rs2f != 0) FAULT();
+               w->f[l][rd] = 0xFFFFFFFF00000000ull | (uint32_t)w->x[l][rs1];
+               break;
+            case 0x79: /* fmv.d.x */
+               if (f3 != 0 || rs2f != 1) FAULT();
+               w->f[l][rd] = w->x[l][rs1];
+               break;
+            default:
+               FAULT();
+            }
+         }
+         break;
+      }
+      case 0x43: case 0x47: case 0x4B: case 0x4F: { /* fmadd family */
+         const unsigned rs3 = (insn >> 27) & 0x1F;
+         const unsigned fmt = (insn >> 25) & 0x3;
+         if (fmt > 1)
             FAULT();
+         for (unsigned l = 0; l < 32; l++) {
+            if (!(active & (1u << l)))
+               continue;
+            if (fmt == 0) {
+               const float a = f32_of(w->f[l][rs1]);
+               const float b = f32_of(w->f[l][rs2]);
+               const float c = f32_of(w->f[l][rs3]);
+               float r;
+               switch (opcode) {
+               case 0x43: r = fmaf(a, b, c); break;
+               case 0x47: r = fmaf(a, b, -c); break;
+               case 0x4B: r = fmaf(-a, b, c); break;
+               default:   r = fmaf(-a, b, -c); break;
+               }
+               w->f[l][rd] = box_f32(canon_s(r));
+            } else {
+               const double a = f64_of(w->f[l][rs1]);
+               const double b = f64_of(w->f[l][rs2]);
+               const double c = f64_of(w->f[l][rs3]);
+               double r;
+               switch (opcode) {
+               case 0x43: r = fma(a, b, c); break;
+               case 0x47: r = fma(a, b, -c); break;
+               case 0x4B: r = fma(-a, b, c); break;
+               default:   r = fma(-a, b, -c); break;
+               }
+               w->f[l][rd] = bits_f64(canon_d(r));
+            }
          }
          break;
       }
@@ -489,6 +820,46 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
          break;
       }
       case OP_CUSTOM1: {
+         if (f7 == INTERP_FUNCT7) {
+            /* interp: attr[4:0] in [19:15], attr[7:5] in [14:12],
+             * mode in [24:20], destination f-register in rd
+             * (isa/lgpu_isa.py enc_interp). Data flow only: killed
+             * (dead) lanes still evaluate, per deferred-kill rules. */
+            const unsigned attr = ((insn >> 15) & 0x1F) |
+                                  (((insn >> 12) & 0x7) << 5);
+            const unsigned mode = (insn >> 20) & 0x1F;
+            if ((mode & 0x10) || attr >= w->interp_channels ||
+                !w->interp_a0)
+               FAULT();
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               float v;
+               if (mode & LGPU_INTERP_MODE_FLAT) {
+                  v = w->interp_a0[attr];
+               } else {
+                  const float px = (float)w->interp_pix_x[l];
+                  const float py = (float)w->interp_pix_y[l];
+                  /* Exactly the native sequence (lp_bld_interp.c
+                   * interp_attrib_linear + perspective divide):
+                   * fmaf in dadx-then-dady order, then a * (1/w)
+                   * with w from the same form and an exact divide.
+                   * CENTROID / AT_SAMPLE bits: at the gated
+                   * single-sample configuration the native path
+                   * evaluates at the pixel center too, so they do
+                   * not change the evaluation point here. */
+                  v = fmaf(w->interp_dadx[attr], px, w->interp_a0[attr]);
+                  v = fmaf(w->interp_dady[attr], py, v);
+                  if (!(mode & LGPU_INTERP_MODE_NOPERSPECTIVE)) {
+                     float wv = fmaf(w->interp_w_dadx, px, w->interp_w_a0);
+                     wv = fmaf(w->interp_w_dady, py, wv);
+                     v = v * (1.0f / wv);
+                  }
+               }
+               w->f[l][rd] = box_f32(v);
+            }
+            break;
+         }
          if (f7 != GFXIO_FUNCT7)
             FAULT();
          if (f3 == RTWRITE_FUNCT3) {
@@ -531,3 +902,4 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
    }
 #undef FAULT
 }
+

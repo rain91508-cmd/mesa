@@ -154,6 +154,10 @@ struct lp_fragment_shader_variant
 
    lp_jit_frag_func jit_function[2]; // [RAST_WHOLE], [RAST_EDGE_TEST]
 
+   /* LGPU sim (S2): translated Xlgpu program for this variant
+    * (struct lp_lgpu_program), or NULL when native. */
+   void *lgpu_prog;
+
    lp_jit_linear_func jit_linear;
    lp_jit_linear_func jit_linear_blit;
 

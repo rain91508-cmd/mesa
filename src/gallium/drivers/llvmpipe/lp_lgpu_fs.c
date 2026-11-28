@@ -1,17 +1,26 @@
 /*
- * lp_lgpu_fs.c — LGPU fragment-shader shim (Mesa LGPU sim plan, S1).
+ * lp_lgpu_fs.c — LGPU fragment-shader shim (Mesa LGPU sim plan, S2).
  *
  * Drop-in replacement for lp_jit_frag_func on supported variants when
- * LGPU_SIM is set (substituted in lp_state_fs.c). Per stamp it runs
- * the S1 Xlgpu fragment shader (lp_lgpu_shaders.h) on the warp
- * interpreter with one stamp (16 lanes) per warp, then commits the
+ * LGPU_SIM is set (substituted in lp_state_fs.c, only when the
+ * variant's NIR translated successfully — see lp_lgpu_nir.c). The
+ * rasterizer call sites (lp_rast_priv.h / lp_rast.c) hand the current
+ * variant's translated program to lp_lgpu_fs_prepare() immediately
+ * before invoking the JIT pointer, on the same rasterizer thread.
+ *
+ * Per stamp the shim runs the translated Xlgpu program on the warp
+ * interpreter with one stamp (16 lanes) per warp: it fills the interp
+ * coefficient channel from the JIT's a0/dadx/dady arrays (flat
+ * channel index = input_slot*4 + component, position slot excluded —
+ * the arrays' slot 0 is position, so shader channel attr lives at
+ * coefficient index attr + 4; the perspective w plane is coefficient
+ * slot 0 channel 3, passed as a dedicated triple), then commits the
  * rtwrite results through the same color buffers the JIT code writes.
  *
- * S1 supported subset (lp_lgpu_fs_variant_supported): a single
- * R8G8B8A8_UNORM color buffer, no depth/stencil, no blending, no alpha
- * test, no MSAA, no occlusion query. The shim's fixed signature
- * carries no format information, so other formats stay native until
- * S2 passes the variant key through.
+ * S2 supported subset (lp_lgpu_fs_variant_supported, unchanged from
+ * S1): a single R8G8B8A8_UNORM color buffer, no depth/stencil, no
+ * blending, no alpha test, no MSAA, no occlusion query. Translation
+ * success is an additional gate at variant creation.
  */
 
 #include <stdio.h>
@@ -25,19 +34,25 @@
 
 #include "lp_lgpu.h"
 #include "lp_lgpu_interp.h"
-#include "lp_lgpu_shaders.h"
+#include "lp_lgpu_nir.h"
+#include "lgpu_enc.h"
 
-/* Xlgpu CSR addresses (isa/lgpu_isa.py). */
-#define LGPU_CSR_LANEID    0x8C0
-#define LGPU_CSR_PIX_X     0x8D0
-#define LGPU_CSR_PIX_Y     0x8D1
-#define LGPU_CSR_PRIMID    0x8D2
-#define LGPU_CSR_SAMPLEID  0x8D3
-#define LGPU_CSR_FACING    0x8D4
-#define LGPU_CSR_HELPER    0x8D5
-#define LGPU_CSR_WARPWIDTH 0x8E0
-#define LGPU_CSR_STAGE     0x8E1
-#define LGPU_CSR_SLMSIZE   0x8E2
+/* Per-lane stack for translated code (function calls / spills). The
+ * interpreter addresses host memory by identity, so a plain buffer
+ * works; 2 KiB per lane is far above the translated shaders' frames. */
+#define LP_LGPU_STACK_PER_LANE 2048
+static _Thread_local _Alignas(16)
+   uint8_t lp_lgpu_fs_stack[LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE];
+
+/* The current variant's program, set by lp_lgpu_fs_prepare() on the
+ * rasterizer thread immediately before the frag func runs. */
+static _Thread_local const struct lp_lgpu_program *lp_lgpu_fs_prog;
+
+void
+lp_lgpu_fs_prepare(const void *prog)
+{
+   lp_lgpu_fs_prog = (const struct lp_lgpu_program *)prog;
+}
 
 struct lp_lgpu_fs_csr {
    uint32_t pix_x[LP_LGPU_WARP_WIDTH];
@@ -62,7 +77,7 @@ lp_lgpu_fs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_SLMSIZE:   *value = 0; return true;
    default:
       /* Remaining identity CSRs (tid/wgid/warpid/coreid/sliceid) read
-       * as zero in S1; anything else is unimplemented. */
+       * as zero; anything else is unimplemented. */
       if (csr >= 0x8C0 && csr <= 0x8CF) {
          *value = 0;
          return true;
@@ -100,12 +115,25 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                   unsigned *color_sample_stride,
                   unsigned depth_sample_stride)
 {
-   /* S1 is gated to a single sample: sample 0's 16 stamp pixels live
-    * in mask0 bits [15:0]. The rasterizer delivers that mask in
-    * raster order (bit y*4+x), while lane i of the warp shades pixel
-    * ((i&1)+((i&4)>>1), ((i&2)>>1)+((i&8)>>2)) — the pairing the
-    * native JIT builds in generate_quad_mask (lp_state_fs.c).
-    * Permute the mask into lane order. */
+   const struct lp_lgpu_program *prog = lp_lgpu_fs_prog;
+   if (lp_lgpu_debug_enabled()) {
+      static bool once;
+      if (!once) {
+         once = true;
+         fprintf(stderr, "lp_lgpu: FS shim running (prog %p)\n",
+                 (const void *)prog);
+      }
+   }
+   if (!prog) {
+      /* Unreachable: the shim is only installed on variants whose
+       * translation succeeded, and prepare() runs before each call. */
+      fprintf(stderr, "lp_lgpu: FS shim invoked without a program\n");
+      return;
+   }
+
+   /* Mask permute from raster order into lane order (see S1 report:
+    * the ABI pairs mask bit k with raster pixel k, while lane i
+    * shades the swizzled pixel below). */
    const uint32_t raw_mask = (uint32_t)(mask0 & 0xFFFFu);
    uint32_t stamp_mask = 0;
    for (unsigned i = 0; i < 16; i++) {
@@ -117,15 +145,32 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    if (!stamp_mask)
       return;
 
-   /* The S1 fragment shader's param block (ISA spec section 9: a0 =
-    * param block pointer): a constant color, magenta. */
-   static const float params[4] = { 1.0f, 0.0f, 1.0f, 1.0f };
+   /* Interp coefficient channel. The JIT coefficient arrays are
+    * vec4-major with slot 0 = position; shader channel attr (input
+    * slot*4 + component) lives at coefficient index attr + 4. */
+   if (prog->interp_channels > 128) {
+      fprintf(stderr, "lp_lgpu: FS interp channel overflow (%u)\n",
+              prog->interp_channels);
+      return;
+   }
+   float coef_a0[128], coef_dadx[128], coef_dady[128];
+   const float *src_a0 = (const float *)a0;
+   const float *src_dadx = (const float *)dadx;
+   const float *src_dady = (const float *)dady;
+   for (unsigned attr = 0; attr < prog->interp_channels; attr++) {
+      coef_a0[attr] = src_a0[attr + 4];
+      coef_dadx[attr] = src_dadx[attr + 4];
+      coef_dady[attr] = src_dady[attr + 4];
+   }
+
+   /* ISA section 9: FS a0 = param block pointer. The S2 subset has
+    * no param-block reads (the translator declines shaders that use
+    * one), so a zeroed block is a conforming placeholder. */
+   static const float params[16] = { 0 };
 
    struct lp_lgpu_fs_csr csr;
    csr.facing = facing;
    for (unsigned i = 0; i < 16; i++) {
-      /* Lane -> pixel map within the 4x4 stamp, matching the native
-       * JIT's emit_fetch order in lp_state_fs.c. */
       const unsigned dx = (i & 1) + ((i & 4) >> 1);
       const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
       csr.pix_x[i] = x + dx;
@@ -141,22 +186,30 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    w.initial_mask = stamp_mask;
    w.csr_read = lp_lgpu_fs_csr_read;
    w.csr_opaque = &csr;
-   w.x[0][10] = (uint64_t)(uintptr_t)params; /* a0, lane-uniform below */
-   for (unsigned i = 1; i < LP_LGPU_WARP_WIDTH; i++)
-      w.x[i][10] = w.x[0][10];
+   w.interp_a0 = coef_a0;
+   w.interp_dadx = coef_dadx;
+   w.interp_dady = coef_dady;
+   w.interp_channels = prog->interp_channels;
+   /* Perspective w plane: position slot (0), channel 3. */
+   w.interp_w_a0 = src_a0[3];
+   w.interp_w_dadx = src_dadx[3];
+   w.interp_w_dady = src_dady[3];
+   for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++) {
+      w.interp_pix_x[i] = csr.pix_x[i];
+      w.interp_pix_y[i] = csr.pix_y[i];
+      w.x[i][10] = (uint64_t)(uintptr_t)params; /* a0 */
+      w.x[i][2] = (uint64_t)(uintptr_t)(lp_lgpu_fs_stack +
+                     (size_t)(i + 1) * LP_LGPU_STACK_PER_LANE); /* sp */
+   }
 
-   if (lp_lgpu_warp_run(&w, lgpu_s1_fs, LGPU_S1_FS_LEN) != 0) {
+   if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
       fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u word=0x%08x\n",
               w.fault_pc, w.fault_word);
       return;
    }
 
-   /* Commit RT 0 through the tile-local color buffer, exactly where
-    * the native JIT stores: color[0] is already offset to this stamp
-    * within the 64x64 tile (lp_rast_get_color_block_pointer), so only
-    * the lane's offset within the 4x4 stamp is added — dy*stride +
-    * dx*bytes_per_pixel (sample offset is zero for the
-    * single-sample gate). */
+   /* Commit RT 0 through the tile-local color buffer (stamp-relative
+    * pointer; only the in-stamp lane offset is added — S1 finding). */
    for (unsigned i = 0; i < 16; i++) {
       if (!(stamp_mask & (1u << i)))
          continue;

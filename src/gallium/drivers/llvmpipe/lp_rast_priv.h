@@ -37,6 +37,7 @@
 #include "lp_state.h"
 #include "lp_texture.h"
 #include "lp_limits.h"
+#include "lp_lgpu.h"
 
 
 #define TILE_VECTOR_HEIGHT 4
@@ -274,6 +275,8 @@ lp_rast_shade_quads_all(struct lp_rasterizer_task *task,
       task->thread_data.raster_state.view_index = inputs->view_index;
 
       /* run shader on 4x4 block */
+      if (variant->lgpu_prog)
+         lp_lgpu_fs_prepare(variant->lgpu_prog);
       BEGIN_JIT_CALL(state, task);
       variant->jit_function[RAST_WHOLE](&state->jit_context,
                                         &state->jit_resources,

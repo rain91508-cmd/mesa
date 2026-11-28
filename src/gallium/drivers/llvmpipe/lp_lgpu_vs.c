@@ -1,31 +1,34 @@
 /*
- * lp_lgpu_vs.c — LGPU vertex-shader shim (Mesa LGPU sim plan, S1).
+ * lp_lgpu_vs.c — LGPU vertex-shader shim (Mesa LGPU sim plan, S2).
  *
  * Drop-in replacement for draw_jit_vert_func on supported variants
- * when LGPU_SIM is set (substituted in draw_llvm.c). The draw JIT
- * context carries no vertex-element layout, so
+ * when LGPU_SIM is set (substituted in draw_llvm.c, only when the
+ * variant's NIR translated successfully — see lp_lgpu_nir.c). The
+ * draw JIT context carries no vertex-element layout, so
  * lp_lgpu_vs_prepare() — called from the fetch/shade pipeline
- * immediately before jit_func — stashes the layout in thread-local
- * storage.
+ * immediately before jit_func, with the variant's translated
+ * program — stashes the layout and the translator-slot -> draw-slot
+ * output mapping in thread-local storage.
  *
- * Per batch of up to 32 vertices the shim marshals llvmpipe's vertex
- * data into the ISA spec section 9 VS ABI (a1 = attribute record,
- * a2 = output slot, a3 = record stride), runs the S1 Xlgpu vertex
- * shader on the warp interpreter, and scatters results back into
- * vertex_header records exactly as the native JIT does: clip_pos
- * holds the clip-space position, data[position_output] holds the
- * viewport-transformed position (or the raw position when the variant
- * bypasses the viewport transform), the header word carries the
- * frustum clipmask computed with the same unordered comparisons as
- * draw's generate_clipmask, and the return value reports whether any
- * vertex needs the clip pipeline.
+ * Marshaling follows the ISA section 9 VS ABI exactly:
+ *   a0 = param block pointer (zeroed placeholder; the S2 translator
+ *        declines shaders that read the param block)
+ *   a1 = per-lane attribute record: one vec4 slot per input location
+ *        (slot = NIR driver_location = vertex element index),
+ *        missing components filled (0,0,0,1)
+ *   a2 = per-lane output slot base (translator slot space)
+ *   a3 = output slot stride in bytes (16 per vec4 slot)
+ * The shim keeps the S1 scatter contract bit-for-bit: clip_pos holds
+ * the clip-space position, data[position_output] holds the
+ * viewport-transformed position (fmaf, matching lp_build_fmuladd),
+ * the header word carries the frustum clipmask computed with the
+ * native unordered comparisons, edgeflag=1, vertex_id=0xffff, and
+ * the return value reports whether any vertex needs clipping.
  *
- * S1 supported subset (lp_lgpu_vs_variant_supported): exactly two
- * non-instanced vertex elements — one R32G32_FLOAT (position) and
- * one R32G32B32_FLOAT (color), in either order — no GS/TES, no
- * edgeflags, no user clip planes. The S1 record layout shared by the
- * attribute record and the output slot is 32 bytes: vec4 position at
- * offset 0, vec4 color at offset 16.
+ * S2 supported subset (lp_lgpu_vs_variant_supported, unchanged from
+ * S1): exactly two non-instanced vertex elements — one R32G32_FLOAT
+ * and one R32G32B32_FLOAT in either order — no GS/TES, no edgeflags,
+ * no user clip planes. Translation success is an additional gate.
  */
 
 #include <math.h>
@@ -33,33 +36,35 @@
 #include <string.h>
 
 #include "pipe/p_state.h"
+#include "util/format/u_format.h"
 
 #include "draw/draw_context.h"
 #include "draw/draw_llvm.h"
 #include "draw/draw_private.h"
 #include "draw/draw_vertex_header.h"
 
+#include "nir/nir.h"
+#include "compiler/shader_enums.h"
+
 #include "lp_lgpu.h"
 #include "lp_lgpu_interp.h"
-#include "lp_lgpu_shaders.h"
+#include "lp_lgpu_nir.h"
+#include "lgpu_enc.h"
 
-#define LGPU_CSR_LANEID    0x8C0
-#define LGPU_CSR_VERTEXID  0x8D6
-#define LGPU_CSR_INSTANCEID 0x8D7
-#define LGPU_CSR_WARPWIDTH 0x8E0
-#define LGPU_CSR_STAGE     0x8E1
-#define LGPU_CSR_SLMSIZE   0x8E2
-
-#define LP_LGPU_VS_RECORD_BYTES 32
+#define LP_LGPU_VS_MAX_SLOTS 8
+#define LP_LGPU_STACK_PER_LANE 2048
+static _Thread_local _Alignas(16)
+   uint8_t lp_lgpu_vs_stack[LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE];
 
 struct lp_lgpu_vs_layout {
    bool valid;
    bool poison;             /**< prepare found an out-of-subset fact */
-   unsigned pos_elem;       /**< vertex_element index of the position */
-   unsigned color_elem;     /**< vertex_element index of the color */
    struct pipe_vertex_element elems[2];
-   int pos_slot;
-   int color_slot;
+   int pos_slot;            /**< draw data[] slot of position */
+   int pos_xlate_slot;      /**< translator slot of position */
+   /** translator output slot -> draw data[] slot (-1 = unmapped) */
+   int out_map[LP_LGPU_VS_MAX_SLOTS];
+   const struct lp_lgpu_program *prog;
    bool clip_xy;
    bool clip_z;
    bool clip_halfz;
@@ -115,34 +120,75 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
 
 void
 lp_lgpu_vs_prepare(struct draw_context *draw,
-                   const struct draw_llvm_variant_key *key)
+                   const struct draw_llvm_variant_key *key,
+                   const void *prog)
 {
    struct lp_lgpu_vs_layout *layout = &lp_lgpu_vs_layout;
    memset(layout, 0, sizeof(*layout));
    layout->valid = true;
+   layout->prog = (const struct lp_lgpu_program *)prog;
    layout->elems[0] = key->vertex_element[0];
    layout->elems[1] = key->vertex_element[1];
-   layout->pos_elem =
-      key->vertex_element[0].src_format == PIPE_FORMAT_R32G32_FLOAT ? 0 : 1;
-   layout->color_elem = 1 - layout->pos_elem;
    layout->pos_slot = (int)draw->vs.position_output;
-   layout->color_slot = -1;
-   {
-      const struct tgsi_shader_info *info = &draw->vs.vertex_shader->info;
-      if (info->num_outputs == 2) {
-         for (unsigned i = 0; i < info->num_outputs; i++) {
-            if ((int)i != layout->pos_slot)
-               layout->color_slot = (int)i;
-         }
-      }
-   }
+   layout->pos_xlate_slot = -1;
+   for (unsigned i = 0; i < LP_LGPU_VS_MAX_SLOTS; i++)
+      layout->out_map[i] = -1;
    layout->clip_xy = key->clip_xy;
    layout->clip_z = key->clip_z;
    layout->clip_halfz = key->clip_halfz;
    layout->bypass_viewport = key->bypass_viewport;
-   if (layout->pos_slot < 0 || layout->color_slot < 0 ||
-       draw->vs.vertex_shader->info.num_written_clipdistance != 0)
+
+   if (!layout->prog || layout->pos_slot < 0 ||
+       draw->vs.vertex_shader->info.num_written_clipdistance != 0 ||
+       draw->vs.vertex_shader->state.type != PIPE_SHADER_IR_NIR) {
       layout->poison = true;
+      return;
+   }
+
+   /* Translator slots are NIR driver_locations; draw data[] slots
+    * are tgsi-info output indices. Build the bridge from the NIR
+    * output variables: position maps to draw->vs.position_output;
+    * the remaining outputs pair up in order (driver_location order
+    * against info order) — the same correspondence the native draw
+    * codegen relies on. */
+   nir_shader *nir = draw->vs.vertex_shader->state.ir.nir;
+   const struct tgsi_shader_info *info = &draw->vs.vertex_shader->info;
+   int generic_info[LP_LGPU_VS_MAX_SLOTS];
+   unsigned n_generic_info = 0;
+   for (unsigned i = 0; i < info->num_outputs; i++) {
+      if ((int)i != layout->pos_slot && n_generic_info < LP_LGPU_VS_MAX_SLOTS)
+         generic_info[n_generic_info++] = (int)i;
+   }
+   unsigned n_generic_nir = 0;
+   nir_foreach_shader_out_variable(var, nir) {
+      const unsigned dl = var->data.driver_location;
+      if (dl >= LP_LGPU_VS_MAX_SLOTS) {
+         layout->poison = true;
+         return;
+      }
+      if (var->data.location == VARYING_SLOT_POS) {
+         layout->out_map[dl] = layout->pos_slot;
+         layout->pos_xlate_slot = (int)dl;
+      } else {
+         if (n_generic_nir >= n_generic_info) {
+            layout->poison = true;
+            return;
+         }
+         layout->out_map[dl] = generic_info[n_generic_nir++];
+      }
+   }
+   if (layout->pos_xlate_slot < 0 ||
+       n_generic_nir != n_generic_info) {
+      layout->poison = true;
+      return;
+   }
+   if (lp_lgpu_debug_enabled()) {
+      fprintf(stderr, "lp_lgpu: VS prepare: pos draw slot %d, pos "
+              "xlate slot %d, out_map [%d %d %d %d]\n",
+              layout->pos_slot, layout->pos_xlate_slot,
+              layout->out_map[0], layout->out_map[1],
+              layout->out_map[2], layout->out_map[3]);
+   }
 }
 
 /* Frustum clipmask with the native generate_clipmask conventions:
@@ -202,28 +248,38 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                     unsigned draw_id, unsigned view_id)
 {
    const struct lp_lgpu_vs_layout *layout = &lp_lgpu_vs_layout;
-   if (!layout->valid || layout->poison) {
+   if (lp_lgpu_debug_enabled()) {
+      static bool once;
+      if (!once) {
+         once = true;
+         fprintf(stderr, "lp_lgpu: VS shim running (prog %p, poison %d)\n",
+                 (const void *)layout->prog, (int)layout->poison);
+      }
+   }
+   if (!layout->valid || layout->poison || !layout->prog) {
       /* Unreachable given the variant gating plus the prepare hook;
        * fail safe by clipping the whole batch. */
       lp_lgpu_vs_clip_all(io, count, stride);
       return true;
    }
+   const struct lp_lgpu_program *prog = layout->prog;
+   const unsigned nr_in_slots = prog->nr_input_slots;
+   const unsigned nr_out_slots = prog->nr_output_slots;
+   if (nr_in_slots > 2 || nr_out_slots > LP_LGPU_VS_MAX_SLOTS) {
+      lp_lgpu_vs_clip_all(io, count, stride);
+      return true;
+   }
+
+   /* ISA section 9: VS a0 = param block pointer (zeroed placeholder;
+    * the translator declines param-block readers). */
+   static const float params[16] = { 0 };
 
    bool any_clip = false;
-   const struct pipe_vertex_element *pos_elem = &layout->elems[layout->pos_elem];
-   const struct pipe_vertex_element *col_elem = &layout->elems[layout->color_elem];
-   const uint8_t *pos_map =
-      (const uint8_t *)vbuffers[pos_elem->vertex_buffer_index].map;
-   const uint8_t *col_map =
-      (const uint8_t *)vbuffers[col_elem->vertex_buffer_index].map;
-   const unsigned pos_stride = pos_elem->src_stride;
-   const unsigned col_stride = col_elem->src_stride;
-
    for (unsigned base = 0; base < count; base += LP_LGPU_WARP_WIDTH) {
       const unsigned n = count - base < LP_LGPU_WARP_WIDTH
                             ? count - base : LP_LGPU_WARP_WIDTH;
-      float attrs[LP_LGPU_WARP_WIDTH][8];
-      float outs[LP_LGPU_WARP_WIDTH][8];
+      float attrs[LP_LGPU_WARP_WIDTH][2 * 4];
+      float outs[LP_LGPU_WARP_WIDTH][LP_LGPU_VS_MAX_SLOTS * 4];
       struct lp_lgpu_vs_csr csr;
       struct lp_lgpu_warp_state w;
 
@@ -234,25 +290,37 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          const unsigned vi = fetch_elts ? fetch_elts[base + i]
                                         : start + base + i;
          csr.vertex_id[i] = vi;
-         float *rec = attrs[i];
-         rec[0] = rec[1] = rec[2] = 0.0f;
-         rec[3] = 1.0f;
-         rec[4] = rec[5] = rec[6] = 0.0f;
-         rec[7] = 1.0f;
-         memcpy(&rec[0], pos_map + (size_t)vi * pos_stride +
-                pos_elem->src_offset, 2 * sizeof(float));
-         memcpy(&rec[4], col_map + (size_t)vi * col_stride +
-                col_elem->src_offset, 3 * sizeof(float));
+         /* Attribute record: one vec4 slot per input location,
+          * missing components filled (0,0,0,1). */
+         for (unsigned e = 0; e < nr_in_slots; e++) {
+            float *rec = &attrs[i][e * 4];
+            rec[0] = 0.0f; rec[1] = 0.0f; rec[2] = 0.0f; rec[3] = 1.0f;
+            const struct pipe_vertex_element *elem = &layout->elems[e];
+            const struct util_format_description *desc =
+               util_format_description(elem->src_format);
+            unsigned ncomp = desc->nr_channels;
+            if (ncomp > 4)
+               ncomp = 4;
+            /* The gate restricts elements to float32 formats; copy
+             * the raw float components verbatim. */
+            const uint8_t *map =
+               (const uint8_t *)vbuffers[elem->vertex_buffer_index].map;
+            memcpy(rec, map + (size_t)vi * elem->src_stride +
+                   elem->src_offset, ncomp * sizeof(float));
+         }
+         w.x[i][10] = (uint64_t)(uintptr_t)params;       /* a0 */
          w.x[i][11] = (uint64_t)(uintptr_t)&attrs[i][0]; /* a1 */
          w.x[i][12] = (uint64_t)(uintptr_t)&outs[i][0];  /* a2 */
-         w.x[i][13] = LP_LGPU_VS_RECORD_BYTES;           /* a3 */
+         w.x[i][13] = 16; /* a3: output slot stride (one vec4, ISA S9) */
+         w.x[i][2] = (uint64_t)(uintptr_t)(lp_lgpu_vs_stack +
+                        (size_t)(i + 1) * LP_LGPU_STACK_PER_LANE); /* sp */
       }
       w.initial_mask = n == LP_LGPU_WARP_WIDTH
                           ? 0xFFFFFFFFu : ((1u << n) - 1);
       w.csr_read = lp_lgpu_vs_csr_read;
       w.csr_opaque = &csr;
 
-      if (lp_lgpu_warp_run(&w, lgpu_s1_vs, LGPU_S1_VS_LEN) != 0) {
+      if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
          fprintf(stderr, "lp_lgpu: VS interpreter fault at pc=%u word=0x%08x\n",
                  w.fault_pc, w.fault_word);
          lp_lgpu_vs_clip_all(
@@ -265,8 +333,7 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       for (unsigned i = 0; i < n; i++) {
          struct vertex_header *vh = (struct vertex_header *)
             ((uint8_t *)io + (size_t)(base + i) * stride);
-         const float *pos = &outs[i][0];
-         const float *col = &outs[i][4];
+         const float *pos = &outs[i][layout->pos_xlate_slot * 4];
          const unsigned mask = lp_lgpu_clipmask(layout, pos);
          memset(vh, 0, stride);
          vh->clipmask = mask;
@@ -288,7 +355,14 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             dpos[2] = fmaf(pos[2] * invw, vp->scale[2], vp->translate[2]);
             dpos[3] = invw;
          }
-         memcpy(vh->data[layout->color_slot], col, 4 * sizeof(float));
+         for (unsigned s = 0; s < nr_out_slots; s++) {
+            if ((int)s == layout->pos_xlate_slot)
+               continue;
+            const int draw_slot = layout->out_map[s];
+            if (draw_slot < 0)
+               continue;
+            memcpy(vh->data[draw_slot], &outs[i][s * 4], 4 * sizeof(float));
+         }
          any_clip = any_clip || mask != 0;
       }
    }
