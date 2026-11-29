@@ -124,7 +124,7 @@ struct lp_lgpu_warp_state {
     * register arrays above persist naturally). exec_started is
     * false until the first slice runs; zero-initialise the state. */
    uint32_t exec_pc;
-   uint32_t exec_active, exec_exited, exec_dead;
+   uint32_t exec_active, exec_exited, exec_dead, exec_killed;
    uint32_t exec_pending_recon;
    struct lp_lgpu_mask_frame exec_stack[LP_LGPU_MASK_STACK_MAX];
    int exec_sp;

@@ -9,7 +9,27 @@
 
 #include "lp_lgpu_interp.h"
 
+#if defined(__x86_64__) && defined(__SSE__)
+#include <xmmintrin.h>
+/* The interpreter's C float arithmetic must observe strict IEEE
+ * semantics (the simulated RISC-V FP has no flush-to-zero), but the
+ * host thread's MXCSR may carry FTZ/DAZ set by the driver's own JIT
+ * setup. Every slice therefore runs with FTZ+DAZ cleared and the
+ * caller's state restored on exit. Without this, denormal operands
+ * and results silently flush inside interpreter helpers (observed:
+ * SFU log2/sin returning the x==0 result for all denormal inputs). */
+#define LGPU_MXCSR_SAVE(var) const unsigned var = _mm_getcsr()
+#define LGPU_MXCSR_STRICT() _mm_setcsr(_mm_getcsr() & ~0x8040u)
+#define LGPU_MXCSR_RESTORE(var) _mm_setcsr(var)
+#else
+#define LGPU_MXCSR_SAVE(var) const unsigned var = 0
+#define LGPU_MXCSR_STRICT() do { } while (0)
+#define LGPU_MXCSR_RESTORE(var) do { } while (0)
+#endif
+
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Xlgpu encodings come from lgpu_enc.h, generated from the LGPU
@@ -34,7 +54,12 @@
 #define FENCE_ACQREL_FUNCT7 LGPU_FENCE_ACQREL_FUNCT7
 
 #define RECON_NONE 0xFFFFFFFFu
-#define MAX_WARP_STEPS 1000000u
+/* Hang guard, not a contract: the S5 fractal FS runs up to ~200k
+ * warp steps per stamp in the worst (long-march) case, times the
+ * serialization of divergent sides, so the S1-era 1M bound faults
+ * legitimate stamps. 32M steps is still a hard stop for a truly
+ * stuck warp. */
+#define MAX_WARP_STEPS 32000000u
 /* The mask/PC-stack frame type lives in the header: warp_state
  * embeds the saved stack for bar.wg suspension (S4). Depth equals
  * the warp width (D-ISA-9): every nesting level's restore mask is
@@ -190,23 +215,312 @@ canon_d(double d)
 }
 
 /* fcvt float -> integer with RISC-V saturation. rm: 0 = round to
- * nearest even, 1 = truncate toward zero, 7 = dynamic (host mode,
- * which is nearest-even here). Other fixed modes fault the caller. */
+ * nearest even, 1 = truncate toward zero, 2 = round down, 3 = round
+ * up, 4 = round to nearest with ties to max magnitude, 7 = dynamic
+ * (host mode, which is nearest-even here). (S5: LLVM's llvm.round
+ * lowering emits fcvt.*.s with rm = RMM, which faulted before.) */
 static bool
 fcvt_ok_rm(unsigned rm)
 {
-   return rm == 0 || rm == 1 || rm == 7;
+   return rm <= 4 || rm == 7;
 }
 
 static double
 fcvt_round(double v, unsigned rm)
 {
-   return rm == 1 ? trunc(v) : nearbyint(v);
+   switch (rm) {
+   case 1: return trunc(v);
+   case 2: return floor(v);
+   case 3: return ceil(v);
+   case 4: return v >= 0 ? floor(v + 0.5) : ceil(v - 0.5);
+   default: return nearbyint(v);
+   }
+}
+
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* SFU (S5): the D-ISA-12 contract algorithms, mirroring             */
+/* docs/SFU_Algorithms.md / tools/sfu_ref.py op-for-op (every step   */
+/* one f32 operation, RNE; fmaf single-rounded). One self-contained  */
+/* block of float-in / float-out helpers using only fmaf, float ops  */
+/* and bit tricks, so the Spike extlib can mirror them exactly.      */
+/* Canonical NaN 0x7FC00000 for NaN results.                         */
+/* ------------------------------------------------------------------ */
+
+static uint32_t
+sfu_bits(float f)
+{
+   uint32_t b;
+   memcpy(&b, &f, 4);
+   return b;
+}
+
+static float
+sfu_float(uint32_t b)
+{
+   float f;
+   memcpy(&f, &b, 4);
+   return f;
+}
+
+#define SFU_CANON_NAN 0x7FC00000u
+#define SFU_INF_BITS  0x7F800000u
+
+/* Bit pattern of 2^k for -149 <= k <= 127 (exact). */
+static uint32_t
+sfu_pow2_bits(int k)
+{
+   if (k >= -126)
+      return (uint32_t)(k + 127) << 23;
+   return 1u << (k + 149);
+}
+
+/* Horner in fma form: p = c_n; p = fmaf(p, x, c_i) descending.
+ * Coefficients are given lowest-degree first as f32 bit patterns. */
+static float
+sfu_horner(const uint32_t *coef, unsigned n, float x)
+{
+   float p = sfu_float(coef[n - 1]);
+   for (int i = (int)n - 2; i >= 0; i--)
+      p = fmaf(p, x, sfu_float(coef[i]));
+   return p;
+}
+
+static const uint32_t sfu_exp2_coefs[7] = {
+   0x3F800000u, 0x3F317219u, 0x3E75FDF0u, 0x3D635716u,
+   0x3C1D94F2u, 0x3AAFC47Fu, 0x3922363Fu
+};
+static const uint32_t sfu_log2_coefs[6] = {
+   0x4038AA3Bu, 0x3F76384Fu, 0x3F13BB62u, 0x3ED30CFDu,
+   0x3EA3CC70u, 0x3E90D7D3u
+};
+static const uint32_t sfu_sin_coefs[7] = {
+   0x3F800000u, 0xBE2AAAABU, 0x3C088889u, 0xB9500CFFu,
+   0x3638EE84u, 0xB2D702C7u, 0x2F297305u
+};
+static const uint32_t sfu_cos_coefs[7] = {
+   0x3F800000u, 0xBF000000u, 0x3D2AAAABU, 0xBAB60B5Du,
+   0x37D00BE2u, 0xB493C636u, 0x3108CDF7u
+};
+
+/* 1/x for a finite positive f32 bit pattern (not zero). */
+static uint32_t
+sfu_rcp_positive(uint32_t a)
+{
+   uint32_t x = a;
+   uint32_t out_scale = 0;
+   if (a < 0x00800000u) {           /* denormal input */
+      x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(64)));
+      out_scale = sfu_pow2_bits(64);
+   } else if (a >= 0x7E800000u) {   /* x >= 2^126: result denormal */
+      x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(-64)));
+      out_scale = sfu_pow2_bits(-64);
+   }
+   float y = sfu_float(0x7EF311C7u - x);   /* seed bit trick */
+   const float nx = -sfu_float(x);
+   for (int i = 0; i < 3; i++)
+      y = y * fmaf(nx, y, 2.0f);
+   if (out_scale)
+      y = y * sfu_float(out_scale);
+   return sfu_bits(y);
+}
+
+static float
+lgpu_sfu_rcp(float fx)
+{
+   const uint32_t bits = sfu_bits(fx);
+   if (((bits >> 23) & 0xFF) == 0xFF && (bits & 0x7FFFFF) != 0)
+      return sfu_float(SFU_CANON_NAN);
+   const uint32_t sign = bits & 0x80000000u;
+   const uint32_t a = bits & 0x7FFFFFFFu;
+   if (a == SFU_INF_BITS)
+      return sfu_float(sign);                    /* rcp(+-inf) = +-0 */
+   if (a == 0)
+      return sfu_float(sign | SFU_INF_BITS);     /* rcp(+-0) = +-inf */
+   return sfu_float(sign | sfu_rcp_positive(a));
+}
+
+/* 1/sqrt(x) for a finite positive f32 bit pattern (not zero). */
+static uint32_t
+sfu_rsqrt_positive(uint32_t a)
+{
+   uint32_t x = a;
+   uint32_t out_scale = 0;
+   if (a < 0x00800000u) {           /* denormal input */
+      x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(64)));
+      out_scale = sfu_pow2_bits(32);
+   } else if (a >= 0x7E800000u) {   /* x >= 2^126: seed degrades */
+      x = sfu_bits(sfu_float(x) * sfu_float(sfu_pow2_bits(-64)));
+      out_scale = sfu_pow2_bits(-32);
+   }
+   float y = sfu_float(0x5F3759DFu - (x >> 1));  /* seed bit trick */
+   const float h = 0.5f * sfu_float(x);          /* exact */
+   const float nh = -h;
+   for (int i = 0; i < 4; i++) {
+      const float t = y * y;
+      y = y * fmaf(nh, t, 1.5f);
+   }
+   if (out_scale)
+      y = y * sfu_float(out_scale);
+   return sfu_bits(y);
+}
+
+static float
+lgpu_sfu_rsqrt(float fx)
+{
+   const uint32_t bits = sfu_bits(fx);
+   if (((bits >> 23) & 0xFF) == 0xFF && (bits & 0x7FFFFF) != 0)
+      return sfu_float(SFU_CANON_NAN);
+   const uint32_t sign = bits & 0x80000000u;
+   const uint32_t a = bits & 0x7FFFFFFFu;
+   if (a == 0)
+      return sfu_float(sign | SFU_INF_BITS);     /* rsqrt(+-0) = +-inf */
+   if (sign)
+      return sfu_float(SFU_CANON_NAN);           /* x < 0 (incl -inf) */
+   if (a == SFU_INF_BITS)
+      return sfu_float(0);                       /* rsqrt(+inf) = +0 */
+   return sfu_float(sfu_rsqrt_positive(a));
+}
+
+static float
+lgpu_sfu_sqrt_approx(float fx)
+{
+   const uint32_t bits = sfu_bits(fx);
+   if (((bits >> 23) & 0xFF) == 0xFF && (bits & 0x7FFFFF) != 0)
+      return sfu_float(SFU_CANON_NAN);
+   const uint32_t sign = bits & 0x80000000u;
+   const uint32_t a = bits & 0x7FFFFFFFu;
+   if (a == 0)
+      return fx;                                 /* sqrt(+-0) = +-0 */
+   if (sign)
+      return sfu_float(SFU_CANON_NAN);           /* x < 0 (incl -inf) */
+   if (a == SFU_INF_BITS)
+      return sfu_float(SFU_INF_BITS);            /* sqrt(+inf) = +inf */
+   const float r = sfu_float(sfu_rsqrt_positive(a));
+   float s = fx * r;
+   const float e = fmaf(-s, s, fx);              /* residual */
+   s = fmaf(0.5f * e, r, s);
+   return s;
+}
+
+static float
+lgpu_sfu_exp2(float fx)
+{
+   const uint32_t bits = sfu_bits(fx);
+   if (((bits >> 23) & 0xFF) == 0xFF && (bits & 0x7FFFFF) != 0)
+      return sfu_float(SFU_CANON_NAN);
+   if (bits == SFU_INF_BITS)
+      return fx;                                 /* exp2(+inf) = +inf */
+   if (bits == (0x80000000u | SFU_INF_BITS))
+      return sfu_float(0);                       /* exp2(-inf) = +0 */
+   if (fx >= 128.0f)
+      return sfu_float(SFU_INF_BITS);
+   if (fx <= -150.0f)
+      return sfu_float(0);
+   int n = (int)nearbyintf(fx);                  /* RNE, exact here */
+   const float f = fx - (float)n;                /* exact */
+   float p = sfu_horner(sfu_exp2_coefs, 7, f);
+   if (n == 128) {
+      p = p * 2.0f;
+      n = 127;
+   }
+   if (n >= -125)
+      return p * sfu_float(sfu_pow2_bits(n));
+   /* Denormal-result range: two exact scalings, one final rounding. */
+   return (p * sfu_float(sfu_pow2_bits(n + 64))) *
+          sfu_float(sfu_pow2_bits(-64));
+}
+
+static float
+lgpu_sfu_log2(float fx)
+{
+   const uint32_t bits = sfu_bits(fx);
+   if (((bits >> 23) & 0xFF) == 0xFF && (bits & 0x7FFFFF) != 0)
+      return sfu_float(SFU_CANON_NAN);
+   const uint32_t sign = bits & 0x80000000u;
+   const uint32_t a = bits & 0x7FFFFFFFu;
+   if (a == 0)
+      return sfu_float(0x80000000u | SFU_INF_BITS);  /* log2(+-0) = -inf */
+   if (sign)
+      return sfu_float(SFU_CANON_NAN);           /* x < 0 (incl -inf) */
+   if (a == SFU_INF_BITS)
+      return sfu_float(SFU_INF_BITS);            /* log2(+inf) = +inf */
+   int e_adj = 0;
+   uint32_t xb = bits;
+   if (a < 0x00800000u) {           /* denormal input */
+      xb = sfu_bits(sfu_float(xb) * sfu_float(sfu_pow2_bits(32)));
+      e_adj = -32;
+   }
+   const uint32_t sig = xb & 0x7FFFFFu;
+   const int biased = (int)((xb >> 23) & 0xFF);
+   uint32_t m;
+   int e;
+   if (sig >= 0x3504F4u) {          /* 1+f >= sqrt(2) */
+      m = (126u << 23) | sig;       /* m = (1+f)/2 in [sqrt(2)/2, 1) */
+      e = biased - 127 + 1 + e_adj;
+   } else {
+      m = (127u << 23) | sig;       /* m = 1+f in [1, sqrt(2)) */
+      e = biased - 127 + e_adj;
+   }
+   const float mf = sfu_float(m);
+   const float num = mf - 1.0f;                    /* exact (Sterbenz) */
+   const float hi = mf + 1.0f;                     /* rounded */
+   const float lo = mf - (hi - 1.0f);              /* exact residual */
+   const float s0 = num / hi;
+   /* One residual-corrected division step (hi + lo == m + 1 exactly). */
+   const float r = fmaf(-hi, s0, num) - lo * s0;
+   const float s = s0 + r / hi;
+   const float t = s * s;
+   const float q = sfu_horner(sfu_log2_coefs, 6, t);
+   return fmaf(s, q, (float)e);
+}
+
+/* Fold |x| in (pi/2, pi] to pi - |x| (exact, Sterbenz); *swapped set. */
+static float
+sfu_trig_fold(uint32_t a, bool *swapped)
+{
+   if (a > 0x3FC90FDBU) {           /* |x| > f32(pi/2) */
+      *swapped = true;
+      return sfu_float(0x40490FDBU) - sfu_float(a);
+   }
+   *swapped = false;
+   return sfu_float(a);
+}
+
+static float
+lgpu_sfu_sin(float fx)
+{
+   const uint32_t bits = sfu_bits(fx);
+   const uint32_t a = bits & 0x7FFFFFFFu;
+   if (a >= SFU_INF_BITS)           /* NaN or +-inf */
+      return sfu_float(SFU_CANON_NAN);
+   bool swapped;
+   const float y = sfu_trig_fold(a, &swapped);
+   const float t = y * y;
+   const float r = y * sfu_horner(sfu_sin_coefs, 7, t);
+   return sfu_float((bits & 0x80000000u) | sfu_bits(r));
+}
+
+static float
+lgpu_sfu_cos(float fx)
+{
+   const uint32_t bits = sfu_bits(fx);
+   const uint32_t a = bits & 0x7FFFFFFFu;
+   if (a >= SFU_INF_BITS)           /* NaN or +-inf */
+      return sfu_float(SFU_CANON_NAN);
+   bool swapped;
+   const float y = sfu_trig_fold(a, &swapped);
+   const float t = y * y;
+   float r = sfu_horner(sfu_cos_coefs, 7, t);
+   if (swapped)
+      r = -r;                       /* cos(pi - a) = -cos(a) */
+   return r;
 }
 
 /* Arrival processing when the running side reaches a frame's
  * reconvergence point (or the warp runs out of work with a frame
  * pending): switch to the deferred side, or pop and restore. */
+
 static void
 arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active, uint32_t exited,
        uint32_t *pc, bool *done)
@@ -227,9 +541,15 @@ arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active, uint32_t exi
       *pc = fr->recon_pc;
       (*sp)--;
       if (fr->recon_pc == RECON_NONE) {
+         /* No recon point (top-level unarmed divergence): both sides
+          * ran to the end of their region, so the restored lanes are
+          * finished. Fold them into the local exited set and keep
+          * unwinding; the warp is done only when the stack empties.
+          * (Previously this declared the warp done on the spot,
+          * discarding every frame below and its deferred lanes.) */
+         exited |= fr->restore_mask;
          *active = 0;
-         *done = true;
-         return;
+         continue;
       }
       if (*active)
          return;
@@ -238,12 +558,12 @@ arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active, uint32_t exi
    *done = true;
 }
 
-int
-lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
-                       const uint32_t *prog, unsigned prog_words)
+static int
+lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
+                            const uint32_t *prog, unsigned prog_words)
 {
    const uint32_t prog_bytes = prog_words * 4;
-   uint32_t active, exited, dead, pc, pending_recon;
+   uint32_t active, exited, dead, killed, pc, pending_recon;
    struct lp_lgpu_mask_frame stack[MASK_STACK_MAX];
    int sp;
    unsigned steps;
@@ -253,6 +573,7 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
       active = w->initial_mask;
       exited = 0;
       dead = w->initial_dead;
+      killed = 0;
       pc = 0;
       pending_recon = RECON_NONE;
       sp = 0;
@@ -268,6 +589,7 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
       active = w->exec_active;
       exited = w->exec_exited;
       dead = w->exec_dead;
+      killed = w->exec_killed;
       pc = w->exec_pc;
       pending_recon = w->exec_pending_recon;
       sp = w->exec_sp;
@@ -275,7 +597,7 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
       memcpy(stack, w->exec_stack, sizeof(stack));
    }
 
-#define SAVE_EXEC() do {       w->exec_active = active; w->exec_exited = exited;       w->exec_dead = dead; w->exec_pc = pc;       w->exec_pending_recon = pending_recon; w->exec_sp = sp;       w->exec_steps = steps;       memcpy(w->exec_stack, stack, sizeof(stack)); } while (0)
+#define SAVE_EXEC() do {       w->exec_active = active; w->exec_exited = exited;       w->exec_dead = dead; w->exec_killed = killed; w->exec_pc = pc;       w->exec_pending_recon = pending_recon; w->exec_sp = sp;       w->exec_steps = steps;       memcpy(w->exec_stack, stack, sizeof(stack)); } while (0)
 #define RET_DONE() do { SAVE_EXEC(); w->exec_done = true;       return LP_LGPU_RUN_DONE; } while (0)
 #define FAULT() do { w->fault_pc = pc; w->fault_word = insn;       SAVE_EXEC(); w->exec_done = true; return -1; } while (0)
 
@@ -312,6 +634,8 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
       }
 
       const uint32_t insn = prog[pc / 4];
+      w->exec_pc = pc;
+      w->fault_word = insn;
       const uint32_t opcode = insn & 0x7F;
       const unsigned rd = (insn >> 7) & 0x1F;
       const unsigned f3 = (insn >> 12) & 0x7;
@@ -389,15 +713,36 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
                                   (((insn >> 25) & 0x3F) << 5) |
                                   (((insn >> 8) & 0xF) << 1), 13);
          const uint32_t fall = active & ~taken;
+         /* The translator arms setrecon at the head of a region, not
+          * necessarily immediately before its branch: uniform
+          * branches must not consume the armed value. Only a
+          * divergent branch consumes it (the push below). */
+         const uint32_t armed_recon = pending_recon;
          if (taken && fall) {
             /* Divergent branch: run the taken side first, defer the
              * fall-through side on the mask stack. */
             if (sp >= MASK_STACK_MAX)
                FAULT();
+            uint32_t recon = armed_recon;
+            if (recon == RECON_NONE) {
+               /* No setrecon names this branch's merge: the RISC-V
+                * backend created or duplicated the branch after the
+                * translator's structural pass (select expansions,
+                * tail-duplicated loop latches, compare chains).
+                * Reconverge at the nearest enclosing frame's point
+                * instead: both sides lie inside that region, so both
+                * reach it, and the arrival cascade at that pc
+                * restores this frame before the enclosing one. */
+               for (int i = sp - 1; i >= 0; i--)
+                  if (stack[i].recon_pc != RECON_NONE) {
+                     recon = stack[i].recon_pc;
+                     break;
+                  }
+            }
             stack[sp].restore_mask = active;
             stack[sp].deferred_mask = fall;
             stack[sp].deferred_pc = pc + 4;
-            stack[sp].recon_pc = pending_recon;
+            stack[sp].recon_pc = recon;
             stack[sp].deferred_done = false;
             sp++;
             pending_recon = RECON_NONE;
@@ -438,8 +783,9 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
          default: FAULT();
          }
          for (unsigned l = 0; l < 32; l++)
-            if ((active & (1u << l)) && !(dead & (1u << l)))
+            if ((active & (1u << l)) && !(killed & (1u << l))) {
                store_mem(w, w->x[l][rs1] + imm, w->x[l][rs2], size);
+            }
          break;
       }
       case 0x07: { /* FP loads: FLW / FLD */
@@ -462,11 +808,11 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
          const int64_t imm = sext(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12);
          if (f3 == 2) {
             for (unsigned l = 0; l < 32; l++)
-               if ((active & (1u << l)) && !(dead & (1u << l)))
+               if ((active & (1u << l)) && !(killed & (1u << l)))
                   store_mem(w, w->x[l][rs1] + imm, (uint32_t)w->f[l][rs2], 4);
          } else if (f3 == 3) {
             for (unsigned l = 0; l < 32; l++)
-               if ((active & (1u << l)) && !(dead & (1u << l)))
+               if ((active & (1u << l)) && !(killed & (1u << l)))
                   store_mem(w, w->x[l][rs1] + imm, w->f[l][rs2], 8);
          } else {
             FAULT();
@@ -822,7 +1168,14 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
          break;
       }
       case OP_CUSTOM0: {
-         if (f7 == SETRECON_FUNCT7) {
+         if (f7 == LGPU_SETRECON_FAR_FUNCT7) {
+            /* setrecon.far (S5 fork-local extension; see lgpu_enc.h):
+             * 18-bit signed byte offset, imm[12:0] in bits [24:12],
+             * imm[17:13] in bits [11:7]. */
+            const int64_t off = sext((((insn >> 12) & 0x1FFF)) |
+                                     (((insn >> 7) & 0x1F) << 13), 18);
+            pending_recon = (uint32_t)(pc + off);
+         } else if (f7 == SETRECON_FUNCT7) {
             /* setrecon: imm13 signed byte offset in bits [24:12].
              * The imm's low bits occupy the funct3 position, so
              * decode is by funct7 alone (the Spike extlib agrees;
@@ -831,6 +1184,7 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
             pending_recon = (uint32_t)(pc + off);
          } else if (f7 == MASKCTL_FUNCT7 && f3 == KILL_FUNCT3) {
             dead |= active; /* deferred kill: side effects stop, data flows */
+            killed |= active;
          } else if (f7 == MASKCTL_FUNCT7 && f3 == ENDPGM_FUNCT3) {
             exited |= active;
             active = 0;
@@ -860,6 +1214,30 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
             pc = next_pc;
             SAVE_EXEC();
             return LP_LGPU_RUN_BARRIER;
+         } else if (f7 >= LGPU_SFU_RCP_FUNCT7 &&
+                    f7 <= LGPU_SFU_LOG2_FUNCT7) {
+            /* SFU (S5): R-type on f-registers (rd = dest, rs1 = src),
+             * funct3 = 0, rs2 = 0. Data flow only, like interp:
+             * dead (killed) lanes still evaluate. */
+            if (f3 != 0 || rs2 != 0)
+               FAULT();
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               const float a = f32_of(w->f[l][rs1]);
+               float r;
+               switch (f7) {
+               case LGPU_SFU_RCP_FUNCT7:        r = lgpu_sfu_rcp(a); break;
+               case LGPU_SFU_RSQRT_FUNCT7:      r = lgpu_sfu_rsqrt(a); break;
+               case LGPU_SFU_SQRT_APPROX_FUNCT7: r = lgpu_sfu_sqrt_approx(a); break;
+               case LGPU_SFU_SIN_FUNCT7:        r = lgpu_sfu_sin(a); break;
+               case LGPU_SFU_COS_FUNCT7:        r = lgpu_sfu_cos(a); break;
+               case LGPU_SFU_EXP2_FUNCT7:       r = lgpu_sfu_exp2(a); break;
+               case LGPU_SFU_LOG2_FUNCT7:       r = lgpu_sfu_log2(a); break;
+               default: FAULT();
+               }
+               w->f[l][rd] = box_f32(r);
+            }
          } else if (f7 == FENCE_ACQ_FUNCT7 || f7 == FENCE_REL_FUNCT7 ||
                     f7 == FENCE_ACQREL_FUNCT7) {
             /* fence.*: single-threaded in-order execution makes
@@ -976,6 +1354,17 @@ lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
 #undef FAULT
 #undef RET_DONE
 #undef SAVE_EXEC
+}
+
+int
+lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
+                       const uint32_t *prog, unsigned prog_words)
+{
+   LGPU_MXCSR_SAVE(saved_mxcsr);
+   LGPU_MXCSR_STRICT();
+   const int rc = lp_lgpu_warp_run_slice_impl(w, prog, prog_words);
+   LGPU_MXCSR_RESTORE(saved_mxcsr);
+   return rc;
 }
 
 int
