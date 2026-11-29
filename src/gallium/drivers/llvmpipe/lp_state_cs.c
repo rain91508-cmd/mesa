@@ -37,6 +37,8 @@
 #include "gallivm/lp_bld_nir.h"
 #include "gallivm/lp_bld_jit_sample.h"
 #include "lp_state_cs.h"
+#include "lp_lgpu.h"
+#include "lp_lgpu_nir.h"
 #include "lp_context.h"
 #include "lp_setup_context.h"
 #include "lp_debug.h"
@@ -1080,6 +1082,7 @@ cs_destroy_cb(struct util_shader_variant *base)
    }
 
    gallivm_destroy(variant->gallivm);
+   lp_lgpu_program_destroy(variant->lgpu_prog);
    FREE(variant);
 }
 
@@ -1372,6 +1375,11 @@ generate_variant(struct llvmpipe_context *lp,
    struct nir_shader *nir = shader->base.ir.nir;
    variant->stage = nir->info.stage;
 
+   /* LGPU sim (S4): LGPU_DUMP_NIR=1 dumps the CS NIR llvmpipe
+    * receives, for translator development. */
+   if (getenv("LGPU_DUMP_NIR"))
+      nir_print_shader(nir, stderr);
+
    if (sh_type == MESA_SHADER_MESH) {
       int per_prim_count = util_bitcount64(nir->info.per_primitive_outputs);
       int out_count = util_bitcount64(nir->info.outputs_written);
@@ -1396,6 +1404,17 @@ generate_variant(struct llvmpipe_context *lp,
 
    variant->jit_function = (lp_jit_cs_func)
       gallivm_jit_function(variant->gallivm, jit.function, jit.function_name);
+
+   /* LGPU sim (S4): translate compute shaders to Xlgpu; on success
+    * cs_exec_fn runs the program in the interpreter instead of the
+    * JIT function. Mesh/task variants share this generation path
+    * and are not translated. */
+   if (lp_lgpu_sim_enabled() && sh_type == MESA_SHADER_COMPUTE) {
+      struct lp_lgpu_program *prog =
+         lp_lgpu_translate_nir(nir, MESA_SHADER_COMPUTE);
+      if (prog)
+         variant->lgpu_prog = prog;
+   }
 
    if (needs_caching) {
       lp_disk_cache_insert_shader(screen, &cached, ir_blake3_cache_key);
@@ -1715,6 +1734,18 @@ cs_exec_fn(void *init_data, int iter_idx, struct lp_cs_local_mem *lmem)
    if (thread_data.payload) {
       size_t payload_offset = job_info->payload_stride * iter_idx;
       thread_data.payload = (char *)thread_data.payload + payload_offset;
+   }
+   if (variant->lgpu_prog) {
+      lp_lgpu_cs_func(variant->lgpu_prog,
+                      &job_info->current->jit_context,
+                      &job_info->current->jit_resources,
+                      job_info->block_size[0], job_info->block_size[1], job_info->block_size[2],
+                      grid_x, grid_y, grid_z,
+                      job_info->grid_size[0], job_info->grid_size[1], job_info->grid_size[2],
+                      job_info->work_dim, job_info->draw_id,
+                      io_ptr,
+                      &thread_data);
+      return;
    }
    variant->jit_function(&job_info->current->jit_context,
                          &job_info->current->jit_resources,

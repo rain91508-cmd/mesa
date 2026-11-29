@@ -16,6 +16,19 @@
 #define LGPU_KILL_FUNCT3 0u
 #define LGPU_ENDPGM_FUNCT3 1u
 
+/* syncwarp / bar.wg (custom-0, funct7=0x01; funct3 selects). */
+#define LGPU_SYNC_FUNCT7 0x01u
+#define LGPU_SYNCWARP_FUNCT3 0u
+#define LGPU_BARWG_FUNCT3 1u
+
+/* fence.<kind>.<scope> (custom-0; funct7 = kind, funct3 = scope). */
+#define LGPU_FENCE_ACQ_FUNCT7 0x10u
+#define LGPU_FENCE_REL_FUNCT7 0x11u
+#define LGPU_FENCE_ACQREL_FUNCT7 0x12u
+#define LGPU_FENCE_SCOPE_WG 0u
+#define LGPU_FENCE_SCOPE_GPU 1u
+#define LGPU_FENCE_SCOPE_SYS 2u
+
 /* interp (custom-1, funct7=0x01; attr/mode immediates). */
 #define LGPU_INTERP_FUNCT7 0x01u
 #define LGPU_INTERP_MODE_NOPERSPECTIVE 0x01u
@@ -52,8 +65,31 @@
 #define LGPU_PARAM_SAMP_TABLE_BYTES_QW 3u
 #define LGPU_PARAM_FIRST_HANDLE_QW 4u
 
+/* SLM aperture base (spec section 6). */
+#define LGPU_SLM_APERTURE_BASE 0xFFFE00000000ull
+
+/* CS param-block buffer area qwords (isa/lgpu_isa.py). */
+#define LGPU_PARAM_CS_SSBO_BASE_QW 0u
+#define LGPU_PARAM_CS_CONST_BASE_QW 32u
+#define LGPU_PARAM_CS_QWORDS 48u
+
 /* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */
 #define LGPU_CSR_LANEID 0x8C0u
+#define LGPU_CSR_TID_X 0x8C1u
+#define LGPU_CSR_TID_Y 0x8C2u
+#define LGPU_CSR_TID_Z 0x8C3u
+#define LGPU_CSR_WGID_X 0x8C4u
+#define LGPU_CSR_WGID_Y 0x8C5u
+#define LGPU_CSR_WGID_Z 0x8C6u
+#define LGPU_CSR_WGSIZE_X 0x8C7u
+#define LGPU_CSR_WGSIZE_Y 0x8C8u
+#define LGPU_CSR_WGSIZE_Z 0x8C9u
+#define LGPU_CSR_GRIDSIZE_X 0x8CAu
+#define LGPU_CSR_GRIDSIZE_Y 0x8CBu
+#define LGPU_CSR_GRIDSIZE_Z 0x8CCu
+#define LGPU_CSR_WARPID 0x8CDu
+#define LGPU_CSR_COREID 0x8CEu
+#define LGPU_CSR_SLICEID 0x8CFu
 #define LGPU_CSR_PIX_X 0x8D0u
 #define LGPU_CSR_PIX_Y 0x8D1u
 #define LGPU_CSR_PRIMID 0x8D2u

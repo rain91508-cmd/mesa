@@ -26,18 +26,21 @@
 #define RTWRITE_FUNCT3 LGPU_RTWRITE_FUNCT3
 #define ZWRITE_FUNCT3 LGPU_ZWRITE_FUNCT3
 #define INTERP_FUNCT7 LGPU_INTERP_FUNCT7
+#define SYNC_FUNCT7     LGPU_SYNC_FUNCT7
+#define SYNCWARP_FUNCT3 LGPU_SYNCWARP_FUNCT3
+#define BARWG_FUNCT3    LGPU_BARWG_FUNCT3
+#define FENCE_ACQ_FUNCT7    LGPU_FENCE_ACQ_FUNCT7
+#define FENCE_REL_FUNCT7    LGPU_FENCE_REL_FUNCT7
+#define FENCE_ACQREL_FUNCT7 LGPU_FENCE_ACQREL_FUNCT7
 
 #define RECON_NONE 0xFFFFFFFFu
 #define MAX_WARP_STEPS 1000000u
-#define MASK_STACK_MAX 32
-
-struct mask_frame {
-   uint32_t restore_mask;   /**< active mask before the divergent branch */
-   uint32_t deferred_mask;  /**< lanes of the not-yet-executed side */
-   uint32_t deferred_pc;    /**< first PC of the deferred side */
-   uint32_t recon_pc;       /**< reconvergence PC (RECON_NONE = warp end) */
-   bool deferred_done;
-};
+/* The mask/PC-stack frame type lives in the header: warp_state
+ * embeds the saved stack for bar.wg suspension (S4). Depth equals
+ * the warp width (D-ISA-9): every nesting level's restore mask is
+ * a proper subset of its parent's, so depth 32 is unreachable
+ * overflow. */
+#define MASK_STACK_MAX LP_LGPU_MASK_STACK_MAX
 
 static int64_t
 sext(uint64_t v, unsigned bits)
@@ -205,11 +208,11 @@ fcvt_round(double v, unsigned rm)
  * reconvergence point (or the warp runs out of work with a frame
  * pending): switch to the deferred side, or pop and restore. */
 static void
-arrive(struct mask_frame *stack, int *sp, uint32_t *active, uint32_t exited,
+arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active, uint32_t exited,
        uint32_t *pc, bool *done)
 {
    while (*sp > 0) {
-      struct mask_frame *fr = &stack[*sp - 1];
+      struct lp_lgpu_mask_frame *fr = &stack[*sp - 1];
       if (!fr->deferred_done) {
          fr->deferred_done = true;
          *active = fr->deferred_mask & ~exited;
@@ -236,25 +239,45 @@ arrive(struct mask_frame *stack, int *sp, uint32_t *active, uint32_t exited,
 }
 
 int
-lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
-                 const uint32_t *prog, unsigned prog_words)
+lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
+                       const uint32_t *prog, unsigned prog_words)
 {
    const uint32_t prog_bytes = prog_words * 4;
-   uint32_t active = w->initial_mask;
-   uint32_t exited = 0;
-   uint32_t dead = w->initial_dead;
-   uint32_t pc = 0;
-   uint32_t pending_recon = RECON_NONE;
-   struct mask_frame stack[MASK_STACK_MAX];
-   int sp = 0;
-   unsigned steps = 0;
+   uint32_t active, exited, dead, pc, pending_recon;
+   struct lp_lgpu_mask_frame stack[MASK_STACK_MAX];
+   int sp;
+   unsigned steps;
 
-   memset(w->rt_written, 0, sizeof(w->rt_written));
-   w->depth_written = 0;
-   w->fault_pc = 0;
-   w->fault_word = 0;
+   if (!w->exec_started) {
+      /* First slice: fresh execution from the launch state. */
+      active = w->initial_mask;
+      exited = 0;
+      dead = w->initial_dead;
+      pc = 0;
+      pending_recon = RECON_NONE;
+      sp = 0;
+      steps = 0;
+      memset(w->rt_written, 0, sizeof(w->rt_written));
+      w->depth_written = 0;
+      w->fault_pc = 0;
+      w->fault_word = 0;
+      w->exec_started = true;
+      w->exec_done = false;
+   } else {
+      /* Resume: restore the control state saved at suspension. */
+      active = w->exec_active;
+      exited = w->exec_exited;
+      dead = w->exec_dead;
+      pc = w->exec_pc;
+      pending_recon = w->exec_pending_recon;
+      sp = w->exec_sp;
+      steps = w->exec_steps;
+      memcpy(stack, w->exec_stack, sizeof(stack));
+   }
 
-#define FAULT() do { w->fault_pc = pc; w->fault_word = insn; return -1; } while (0)
+#define SAVE_EXEC() do {       w->exec_active = active; w->exec_exited = exited;       w->exec_dead = dead; w->exec_pc = pc;       w->exec_pending_recon = pending_recon; w->exec_sp = sp;       w->exec_steps = steps;       memcpy(w->exec_stack, stack, sizeof(stack)); } while (0)
+#define RET_DONE() do { SAVE_EXEC(); w->exec_done = true;       return LP_LGPU_RUN_DONE; } while (0)
+#define FAULT() do { w->fault_pc = pc; w->fault_word = insn;       SAVE_EXEC(); w->exec_done = true; return -1; } while (0)
 
    while (true) {
       /* Reconvergence arrival: the running side reached the top
@@ -264,7 +287,7 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
          bool done = false;
          arrive(stack, &sp, &active, exited, &pc, &done);
          if (done)
-            return 0;
+            RET_DONE();
          continue;
       }
       if (active == 0 || pc >= prog_bytes) {
@@ -273,16 +296,18 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
          exited |= active;
          active = 0;
          if (sp == 0)
-            return 0;
+            RET_DONE();
          bool done = false;
          arrive(stack, &sp, &active, exited, &pc, &done);
          if (done)
-            return 0;
+            RET_DONE();
          continue;
       }
       if (++steps > MAX_WARP_STEPS) {
          w->fault_pc = pc;
          w->fault_word = prog[pc / 4];
+         SAVE_EXEC();
+         w->exec_done = true;
          return -1;
       }
 
@@ -797,8 +822,11 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
          break;
       }
       case OP_CUSTOM0: {
-         if (f7 == SETRECON_FUNCT7 && f3 == 0) {
-            /* setrecon: imm13 signed byte offset in bits [24:12]. */
+         if (f7 == SETRECON_FUNCT7) {
+            /* setrecon: imm13 signed byte offset in bits [24:12].
+             * The imm's low bits occupy the funct3 position, so
+             * decode is by funct7 alone (the Spike extlib agrees;
+             * the pin's "funct3 = 0" phrase is erratum E-S4-2). */
             const int64_t off = sext((insn >> 12) & 0x1FFF, 13);
             pending_recon = (uint32_t)(pc + off);
          } else if (f7 == MASKCTL_FUNCT7 && f3 == KILL_FUNCT3) {
@@ -807,13 +835,38 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
             exited |= active;
             active = 0;
             if (sp == 0)
-               return 0;
+               RET_DONE();
             bool done = false;
             arrive(stack, &sp, &active, exited, &next_pc, &done);
             if (done)
-               return 0;
+               RET_DONE();
             pc = next_pc;
             continue;
+         } else if (f7 == SYNC_FUNCT7 && f3 == SYNCWARP_FUNCT3) {
+            /* syncwarp: the warp executes in lockstep under one
+             * PC, so the named participants are converged by
+             * construction, and its warp-scope acqrel fence is
+             * satisfied by program order. No state change. */
+         } else if (f7 == SYNC_FUNCT7 && f3 == BARWG_FUNCT3) {
+            /* bar.wg: suspend the warp just past the barrier. The
+             * CS shim's workgroup scheduler resumes it (via
+             * lp_lgpu_warp_run_slice) once every live warp of the
+             * workgroup has arrived; lp_lgpu_warp_run treats a
+             * barrier with no scheduler as immediately complete.
+             * The .wg acqrel fence is honored by the scheduler's
+             * release protocol: execution is single-threaded, so
+             * every write an arrived warp made is visible to all
+             * warps after release. */
+            pc = next_pc;
+            SAVE_EXEC();
+            return LP_LGPU_RUN_BARRIER;
+         } else if (f7 == FENCE_ACQ_FUNCT7 || f7 == FENCE_REL_FUNCT7 ||
+                    f7 == FENCE_ACQREL_FUNCT7) {
+            /* fence.*: single-threaded in-order execution makes
+             * every prior access visible at every scope; only the
+             * scope encoding (funct3) needs validation. */
+            if (f3 > LGPU_FENCE_SCOPE_SYS)
+               FAULT();
          } else {
             FAULT();
          }
@@ -921,5 +974,20 @@ lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
       pc = next_pc;
    }
 #undef FAULT
+#undef RET_DONE
+#undef SAVE_EXEC
+}
+
+int
+lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
+                 const uint32_t *prog, unsigned prog_words)
+{
+   /* Single-warp execution (VS/FS): a bar.wg has no other warp to
+    * wait for, so barrier slices complete immediately. */
+   int rc;
+   do {
+      rc = lp_lgpu_warp_run_slice(w, prog, prog_words);
+   } while (rc == LP_LGPU_RUN_BARRIER);
+   return rc;
 }
 

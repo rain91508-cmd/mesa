@@ -1,0 +1,244 @@
+/*
+ * lp_lgpu_cs.c — LGPU compute-shader shim (Mesa LGPU sim plan, S4).
+ *
+ * Called from cs_exec_fn (lp_state_cs.c) instead of the variant's
+ * JIT function when the variant carries a translated Xlgpu program.
+ * Runs the program workgroup by workgroup on the warp interpreter
+ * under the ISA spec section 9 CS launch ABI:
+ *
+ *   - a0 = param block (SW contract, isa/lgpu_isa.py PARAM_CS_*):
+ *     qwords [0,32) hold the SSBO base VAs by binding and qwords
+ *     [32,48) the constant-buffer base VAs by binding, published
+ *     verbatim from lp_jit_resources (identity VA = host pointer);
+ *   - a1 = the workgroup's linear ID within the grid;
+ *   - sp = per-lane stack top (thread-local stacks, as in the FS
+ *     shim);
+ *   - CSRs carry tid / wgid / wgsize / gridsize / warpid / laneid /
+ *     slmsize per the spec section 4 map.
+ *
+ * SLM: the workgroup's shared memory is llvmpipe's own
+ * per-workgroup buffer (thread_data->shared, context->shared_size
+ * bytes), wired to the interpreter's SLM aperture window.
+ *
+ * Workgroup execution and bar.wg: warps run as interpreter slices
+ * (lp_lgpu_warp_run_slice). A warp that executes bar.wg suspends
+ * with its state saved; the cooperative scheduler below releases
+ * barrier generation g once every warp of the workgroup has
+ * arrived at g or finished (an exited warp does not block, spec
+ * section 5.5). bar.wg is arrival + .wg acqrel fence: execution
+ * here is single-threaded over host memory, so every write an
+ * arrived warp made is visible to all warps once the barrier
+ * releases — the fence is honored by construction. A full
+ * scheduler pass with no slice run and no release while warps
+ * remain unfinished means the barriers diverged (a bar.wg under
+ * non-uniform control flow): that is reported and the workgroup
+ * abandoned rather than hanging like hardware would.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "lp_jit.h"
+
+#include "gallivm/lp_bld_jit_types.h"
+#include "gallivm/lp_bld_limits.h"
+
+#include "lp_lgpu.h"
+#include "lp_lgpu_interp.h"
+#include "lp_lgpu_nir.h"
+#include "lgpu_enc.h"
+
+/* Per-lane stack for translated code (spills / demoted SSA slots). */
+#define LP_LGPU_CS_STACK_PER_LANE 2048
+/* Per-lane stacks are allocated per workgroup (below), indexed by
+ * (warp, lane): the translator's cross-block SSA slots live on the
+ * stack, so a warp suspended at bar.wg must find its stack exactly
+ * as it left it when the scheduler resumes it — a stack shared
+ * across warps (indexed by lane only) lets sibling warps overwrite
+ * a suspended warp's slots. */
+
+/* Per-warp CSR provider state for one workgroup launch. */
+struct lp_lgpu_cs_csr {
+   uint32_t tid[LP_LGPU_WARP_WIDTH][3];
+   uint32_t wgid[3];
+   uint32_t wgsize[3];
+   uint32_t gridsize[3];
+   uint32_t warpid;
+   uint32_t slmsize;
+};
+
+static bool
+lp_lgpu_cs_csr_read(void *opaque, unsigned lane, uint32_t csr,
+                    uint64_t *value)
+{
+   const struct lp_lgpu_cs_csr *c = opaque;
+   switch (csr) {
+   case LGPU_CSR_LANEID:     *value = lane; break;
+   case LGPU_CSR_TID_X:      *value = c->tid[lane][0]; break;
+   case LGPU_CSR_TID_Y:      *value = c->tid[lane][1]; break;
+   case LGPU_CSR_TID_Z:      *value = c->tid[lane][2]; break;
+   case LGPU_CSR_WGID_X:     *value = c->wgid[0]; break;
+   case LGPU_CSR_WGID_Y:     *value = c->wgid[1]; break;
+   case LGPU_CSR_WGID_Z:     *value = c->wgid[2]; break;
+   case LGPU_CSR_WGSIZE_X:   *value = c->wgsize[0]; break;
+   case LGPU_CSR_WGSIZE_Y:   *value = c->wgsize[1]; break;
+   case LGPU_CSR_WGSIZE_Z:   *value = c->wgsize[2]; break;
+   case LGPU_CSR_GRIDSIZE_X: *value = c->gridsize[0]; break;
+   case LGPU_CSR_GRIDSIZE_Y: *value = c->gridsize[1]; break;
+   case LGPU_CSR_GRIDSIZE_Z: *value = c->gridsize[2]; break;
+   case LGPU_CSR_WARPID:     *value = c->warpid; break;
+   case LGPU_CSR_COREID:     *value = 0; break;
+   case LGPU_CSR_SLICEID:    *value = 0; break;
+   case LGPU_CSR_WARPWIDTH:  *value = LP_LGPU_WARP_WIDTH; break;
+   case LGPU_CSR_STAGE:      *value = 2; break; /* CS */
+   case LGPU_CSR_SLMSIZE:    *value = c->slmsize; break;
+   default: return false;
+   }
+   return true;
+}
+
+void
+lp_lgpu_cs_func(const void *prog_,
+                const struct lp_jit_cs_context *context,
+                const struct lp_jit_resources *resources,
+                uint32_t bx, uint32_t by, uint32_t bz,
+                uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                uint32_t grid_size_x, uint32_t grid_size_y,
+                uint32_t grid_size_z,
+                uint32_t work_dim, uint32_t draw_id,
+                struct vertex_header *io,
+                struct lp_jit_cs_thread_data *thread_data)
+{
+   const struct lp_lgpu_program *prog = prog_;
+   (void)work_dim;
+   (void)draw_id;
+   (void)io;
+
+   /* Param block: buffer bases from the JIT resources, verbatim. */
+   uint64_t params[LGPU_PARAM_CS_QWORDS];
+   memset(params, 0, sizeof(params));
+   for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++)
+      params[LGPU_PARAM_CS_SSBO_BASE_QW + i] =
+         (uint64_t)(uintptr_t)resources->ssbos[i].u;
+   for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++)
+      params[LGPU_PARAM_CS_CONST_BASE_QW + i] =
+         (uint64_t)(uintptr_t)resources->constants[i].u;
+
+   const uint32_t n_inv = bx * by * bz;
+   const uint32_t n_warps =
+      (n_inv + LP_LGPU_WARP_WIDTH - 1) / LP_LGPU_WARP_WIDTH;
+   const uint64_t wg_linear =
+      grid_x + (uint64_t)grid_size_x *
+                  (grid_y + (uint64_t)grid_size_y * grid_z);
+
+   struct lp_lgpu_warp_state *warps = calloc(n_warps, sizeof(*warps));
+   struct lp_lgpu_cs_csr *csrs = calloc(n_warps, sizeof(*csrs));
+   uint32_t *arrivals = calloc(n_warps, sizeof(uint32_t));
+   uint8_t *stacks = malloc((size_t)n_warps * LP_LGPU_WARP_WIDTH *
+                            LP_LGPU_CS_STACK_PER_LANE);
+   if (!warps || !csrs || !arrivals || !stacks) {
+      fprintf(stderr, "lp_lgpu: CS shim out of memory\n");
+      free(warps);
+      free(csrs);
+      free(arrivals);
+      free(stacks);
+      return;
+   }
+
+   for (uint32_t wi = 0; wi < n_warps; wi++) {
+      struct lp_lgpu_warp_state *w = &warps[wi];
+      struct lp_lgpu_cs_csr *c = &csrs[wi];
+      const uint32_t first = wi * LP_LGPU_WARP_WIDTH;
+      const uint32_t lanes = n_inv - first < LP_LGPU_WARP_WIDTH
+                                ? n_inv - first
+                                : LP_LGPU_WARP_WIDTH;
+
+      c->wgid[0] = grid_x;
+      c->wgid[1] = grid_y;
+      c->wgid[2] = grid_z;
+      c->wgsize[0] = bx;
+      c->wgsize[1] = by;
+      c->wgsize[2] = bz;
+      c->gridsize[0] = grid_size_x;
+      c->gridsize[1] = grid_size_y;
+      c->gridsize[2] = grid_size_z;
+      c->warpid = wi;
+      c->slmsize = context->shared_size;
+
+      w->initial_mask = lanes == LP_LGPU_WARP_WIDTH
+                           ? 0xFFFFFFFFu
+                           : ((1u << lanes) - 1);
+      w->initial_dead = 0;
+      w->slm = (uint8_t *)thread_data->shared;
+      w->slm_size = context->shared_size;
+      w->csr_read = lp_lgpu_cs_csr_read;
+      w->csr_opaque = c;
+
+      for (uint32_t l = 0; l < lanes; l++) {
+         const uint32_t idx = first + l;
+         c->tid[l][0] = idx % bx;
+         c->tid[l][1] = (idx / bx) % by;
+         c->tid[l][2] = idx / (bx * by);
+         w->x[l][10] = (uint64_t)(uintptr_t)params; /* a0 */
+         w->x[l][11] = wg_linear;                  /* a1 */
+         w->x[l][2] = (uint64_t)(uintptr_t)(
+            stacks + ((size_t)(wi * LP_LGPU_WARP_WIDTH + l) + 1) *
+                     LP_LGPU_CS_STACK_PER_LANE); /* sp */
+      }
+   }
+
+   /* Cooperative workgroup scheduler (see the file header). */
+   uint32_t released = 0;
+   uint32_t n_done = 0;
+   bool faulted = false;
+   while (n_done < n_warps) {
+      bool progress = false;
+      for (uint32_t wi = 0; wi < n_warps; wi++) {
+         struct lp_lgpu_warp_state *w = &warps[wi];
+         if (w->exec_done || arrivals[wi] != released)
+            continue;
+         const int rc =
+            lp_lgpu_warp_run_slice(w, prog->words, prog->n_words);
+         progress = true;
+         if (rc == LP_LGPU_RUN_BARRIER) {
+            arrivals[wi]++;
+         } else if (rc == 0) {
+            n_done++;
+         } else {
+            if (!faulted)
+               fprintf(stderr,
+                       "lp_lgpu: CS interpreter fault at pc=%u word=0x%08x\n",
+                       w->fault_pc, w->fault_word);
+            faulted = true;
+            n_done++;
+         }
+      }
+      if (n_done == n_warps)
+         break;
+      /* Release the next barrier generation once every warp has
+       * arrived at it or finished. */
+      bool can_release = true;
+      for (uint32_t wi = 0; wi < n_warps; wi++) {
+         if (!warps[wi].exec_done && arrivals[wi] < released + 1)
+            can_release = false;
+      }
+      if (can_release) {
+         released++;
+         progress = true;
+      }
+      if (!progress) {
+         fprintf(stderr,
+                 "lp_lgpu: CS barrier mismatch in workgroup (%u,%u,%u): "
+                 "%u of %u warps unfinished at generation %u\n",
+                 grid_x, grid_y, grid_z, n_warps - n_done, n_warps,
+                 released);
+         break;
+      }
+   }
+
+   free(warps);
+   free(csrs);
+   free(arrivals);
+   free(stacks);
+}

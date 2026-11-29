@@ -105,6 +105,33 @@ struct lgpu_xlate {
    int *handle_slot_img;   /* [LGPU_MAX_DEFS] */
    int *handle_slot_samp;  /* [LGPU_MAX_DEFS] */
 
+   /* S4 control flow: NIR block -> LLVM basic block map, stack
+    * slots for SSA defs that cross block boundaries (and all phi
+    * defs), phi edge stores keyed by predecessor block, and
+    * setrecon sites computed by the structural prepass. */
+   LLVMBasicBlockRef *block_bb;    /* [impl->num_blocks] */
+   LLVMBasicBlockRef exit_bb;
+   bool *def_slotted;              /* [LGPU_MAX_DEFS] */
+   LLVMValueRef *def_slots;        /* [LGPU_MAX_DEFS * 4] i64 allocas */
+   int *def_block;                 /* [LGPU_MAX_DEFS] block index or -1 */
+   struct lgpu_phi_edge {
+      nir_block *pred;
+      nir_def *phi;
+      nir_def *src;
+   } *phi_edges;
+   unsigned nr_phi_edges, cap_phi_edges;
+   struct lgpu_recon_site {
+      nir_if *if_node;
+      nir_block *target;
+      unsigned label;
+      bool label_emitted;
+   } *recon_sites;
+   unsigned nr_recon_sites, cap_recon_sites;
+   unsigned next_label;
+   nir_block *cur_block;
+   nir_block *end_block;           /* impl end block (= exit) */
+   bool cur_terminated;
+
    /* FS color output collected from store_output (FRAG_RESULT_DATA0). */
    LLVMValueRef fs_color[NIR_MAX_VEC_COMPONENTS];
    bool fs_color_written;
@@ -131,6 +158,52 @@ int_type(struct lgpu_xlate *x, unsigned bit_size)
    return LLVMIntTypeInContext(x->ctx, bit_size);
 }
 
+static const char *
+stage_name(const struct lgpu_xlate *x)
+{
+   return x->stage == MESA_SHADER_FRAGMENT ? "FS" :
+          x->stage == MESA_SHADER_COMPUTE ? "CS" : "VS";
+}
+
+/* Convert a component value to the i64 bit pattern held in a stack
+ * slot (floats bitcast, integers zero-extended from their LLVM
+ * width; loads truncate back, so the round trip is exact). */
+static LLVMValueRef
+comp_to_bits(struct lgpu_xlate *x, LLVMValueRef v, unsigned bit_size,
+             bool is_float)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   if (is_float) {
+      LLVMValueRef bits = LLVMBuildBitCast(
+         x->bld, v, bit_size == 64 ? i64 : int_type(x, 32), "");
+      return bit_size == 64 ? bits : LLVMBuildZExt(x->bld, bits, i64, "");
+   }
+   const unsigned w = LLVMGetIntTypeWidth(LLVMTypeOf(v));
+   if (w == 64)
+      return v;
+   if (w < 64)
+      return LLVMBuildZExt(x->bld, v, i64, "");
+   return LLVMBuildTrunc(x->bld, v, i64, "");
+}
+
+/* The i64 slot bits of a def's component (loading the slot when the
+ * def is slotted), or NULL when the def is unknown. */
+static LLVMValueRef
+def_comp_bits(struct lgpu_xlate *x, nir_def *def, unsigned comp)
+{
+   if (!def || def->index >= LGPU_MAX_DEFS)
+      return NULL;
+   struct lgpu_def *d = &x->defs[def->index];
+   if (!d->valid || comp >= d->ncomp || d->bit_size != def->bit_size)
+      return NULL;
+   if (x->def_slotted && x->def_slotted[def->index]) {
+      return LLVMBuildLoad2(
+         x->bld, LLVMInt64TypeInContext(x->ctx),
+         x->def_slots[def->index * NIR_MAX_VEC_COMPONENTS + comp], "");
+   }
+   return comp_to_bits(x, d->comp[comp], d->bit_size, d->is_float);
+}
+
 /* Fetch a def's component as the requested kind, bitcasting when the
  * producer's natural kind differs (same width only, else NULL). */
 static LLVMValueRef
@@ -141,10 +214,30 @@ def_comp_as(struct lgpu_xlate *x, nir_def *def, unsigned comp, bool want_float)
    struct lgpu_def *d = &x->defs[def->index];
    if (!d->valid || comp >= d->ncomp || d->bit_size != def->bit_size)
       return NULL;
+   if (x->def_slotted && x->def_slotted[def->index]) {
+      /* Cross-block value: reload the slot bits and convert to the
+       * requested kind. A 1-bit def reloads as i32, matching the
+       * width its producers store (comparisons zext to i32 here). */
+      LLVMValueRef bits = def_comp_bits(x, def, comp);
+      const unsigned w = def->bit_size == 1 ? 32 : def->bit_size;
+      LLVMValueRef v = w == 64 ? bits
+                               : LLVMBuildTrunc(x->bld, bits,
+                                                int_type(x, w), "");
+      if (!want_float)
+         return v;
+      return LLVMBuildBitCast(
+         x->bld, v,
+         def->bit_size == 64 ? LLVMDoubleTypeInContext(x->ctx)
+                             : f32_type(x), "");
+   }
    LLVMValueRef v = d->comp[comp];
    if (d->is_float == want_float)
       return v;
-   LLVMTypeRef ty = want_float ? f32_type(x) : int_type(x, def->bit_size);
+   LLVMTypeRef ty = want_float
+                       ? (def->bit_size == 64
+                             ? LLVMDoubleTypeInContext(x->ctx)
+                             : f32_type(x))
+                       : int_type(x, def->bit_size);
    return LLVMBuildBitCast(x->bld, v, ty, "");
 }
 
@@ -163,6 +256,14 @@ def_set(struct lgpu_xlate *x, nir_def *def, LLVMValueRef *comps,
    d->valid = true;
    for (unsigned i = 0; i < ncomp; i++)
       d->comp[i] = comps[i];
+   if (x->def_slotted && x->def_slotted[def->index]) {
+      for (unsigned i = 0; i < ncomp; i++) {
+         LLVMValueRef bits = comp_to_bits(x, comps[i], def->bit_size,
+                                          is_float);
+         LLVMBuildStore(x->bld, bits,
+                        x->def_slots[def->index * NIR_MAX_VEC_COMPONENTS + i]);
+      }
+   }
 }
 
 /* ------------------------------------------------------------------ */
@@ -295,9 +396,78 @@ param_handle(struct lgpu_xlate *x, unsigned qword)
    return v;
 }
 
+/* A bare Xlgpu word with memory side effects (bar.wg, fence.*). */
+static void
+emit_word_asm(struct lgpu_xlate *x, uint32_t word)
+{
+   char asm_text[48];
+   snprintf(asm_text, sizeof(asm_text), ".word 0x%08x", word);
+   const char *constraints = "~{memory}";
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), NULL, 0, false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
+}
+
+static void
+emit_barwg(struct lgpu_xlate *x)
+{
+   emit_word_asm(x, (LGPU_SYNC_FUNCT7 << 25) | (LGPU_BARWG_FUNCT3 << 12) |
+                    LGPU_OP_CUSTOM0);
+}
+
+static void
+emit_fence(struct lgpu_xlate *x, uint32_t funct7, uint32_t scope)
+{
+   emit_word_asm(x, (funct7 << 25) | (scope << 12) | LGPU_OP_CUSTOM0);
+}
+
+/* csrr staged through t6 (x31), like the other register-named ops:
+ * the encoding is a literal .word (csrrs rd=t6, csr, x0), so no
+ * assembler CSR-name support is needed. Returns the i64 value. */
+static LLVMValueRef
+emit_csrr(struct lgpu_xlate *x, uint32_t csr)
+{
+   const uint32_t word = (csr << 20) | (2 << 12) | (31 << 7) | 0x73;
+   char asm_text[96];
+   snprintf(asm_text, sizeof(asm_text), ".word 0x%08x\n\tmv $0, t6", word);
+   const char *constraints = "=r,~{x31}";
+   LLVMTypeRef asm_ty = LLVMFunctionType(LLVMInt64TypeInContext(x->ctx),
+                                         NULL, 0, false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
+}
+
+/* Load param-block qword `qw` (the a0 pointer plus a qword index),
+ * with a dynamic index value. */
+static LLVMValueRef
+param_qword_dyn(struct lgpu_xlate *x, LLVMValueRef qw_i64)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef addr = LLVMBuildAdd(
+      x->bld, x->arg[0], LLVMBuildShl(x->bld, qw_i64,
+                                      LLVMConstInt(i64, 3, false), ""), "");
+   LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
+                                        LLVMPointerType(i64, 0), "");
+   LLVMValueRef v = LLVMBuildLoad2(x->bld, i64, ptr, "");
+   LLVMSetAlignment(v, 8);
+   return v;
+}
+
 static void
 xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
 {
+   if (x->stage == MESA_SHADER_COMPUTE) {
+      /* The resident-table machinery is FS-only in S4. */
+      xlate_fail(x, "tex in CS outside S4 subset");
+      return;
+   }
    if (x->stage != MESA_SHADER_FRAGMENT) {
       xlate_fail(x, "tex outside FS subset");
       return;
@@ -808,6 +978,147 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    x->fs_color_written = true;
 }
 
+/* ------------------------------------------------------------------ */
+/* Compute intrinsics (S4). The addressing forms are the ones lvp's   */
+/* NIR pipeline produces (see the S4 report): load_ubo reads          */
+/* constants[binding] directly; load_ssbo / store_ssbo take a 64-bit  */
+/* descriptor address (an lp_jit_buffer-shaped {base, num_elements}   */
+/* record in the descriptor heap bound as constant buffer 1) or a     */
+/* 32-bit SSBO binding index; shared accesses are byte offsets into   */
+/* the SLM aperture. All bases come from the CS param block (spec     */
+/* section 9 CS ABI, isa PARAM_CS_*), which the CS shim publishes     */
+/* from the same lp_jit_resources the native path reads.              */
+/* ------------------------------------------------------------------ */
+
+static bool
+cs_stage(struct lgpu_xlate *x)
+{
+   if (x->stage != MESA_SHADER_COMPUTE) {
+      xlate_fail(x, "compute intrinsic in non-CS stage");
+      return false;
+   }
+   return true;
+}
+
+static LLVMValueRef
+cs_offset(struct lgpu_xlate *x, nir_src *src)
+{
+   LLVMValueRef off = def_comp_as(x, src->ssa, 0, false);
+   if (!off) {
+      xlate_fail(x, "memory offset missing");
+      return NULL;
+   }
+   return LLVMBuildZExt(x->bld, off, LLVMInt64TypeInContext(x->ctx), "");
+}
+
+/* i64 address = base VA in param qword (base_qw + dynamic index)
+ * plus the access offset. */
+static LLVMValueRef
+cs_buffer_addr(struct lgpu_xlate *x, unsigned base_qw, nir_src *index_src,
+               nir_src *offset_src)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef idx = def_comp_as(x, index_src->ssa, 0, false);
+   LLVMValueRef off = cs_offset(x, offset_src);
+   if (!idx || !off)
+      return NULL;
+   LLVMValueRef qw = LLVMBuildAdd(x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
+                                  LLVMConstInt(i64, base_qw, false), "");
+   LLVMValueRef base = param_qword_dyn(x, qw);
+   return LLVMBuildAdd(x->bld, base, off, "");
+}
+
+/* The base VA for an ssbo access whose address source is either a
+ * 64-bit descriptor address (dereference its base field, exactly
+ * like the native ssbo_base_pointer) or a 32-bit binding index
+ * (param-block SSBO area). */
+static LLVMValueRef
+cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+             unsigned addr_idx)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   if (nir_src_bit_size(instr->src[addr_idx]) == 64) {
+      LLVMValueRef desc = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
+      if (!desc) {
+         xlate_fail(x, "ssbo descriptor address missing");
+         return NULL;
+      }
+      LLVMValueRef ptr =
+         LLVMBuildIntToPtr(x->bld, desc, LLVMPointerType(i64, 0), "");
+      LLVMValueRef base = LLVMBuildLoad2(x->bld, i64, ptr, "");
+      LLVMSetAlignment(base, 8);
+      return base;
+   }
+   LLVMValueRef idx = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
+   if (!idx) {
+      xlate_fail(x, "ssbo index missing");
+      return NULL;
+   }
+   LLVMValueRef qw = LLVMBuildAdd(
+      x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
+      LLVMConstInt(i64, LGPU_PARAM_CS_SSBO_BASE_QW, false), "");
+   return param_qword_dyn(x, qw);
+}
+
+static void
+cs_load(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr)
+{
+   const unsigned bs = instr->def.bit_size;
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < instr->def.num_components; c++) {
+      LLVMValueRef a = LLVMBuildAdd(
+         x->bld, addr,
+         LLVMConstInt(LLVMInt64TypeInContext(x->ctx), c * (bs / 8), false),
+         "");
+      LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, a,
+                                           LLVMPointerType(int_type(x, bs), 0),
+                                           "");
+      comps[c] = LLVMBuildLoad2(x->bld, int_type(x, bs), ptr, "");
+      LLVMSetAlignment(comps[c], bs / 8);
+   }
+   def_set(x, &instr->def, comps, instr->def.num_components, false);
+}
+
+static void
+cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
+         unsigned val_src_idx)
+{
+   nir_src *val_src = &instr->src[val_src_idx];
+   const unsigned bs = nir_src_bit_size(*val_src);
+   const unsigned nc = nir_src_num_components(*val_src);
+   const unsigned mask = nir_intrinsic_write_mask(instr);
+   for (unsigned c = 0; c < nc; c++) {
+      if (!(mask & (1u << c)))
+         continue;
+      LLVMValueRef v = def_comp_as(x, val_src->ssa, c, false);
+      if (!v) {
+         xlate_fail(x, "store value missing");
+         return;
+      }
+      LLVMValueRef a = LLVMBuildAdd(
+         x->bld, addr,
+         LLVMConstInt(LLVMInt64TypeInContext(x->ctx), c * (bs / 8), false),
+         "");
+      LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, a,
+                                           LLVMPointerType(int_type(x, bs), 0),
+                                           "");
+      LLVMValueRef st = LLVMBuildStore(x->bld, v, ptr);
+      LLVMSetAlignment(st, bs / 8);
+   }
+}
+
+/* Three consecutive CSRs as an i32 vec3 def (system values). */
+static void
+cs_sysval3(struct lgpu_xlate *x, nir_intrinsic_instr *instr, uint32_t csr0)
+{
+   LLVMValueRef comps[3];
+   for (unsigned c = 0; c < 3; c++) {
+      LLVMValueRef v = emit_csrr(x, csr0 + c);
+      comps[c] = LLVMBuildTrunc(x->bld, v, int_type(x, 32), "");
+   }
+   def_set(x, &instr->def, comps, 3, false);
+}
+
 static void
 xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
@@ -818,7 +1129,170 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_store_output:
       xlate_store_output(x, instr);
       break;
+   case nir_intrinsic_load_workgroup_id:
+      if (cs_stage(x))
+         cs_sysval3(x, instr, LGPU_CSR_WGID_X);
+      break;
+   case nir_intrinsic_load_local_invocation_id:
+      if (cs_stage(x))
+         cs_sysval3(x, instr, LGPU_CSR_TID_X);
+      break;
+   case nir_intrinsic_load_num_workgroups:
+      if (cs_stage(x))
+         cs_sysval3(x, instr, LGPU_CSR_GRIDSIZE_X);
+      break;
+   case nir_intrinsic_load_workgroup_size:
+      if (cs_stage(x))
+         cs_sysval3(x, instr, LGPU_CSR_WGSIZE_X);
+      break;
+   case nir_intrinsic_load_global_invocation_id: {
+      if (!cs_stage(x))
+         break;
+      LLVMTypeRef i32 = int_type(x, 32);
+      LLVMValueRef comps[3];
+      for (unsigned c = 0; c < 3; c++) {
+         LLVMValueRef wg = LLVMBuildTrunc(
+            x->bld, emit_csrr(x, LGPU_CSR_WGID_X + c), i32, "");
+         LLVMValueRef ws = LLVMBuildTrunc(
+            x->bld, emit_csrr(x, LGPU_CSR_WGSIZE_X + c), i32, "");
+         LLVMValueRef tid = LLVMBuildTrunc(
+            x->bld, emit_csrr(x, LGPU_CSR_TID_X + c), i32, "");
+         comps[c] = LLVMBuildAdd(x->bld, LLVMBuildMul(x->bld, wg, ws, ""),
+                                 tid, "");
+      }
+      def_set(x, &instr->def, comps, 3, false);
+      break;
+   }
+   case nir_intrinsic_load_local_invocation_index: {
+      if (!cs_stage(x))
+         break;
+      LLVMTypeRef i32 = int_type(x, 32);
+      LLVMValueRef tx = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_TID_X), i32, "");
+      LLVMValueRef ty = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_TID_Y), i32, "");
+      LLVMValueRef tz = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_TID_Z), i32, "");
+      LLVMValueRef sx = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_WGSIZE_X), i32, "");
+      LLVMValueRef sy = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_WGSIZE_Y), i32, "");
+      LLVMValueRef idx = LLVMBuildAdd(
+         x->bld, tx,
+         LLVMBuildMul(x->bld, sx,
+                      LLVMBuildAdd(x->bld, ty,
+                                   LLVMBuildMul(x->bld, sy, tz, ""), ""),
+                      ""), "");
+      def_set(x, &instr->def, &idx, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_const_buf_base_addr_lvp: {
+      if (!cs_stage(x))
+         break;
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      LLVMValueRef idx = def_comp_as(x, instr->src[0].ssa, 0, false);
+      if (!idx) {
+         xlate_fail(x, "const buf index missing");
+         break;
+      }
+      LLVMValueRef qw = LLVMBuildAdd(
+         x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
+         LLVMConstInt(i64, LGPU_PARAM_CS_CONST_BASE_QW, false), "");
+      LLVMValueRef base = param_qword_dyn(x, qw);
+      def_set(x, &instr->def, &base, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_ubo: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_CS_CONST_BASE_QW,
+                                         &instr->src[0], &instr->src[1]);
+      if (addr)
+         cs_load(x, instr, addr);
+      break;
+   }
+   case nir_intrinsic_load_ssbo: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef base = cs_ssbo_base(x, instr, 0);
+      LLVMValueRef off = cs_offset(x, &instr->src[1]);
+      if (base && off)
+         cs_load(x, instr, LLVMBuildAdd(x->bld, base, off, ""));
+      break;
+   }
+   case nir_intrinsic_store_ssbo: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef base = cs_ssbo_base(x, instr, 1);
+      LLVMValueRef off = cs_offset(x, &instr->src[2]);
+      if (base && off)
+         cs_store(x, instr, LLVMBuildAdd(x->bld, base, off, ""), 0);
+      break;
+   }
+   case nir_intrinsic_load_shared: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef off = cs_offset(x, &instr->src[0]);
+      if (off) {
+         LLVMValueRef addr = LLVMBuildAdd(
+            x->bld, off,
+            LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                         LGPU_SLM_APERTURE_BASE + nir_intrinsic_base(instr),
+                         false), "");
+         cs_load(x, instr, addr);
+      }
+      break;
+   }
+   case nir_intrinsic_store_shared: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef off = cs_offset(x, &instr->src[1]);
+      if (off) {
+         LLVMValueRef addr = LLVMBuildAdd(
+            x->bld, off,
+            LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                         LGPU_SLM_APERTURE_BASE + nir_intrinsic_base(instr),
+                         false), "");
+         cs_store(x, instr, addr, 0);
+      }
+      break;
+   }
+   case nir_intrinsic_load_global: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
+      if (!addr) {
+         xlate_fail(x, "global address missing");
+         break;
+      }
+      cs_load(x, instr, addr);
+      break;
+   }
+   case nir_intrinsic_store_global: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef addr = def_comp_as(x, instr->src[1].ssa, 0, false);
+      if (!addr) {
+         xlate_fail(x, "global address missing");
+         break;
+      }
+      cs_store(x, instr, addr, 0);
+      break;
+   }
+   case nir_intrinsic_barrier: {
+      if (!cs_stage(x))
+         break;
+      /* Mesa 26.3.1 folds memory barriers into this intrinsic: a
+       * nonzero memory-semantics index adds the fence half (the
+       * bar.wg itself is already an arrival + .wg acqrel fence). */
+      if (nir_intrinsic_memory_semantics(instr) != 0) {
+         const unsigned scope = nir_intrinsic_memory_scope(instr);
+         emit_fence(x, LGPU_FENCE_ACQREL_FUNCT7,
+                    scope == SCOPE_WORKGROUP ? LGPU_FENCE_SCOPE_WG
+                                             : LGPU_FENCE_SCOPE_GPU);
+      }
+      emit_barwg(x);
+      break;
+   }
    default:
+      if (lp_lgpu_debug_enabled())
+         fprintf(stderr, "lp_lgpu: unhandled intrinsic %s\n",
+                 nir_intrinsic_infos[instr->intrinsic].name);
       xlate_fail(x, "intrinsic outside S2 subset");
       break;
    }
@@ -842,7 +1316,7 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
 {
    nir_def *def = &alu->def;
    const nir_op op = alu->op;
-   if (def->bit_size != 32 && def->bit_size != 1) {
+   if (def->bit_size != 32 && def->bit_size != 1 && def->bit_size != 64) {
       xlate_fail(x, "alu bit_size outside S2 subset");
       return;
    }
@@ -880,6 +1354,10 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
 
    const nir_op_info *info = &nir_op_infos[op];
    const bool out_float = (info->output_type & nir_type_float) != 0;
+   if (def->bit_size == 64 && out_float) {
+      xlate_fail(x, "64-bit float alu outside S4 subset");
+      return;
+   }
 
    for (unsigned c = 0; c < ncomp; c++) {
       LLVMValueRef a = NULL, b = NULL;
@@ -962,6 +1440,14 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildZExt(x->bld, LLVMBuildICmp(x->bld, LLVMIntNE, a, b, ""),
                            int_type(x, 32), "");
          break;
+      case nir_op_ige:
+         r = LLVMBuildZExt(x->bld, LLVMBuildICmp(x->bld, LLVMIntSGE, a, b, ""),
+                           int_type(x, 32), "");
+         break;
+      case nir_op_uge:
+         r = LLVMBuildZExt(x->bld, LLVMBuildICmp(x->bld, LLVMIntUGE, a, b, ""),
+                           int_type(x, 32), "");
+         break;
       case nir_op_i2f32:
          if (alu->src[0].src.ssa->bit_size != 32) {
             xlate_fail(x, "i2f32 source width outside subset");
@@ -989,13 +1475,27 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          }
          r = a;
          break;
+      case nir_op_i2i8:
+      case nir_op_i2i16:
       case nir_op_i2i32:
-         if (alu->src[0].src.ssa->bit_size != 32) {
-            xlate_fail(x, "i2i32 source width outside subset");
-            return;
-         }
-         r = a;
+      case nir_op_i2i64:
+      case nir_op_u2u8:
+      case nir_op_u2u16:
+      case nir_op_u2u32:
+      case nir_op_u2u64: {
+         const unsigned sw = alu->src[0].src.ssa->bit_size;
+         const bool sign = op == nir_op_i2i8 || op == nir_op_i2i16 ||
+                           op == nir_op_i2i32 || op == nir_op_i2i64;
+         if (sw == def->bit_size)
+            r = a;
+         else if (def->bit_size < sw)
+            r = LLVMBuildTrunc(x->bld, a, int_type(x, def->bit_size), "");
+         else if (sign)
+            r = LLVMBuildSExt(x->bld, a, int_type(x, def->bit_size), "");
+         else
+            r = LLVMBuildZExt(x->bld, a, int_type(x, def->bit_size), "");
          break;
+      }
       case nir_op_b2i32:
          r = (LLVMTypeOf(a) == int_type(x, 32))
                 ? a
@@ -1090,69 +1590,651 @@ collect_io_info(struct lgpu_xlate *x)
    }
 }
 
+/* ------------------------------------------------------------------ */
+/* Control flow (S4).                                                 */
+/*                                                                    */
+/* The walker emits one LLVM basic block per NIR block, in CF-list    */
+/* order. SSA defs used outside their defining block (and all phi     */
+/* defs) are demoted to entry-block stack slots holding i64 bit       */
+/* patterns; phi copies are emitted as edge stores on every incoming  */
+/* edge. Reconvergence follows the compiler-owned discipline of the   */
+/* spec (section 5.2): a structural prepass computes each if's        */
+/* reconvergence block — its merge block, or the enclosing loop's     */
+/* exit (an arm escapes by break) or header (by continue) — and the   */
+/* branch site emits a setrecon naming that block through a unique    */
+/* asm label defined at the block's head. codegen() patches every    */
+/* emitted setrecon lands exactly on one of those labels.             */
+/* ------------------------------------------------------------------ */
+
+struct lgpu_cf_ctx {
+   nir_block *loop_header;
+   nir_block *loop_exit;
+   nir_block *continue_target;
+};
+
 static bool
-xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
+cf_add_phi_edge(struct lgpu_xlate *x, nir_block *pred, nir_def *phi,
+                nir_def *src)
 {
+   if (x->nr_phi_edges == x->cap_phi_edges) {
+      const unsigned ncap = x->cap_phi_edges ? x->cap_phi_edges * 2 : 64;
+      void *p = realloc(x->phi_edges, ncap * sizeof(*x->phi_edges));
+      if (!p)
+         return false;
+      x->phi_edges = p;
+      x->cap_phi_edges = ncap;
+   }
+   x->phi_edges[x->nr_phi_edges].pred = pred;
+   x->phi_edges[x->nr_phi_edges].phi = phi;
+   x->phi_edges[x->nr_phi_edges].src = src;
+   x->nr_phi_edges++;
+   return true;
+}
+
+static bool
+cf_add_site(struct lgpu_xlate *x, nir_if *if_node, nir_block *target)
+{
+   if (x->nr_recon_sites == x->cap_recon_sites) {
+      const unsigned ncap = x->cap_recon_sites ? x->cap_recon_sites * 2 : 32;
+      void *p = realloc(x->recon_sites, ncap * sizeof(*x->recon_sites));
+      if (!p)
+         return false;
+      x->recon_sites = p;
+      x->cap_recon_sites = ncap;
+   }
+   struct lgpu_recon_site *site = &x->recon_sites[x->nr_recon_sites++];
+   site->if_node = if_node;
+   site->target = target;
+   site->label = ++x->next_label;
+   site->label_emitted = false;
+   return true;
+}
+
+static struct lgpu_recon_site *
+cf_find_site(struct lgpu_xlate *x, nir_if *if_node)
+{
+   for (unsigned i = 0; i < x->nr_recon_sites; i++)
+      if (x->recon_sites[i].if_node == if_node)
+         return &x->recon_sites[i];
+   return NULL;
+}
+
+/* The block control reaches after `node` in its CF list: the next
+ * block node, or the list's continuation block when the node is
+ * last (an if at the end of a loop body merges at the header, an if
+ * at the end of an arm at the arm's merge). NULL on structural
+ * surprises (an if/loop immediately following), which decline. */
+static nir_block *
+cf_next_block(struct exec_list *list, nir_cf_node *node, nir_block *cont)
+{
+   nir_cf_node *next = nir_cf_node_next(node);
+   if (!next)
+      return cont;
+   if (next->type == nir_cf_node_block)
+      return nir_cf_node_as_block(next);
+   return NULL;
+}
+
+/* Does this CF list contain a break/continue escaping to the loop
+ * that encloses the list? Jumps inside nested loops target those
+ * loops and do not count; jumps inside nested ifs do. */
+static void
+cf_list_escapes(struct exec_list *list, bool *has_break, bool *has_continue)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_instr *last = nir_block_last_instr(block);
+         if (last && last->type == nir_instr_type_jump) {
+            nir_jump_instr *jump = nir_instr_as_jump(last);
+            if (jump->type == nir_jump_break)
+               *has_break = true;
+            else if (jump->type == nir_jump_continue)
+               *has_continue = true;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *f = nir_cf_node_as_if(node);
+         cf_list_escapes(&f->then_list, has_break, has_continue);
+         cf_list_escapes(&f->else_list, has_break, has_continue);
+      }
+   }
+}
+
+static bool
+cf_scan_list(struct lgpu_xlate *x, struct exec_list *list, nir_block *cont,
+             unsigned depth, nir_block *loop_header, nir_block *loop_exit)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *f = nir_cf_node_as_if(node);
+         nir_block *merge = cf_next_block(list, node, cont);
+         if (!merge) {
+            xlate_fail(x, "if without a merge block");
+            return false;
+         }
+         if (!cf_scan_list(x, &f->then_list, merge, depth, loop_header,
+                           loop_exit) ||
+             !cf_scan_list(x, &f->else_list, merge, depth, loop_header,
+                           loop_exit))
+            return false;
+         nir_block *target = merge;
+         if (depth > 0) {
+            bool has_break = false, has_continue = false;
+            cf_list_escapes(&f->then_list, &has_break, &has_continue);
+            cf_list_escapes(&f->else_list, &has_break, &has_continue);
+            if (has_break)
+               target = loop_exit;
+            else if (has_continue)
+               target = loop_header;
+         }
+         if (!cf_add_site(x, f, target)) {
+            xlate_fail(x, "out of memory (recon sites)");
+            return false;
+         }
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         nir_block *header = nir_loop_first_block(loop);
+         nir_block *exit = cf_next_block(list, node, cont);
+         if (!exit) {
+            xlate_fail(x, "loop without an exit block");
+            return false;
+         }
+         if (!cf_scan_list(x, &loop->body, header, depth + 1, header, exit))
+            return false;
+         if (nir_loop_has_continue_construct(loop) &&
+             !cf_scan_list(x, &loop->continue_list, header, depth + 1,
+                           header, exit))
+            return false;
+      }
+   }
+   return true;
+}
+
+static bool
+cf_prepass(struct lgpu_xlate *x, nir_function_impl *impl)
+{
+   x->def_block = malloc(LGPU_MAX_DEFS * sizeof(int));
+   x->def_slotted = calloc(LGPU_MAX_DEFS, sizeof(bool));
+   x->def_slots = calloc(LGPU_MAX_DEFS * NIR_MAX_VEC_COMPONENTS,
+                         sizeof(LLVMValueRef));
+   if (!x->def_block || !x->def_slotted || !x->def_slots) {
+      xlate_fail(x, "out of memory (cf prepass)");
+      return false;
+   }
+   for (unsigned i = 0; i < LGPU_MAX_DEFS; i++)
+      x->def_block[i] = -1;
+
+   /* Pass 1: defining block of every SSA def. */
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def && def->index < LGPU_MAX_DEFS)
+            x->def_block[def->index] = (int)block->index;
+      }
+   }
+
+   /* Pass 2: a def used from a different block than its defining
+    * block is demoted to a stack slot. Phi sources are handled with
+    * the phi edges below (their use block is the predecessor). */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (!def || def->index >= LGPU_MAX_DEFS)
+            continue;
+         nir_foreach_use_including_if(src, def) {
+            if (nir_src_is_if(src)) {
+               nir_if *f = nir_src_use_if(src);
+               nir_cf_node *prev = nir_cf_node_prev(&f->cf_node);
+               nir_block *use_block =
+                  prev && prev->type == nir_cf_node_block
+                     ? nir_cf_node_as_block(prev)
+                     : NULL;
+               if (!use_block || use_block->index != block->index)
+                  x->def_slotted[def->index] = true;
+               continue;
+            }
+            nir_instr *parent = nir_src_use_instr(src);
+            if (parent->type == nir_instr_type_phi)
+               continue;
+            if (parent->block->index != block->index)
+               x->def_slotted[def->index] = true;
+         }
+      }
+   }
+
+   /* Phi defs are always slotted; record their incoming edges. A
+    * phi source defined outside the predecessor block is slotted
+    * too (the edge store reads it at the end of the predecessor). */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_phi)
+            continue;
+         nir_phi_instr *phi = nir_instr_as_phi(instr);
+         nir_def *pd = &phi->def;
+         if (pd->index >= LGPU_MAX_DEFS) {
+            xlate_fail(x, "phi def index out of range");
+            return false;
+         }
+         x->def_slotted[pd->index] = true;
+         struct lgpu_def *d = &x->defs[pd->index];
+         d->ncomp = pd->num_components;
+         d->bit_size = pd->bit_size;
+         d->is_float = false;
+         d->valid = true;
+         nir_foreach_phi_src(src, phi) {
+            if (!cf_add_phi_edge(x, src->pred, pd, src->src.ssa)) {
+               xlate_fail(x, "out of memory (phi edges)");
+               return false;
+            }
+            nir_def *sd = src->src.ssa;
+            if (sd->index < LGPU_MAX_DEFS && x->def_block[sd->index] >= 0 &&
+                x->def_block[sd->index] != (int)src->pred->index)
+               x->def_slotted[sd->index] = true;
+         }
+      }
+   }
+
+   /* Reconvergence sites for every conditional branch. */
+   if (!cf_scan_list(x, &impl->body, NULL, 0, NULL, NULL))
+      return false;
+   return !x->fail;
+}
+
+static void
+emit_setrecon(struct lgpu_xlate *x, struct lgpu_recon_site *site)
+{
+   /* Placeholder form: the imm field carries the site's label
+    * number. codegen() knows every label's address from the object
+    * symbol table and patches in the true 13-bit offset (checking
+    * the range), so no assembler expression is involved. */
+   emit_word_asm(x, (LGPU_SETRECON_FUNCT7 << 25) |
+                    ((site->label & 0x1FFF) << 12) | LGPU_OP_CUSTOM0);
+}
+
+static void
+begin_block(struct lgpu_xlate *x, nir_block *block)
+{
+   LLVMPositionBuilderAtEnd(x->bld, x->block_bb[block->index]);
+   if (block->index == 0) {
+      /* Entry block: allocate the cross-block SSA slots first, so a
+       * recon label at the head of any block never points at an
+       * alloca (the entry is never a recon target anyway). */
+      for (unsigned i = 0; i < LGPU_MAX_DEFS; i++) {
+         if (!x->def_slotted[i])
+            continue;
+         for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; c++)
+            x->def_slots[i * NIR_MAX_VEC_COMPONENTS + c] =
+               LLVMBuildAlloca(x->bld, LLVMInt64TypeInContext(x->ctx), "");
+      }
+   }
+   /* Recon labels naming this block sit at its head: the label asm
+    * defines a named symbol (checked in codegen) at the address of
+    * the nop that follows it. */
+   for (unsigned s = 0; s < x->nr_recon_sites; s++) {
+      struct lgpu_recon_site *site = &x->recon_sites[s];
+      if (site->target != block || site->label_emitted)
+         continue;
+      site->label_emitted = true;
+      char asm_text[64];
+      snprintf(asm_text, sizeof(asm_text), "lgpu_recon_%u:\n\tnop",
+               site->label);
+      LLVMTypeRef asm_ty =
+         LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), NULL, 0, false);
+      LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                              strlen(asm_text), "", 0, true,
+                                              false, LLVMInlineAsmDialectATT,
+                                              false);
+      LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
+   }
+   x->cur_block = block;
+   x->cur_terminated = false;
+}
+
+/* Phi copies for the edge pred -> target, emitted at the end of the
+ * predecessor's code (before its branch). */
+static void
+emit_edge_stores(struct lgpu_xlate *x, nir_block *pred, nir_block *target)
+{
+   for (unsigned e = 0; e < x->nr_phi_edges; e++) {
+      const struct lgpu_phi_edge *edge = &x->phi_edges[e];
+      if (edge->pred != pred || x->def_block[edge->phi->index] != (int)target->index)
+         continue;
+      for (unsigned c = 0; c < edge->phi->num_components; c++) {
+         LLVMValueRef bits = def_comp_bits(x, edge->src, c);
+         if (!bits) {
+            xlate_fail(x, "phi edge source missing");
+            return;
+         }
+         LLVMBuildStore(
+            x->bld, bits,
+            x->def_slots[edge->phi->index * NIR_MAX_VEC_COMPONENTS + c]);
+      }
+   }
+}
+
+static void
+terminate_block(struct lgpu_xlate *x, struct lgpu_cf_ctx *ctx,
+                nir_block *fall_target)
+{
+   nir_block *block = x->cur_block;
+   if (!block || x->cur_terminated)
+      return;
+   nir_instr *last = nir_block_last_instr(block);
+   nir_jump_instr *jump =
+      last && last->type == nir_instr_type_jump ? nir_instr_as_jump(last)
+                                                : NULL;
+   if (jump) {
+      switch (jump->type) {
+      case nir_jump_return:
+         LLVMBuildBr(x->bld, x->exit_bb);
+         break;
+      case nir_jump_break:
+         if (!ctx->loop_exit) {
+            xlate_fail(x, "break outside a loop");
+            return;
+         }
+         emit_edge_stores(x, block, ctx->loop_exit);
+         if (!x->fail)
+            LLVMBuildBr(x->bld, x->block_bb[ctx->loop_exit->index]);
+         break;
+      case nir_jump_continue: {
+         nir_block *target = ctx->continue_target ? ctx->continue_target
+                                                  : ctx->loop_header;
+         if (!target) {
+            xlate_fail(x, "continue outside a loop");
+            return;
+         }
+         emit_edge_stores(x, block, target);
+         if (!x->fail)
+            LLVMBuildBr(x->bld, x->block_bb[target->index]);
+         break;
+      }
+      default:
+         xlate_fail(x, "goto jump outside S4 subset");
+         return;
+      }
+   } else {
+      nir_block *succ = fall_target ? fall_target : block->successors[0];
+      if (!succ || succ == x->end_block) {
+         LLVMBuildBr(x->bld, x->exit_bb);
+      } else {
+         emit_edge_stores(x, block, succ);
+         if (!x->fail)
+            LLVMBuildBr(x->bld, x->block_bb[succ->index]);
+      }
+   }
+   x->cur_terminated = true;
+}
+
+static void
+emit_instr(struct lgpu_xlate *x, nir_instr *instr)
+{
+   if (x->fail)
+      return;
+   switch (instr->type) {
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (x->tex_handle_defs && x->tex_handle_defs[alu->def.index])
+         break; /* bindless handle plumbing: skipped (S3) */
+      xlate_alu(x, alu);
+      break;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+      if (ii->def.num_components && x->tex_handle_defs &&
+          x->tex_handle_defs[ii->def.index])
+         break; /* bindless handle plumbing: skipped (S3) */
+      xlate_intrinsic(x, ii);
+      break;
+   }
+   case nir_instr_type_tex:
+      xlate_tex(x, nir_instr_as_tex(instr));
+      break;
+   case nir_instr_type_deref:
+      /* Dead after nir_lower_io: loads/stores were rewritten to
+       * intrinsics; the deref nodes themselves carry no code. */
+      break;
+   case nir_instr_type_load_const: {
+      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      if (x->tex_handle_defs && x->tex_handle_defs[lc->def.index])
+         break; /* bindless handle plumbing: skipped (S3) */
+      if (lc->def.bit_size != 32 && lc->def.bit_size != 64) {
+         xlate_fail(x, "load_const bit_size outside subset");
+         return;
+      }
+      LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < lc->def.num_components; i++)
+         comps[i] = LLVMConstInt(int_type(x, lc->def.bit_size),
+                                 lc->value[i].u64, false);
+      def_set(x, &lc->def, comps, lc->def.num_components, false);
+      break;
+   }
+   case nir_instr_type_jump:
+   case nir_instr_type_phi:
+      /* Jumps are block terminators (terminate_block); phis are
+       * materialized by edge stores (emit_edge_stores). */
+      break;
+   default:
+      xlate_fail(x, "instruction type outside subset");
+      break;
+   }
+}
+
+static void
+emit_block_instrs(struct lgpu_xlate *x, nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      emit_instr(x, instr);
+      if (x->fail)
+         return;
+   }
+}
+
+static bool emit_cf_list(struct lgpu_xlate *x, struct exec_list *list,
+                         nir_block *cont, struct lgpu_cf_ctx *ctx);
+
+static bool
+emit_if(struct lgpu_xlate *x, struct exec_list *list, nir_cf_node *node,
+        nir_block *cont, struct lgpu_cf_ctx *ctx)
+{
+   nir_if *f = nir_cf_node_as_if(node);
+   if (!x->cur_block || x->cur_terminated) {
+      xlate_fail(x, "if without an open condition block");
+      return false;
+   }
+   nir_block *cond_block = x->cur_block;
+   struct lgpu_recon_site *site = cf_find_site(x, f);
+   if (!site) {
+      xlate_fail(x, "if without a recon site");
+      return false;
+   }
+   nir_block *merge = cf_next_block(list, node, cont);
+   if (!merge) {
+      xlate_fail(x, "if without a merge block (emission)");
+      return false;
+   }
+   const bool has_then = !exec_list_is_empty(&f->then_list);
+   const bool has_else = !exec_list_is_empty(&f->else_list);
+   nir_block *then_entry = has_then ? nir_if_first_then_block(f) : merge;
+   nir_block *else_entry = has_else ? nir_if_first_else_block(f) : merge;
+
+   emit_setrecon(x, site);
+   LLVMValueRef cond = def_comp_as(x, f->condition.ssa, 0, false);
+   if (!cond) {
+      xlate_fail(x, "if condition missing");
+      return false;
+   }
+   LLVMValueRef c1 = LLVMBuildICmp(x->bld, LLVMIntNE, cond,
+                                   LLVMConstInt(LLVMTypeOf(cond), 0, false),
+                                   "");
+   /* Each arm is reached through a trampoline carrying that edge's
+    * phi stores (the stores must run only on the taken edge). */
+   LLVMBasicBlockRef tramp_t =
+      LLVMAppendBasicBlockInContext(x->ctx, x->func, "if.then.edge");
+   LLVMBasicBlockRef tramp_e =
+      LLVMAppendBasicBlockInContext(x->ctx, x->func, "if.else.edge");
+   LLVMBuildCondBr(x->bld, c1, tramp_t, tramp_e);
+   x->cur_terminated = true;
+
+   LLVMPositionBuilderAtEnd(x->bld, tramp_t);
+   emit_edge_stores(x, cond_block, then_entry);
+   if (x->fail)
+      return false;
+   LLVMBuildBr(x->bld, x->block_bb[then_entry->index]);
+
+   LLVMPositionBuilderAtEnd(x->bld, tramp_e);
+   emit_edge_stores(x, cond_block, else_entry);
+   if (x->fail)
+      return false;
+   LLVMBuildBr(x->bld, x->block_bb[else_entry->index]);
+
+   if (has_then) {
+      if (!emit_cf_list(x, &f->then_list, merge, ctx))
+         return false;
+      if (x->cur_block && !x->cur_terminated)
+         terminate_block(x, ctx, merge);
+      if (x->fail)
+         return false;
+   }
+   if (has_else) {
+      if (!emit_cf_list(x, &f->else_list, merge, ctx))
+         return false;
+      if (x->cur_block && !x->cur_terminated)
+         terminate_block(x, ctx, merge);
+      if (x->fail)
+         return false;
+   }
+   x->cur_block = NULL;
+   x->cur_terminated = true;
+   return true;
+}
+
+static bool
+emit_loop(struct lgpu_xlate *x, struct exec_list *list, nir_cf_node *node,
+          nir_block *cont, struct lgpu_cf_ctx *ctx)
+{
+   nir_loop *loop = nir_cf_node_as_loop(node);
+   nir_block *header = nir_loop_first_block(loop);
+   nir_block *exit = cf_next_block(list, node, cont);
+   if (!exit) {
+      xlate_fail(x, "loop without an exit block (emission)");
+      return false;
+   }
+   if (!x->cur_block || x->cur_terminated) {
+      xlate_fail(x, "loop without an open preheader block");
+      return false;
+   }
+   /* Preheader edge into the header (carries the loop phis). */
+   emit_edge_stores(x, x->cur_block, header);
+   if (x->fail)
+      return false;
+   LLVMBuildBr(x->bld, x->block_bb[header->index]);
+   x->cur_terminated = true;
+   x->cur_block = NULL;
+
+   struct lgpu_cf_ctx inner = { header, exit, NULL };
+   if (nir_loop_has_continue_construct(loop))
+      inner.continue_target = nir_loop_first_continue_block(loop);
+   if (!emit_cf_list(x, &loop->body, header, &inner))
+      return false;
+   /* Latch: the body's last block falls back to the header. */
+   if (x->cur_block && !x->cur_terminated)
+      terminate_block(x, &inner, header);
+   if (x->fail)
+      return false;
+   if (nir_loop_has_continue_construct(loop)) {
+      if (!emit_cf_list(x, &loop->continue_list, header, &inner))
+         return false;
+      if (x->cur_block && !x->cur_terminated)
+         terminate_block(x, &inner, header);
+      if (x->fail)
+         return false;
+   }
+   x->cur_block = NULL;
+   x->cur_terminated = true;
+   return true;
+}
+
+static bool
+emit_cf_list(struct lgpu_xlate *x, struct exec_list *list, nir_block *cont,
+             struct lgpu_cf_ctx *ctx)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (x->fail)
+         return false;
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         if (x->cur_block && !x->cur_terminated)
+            terminate_block(x, ctx, block);
          if (x->fail)
             return false;
-         switch (instr->type) {
-         case nir_instr_type_alu: {
-            nir_alu_instr *alu = nir_instr_as_alu(instr);
-            if (x->tex_handle_defs &&
-                x->tex_handle_defs[alu->def.index])
-               break; /* bindless handle plumbing: skipped (S3) */
-            xlate_alu(x, alu);
-            break;
-         }
-         case nir_instr_type_intrinsic: {
-            nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
-            if (ii->def.num_components && x->tex_handle_defs &&
-                x->tex_handle_defs[ii->def.index])
-               break; /* bindless handle plumbing: skipped (S3) */
-            xlate_intrinsic(x, ii);
-            break;
-         }
-         case nir_instr_type_tex:
-            xlate_tex(x, nir_instr_as_tex(instr));
-            break;
-         case nir_instr_type_deref:
-            /* Dead after nir_lower_io: loads/stores were rewritten to
-             * intrinsics; the deref nodes themselves carry no code. */
-            break;
-         case nir_instr_type_load_const: {
-            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
-            if (x->tex_handle_defs &&
-                x->tex_handle_defs[lc->def.index])
-               break; /* bindless handle plumbing: skipped (S3) */
-            if (lc->def.bit_size != 32) {
-               xlate_fail(x, "load_const bit_size outside S2 subset");
-               return false;
-            }
-            LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
-            for (unsigned i = 0; i < lc->def.num_components; i++)
-               comps[i] = LLVMConstInt(int_type(x, 32),
-                                       (uint32_t)lc->value[i].u64, false);
-            def_set(x, &lc->def, comps, lc->def.num_components, false);
-            break;
-         }
-         case nir_instr_type_jump: {
-            nir_jump_instr *jump = nir_instr_as_jump(instr);
-            if (jump->type != nir_jump_return) {
-               xlate_fail(x, "non-return jump (control flow) in subset");
-               return false;
-            }
-            break;
-         }
-         default:
-            xlate_fail(x, "instruction type outside S2 subset");
+         begin_block(x, block);
+         emit_block_instrs(x, block);
+         break;
+      }
+      case nir_cf_node_if:
+         if (!emit_if(x, list, node, cont, ctx))
             return false;
-         }
+         break;
+      case nir_cf_node_loop:
+         if (!emit_loop(x, list, node, cont, ctx))
+            return false;
+         break;
+      default:
+         xlate_fail(x, "cf node type outside S4 subset");
+         return false;
       }
    }
    return !x->fail;
 }
+
+static bool
+xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
+{
+   nir_index_blocks(impl);
+   x->end_block = impl->end_block;
+   if (!cf_prepass(x, impl))
+      return false;
+
+   /* One LLVM basic block per NIR block, created in block index
+    * order so the entry block (index 0) starts the function and
+    * the entry symbol stays at .text offset 0. */
+   x->block_bb = calloc(impl->num_blocks, sizeof(*x->block_bb));
+   if (!x->block_bb) {
+      xlate_fail(x, "out of memory (basic blocks)");
+      return false;
+   }
+   for (unsigned i = 0; i < impl->num_blocks; i++)
+      x->block_bb[i] = LLVMAppendBasicBlockInContext(x->ctx, x->func, "");
+   x->exit_bb = LLVMAppendBasicBlockInContext(x->ctx, x->func, "lgpu.exit");
+
+   struct lgpu_cf_ctx ctx = { NULL, NULL, NULL };
+   if (!emit_cf_list(x, &impl->body, NULL, &ctx))
+      return false;
+   if (x->cur_block && !x->cur_terminated)
+      terminate_block(x, &ctx, NULL);
+   if (x->fail)
+      return false;
+
+   /* Stage epilogue in the shared exit block. */
+   LLVMPositionBuilderAtEnd(x->bld, x->exit_bb);
+   if (x->stage == MESA_SHADER_FRAGMENT) {
+      if (!x->fs_color_written) {
+         xlate_fail(x, "FS writes no color output");
+         return false;
+      }
+      LLVMValueRef bits[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
+         bits[i] = LLVMBuildBitCast(x->bld, x->fs_color[i],
+                                    int_type(x, 32), "");
+      emit_rtwrite(x, bits, 0);
+   }
+   emit_endpgm(x);
+   LLVMBuildRetVoid(x->bld);
+   return !x->fail;
+}
+
 
 /* Emit the module through the RISC-V backend and extract .text. */
 static struct lp_lgpu_program *
@@ -1192,6 +2274,9 @@ codegen(struct lgpu_xlate *x)
       return NULL;
 
    struct lp_lgpu_program *prog = NULL;
+   uint64_t recon_addrs[256];
+   unsigned recon_labels[256];
+   unsigned nr_recon_addrs = 0;
    LLVMSectionIteratorRef sec = LLVMGetSections(of);
    for (; !LLVMIsSectionIteratorAtEnd(of, sec); LLVMMoveToNextSection(sec)) {
       const char *name = LLVMGetSectionName(sec);
@@ -1210,15 +2295,22 @@ codegen(struct lgpu_xlate *x)
       const size_t text_size = LLVMGetSectionSize(sec);
       const uint8_t *text = (const uint8_t *)LLVMGetSectionContents(sec);
       /* The entry symbol must sit at .text offset 0 (single function,
-       * defined first in the module). */
+       * defined first in the module). The same pass collects the
+       * lgpu_recon_* label addresses for the setrecon check below. */
       bool entry_at_zero = false;
       LLVMSymbolIteratorRef sym = LLVMGetSymbols(of);
       for (; !LLVMIsSymbolIteratorAtEnd(of, sym);
            LLVMMoveToNextSymbol(sym)) {
          const char *sname = LLVMGetSymbolName(sym);
-         if (sname && strcmp(sname, "lgpu_entry") == 0) {
+         if (!sname)
+            continue;
+         if (strcmp(sname, "lgpu_entry") == 0)
             entry_at_zero = LLVMGetSymbolAddress(sym) == 0;
-            break;
+         else if (strncmp(sname, "lgpu_recon_", 11) == 0 &&
+                  nr_recon_addrs < 256) {
+            recon_labels[nr_recon_addrs] = atoi(sname + 11);
+            recon_addrs[nr_recon_addrs] = LLVMGetSymbolAddress(sym);
+            nr_recon_addrs++;
          }
       }
       LLVMDisposeSymbolIterator(sym);
@@ -1236,6 +2328,46 @@ codegen(struct lgpu_xlate *x)
    }
    LLVMDisposeSectionIterator(sec);
    LLVMDisposeObjectFile(of);
+
+   /* S4: patch the setrecon placeholders. Each setrecon word's
+    * imm field carries its site's label number; replace it with
+    * the true byte offset to the label's address (from the symbol
+    * table above), checking the 13-bit range and that every site
+    * is patched exactly once. Any mismatch declines the variant
+    * instead of running a warp with a wrong reconvergence point. */
+   if (prog && x->nr_recon_sites > 0) {
+      unsigned found = 0;
+      bool ok = nr_recon_addrs == x->nr_recon_sites;
+      for (unsigned wi = 0; ok && wi < prog->n_words; wi++) {
+         const uint32_t w = prog->words[wi];
+         if ((w & 0x7F) != LGPU_OP_CUSTOM0 ||
+             ((w >> 25) & 0x7F) != LGPU_SETRECON_FUNCT7)
+            continue;
+         found++;
+         const unsigned label = (w >> 12) & 0x1FFF;
+         int64_t addr = -1;
+         for (unsigned li = 0; li < nr_recon_addrs; li++)
+            if (recon_labels[li] == label)
+               addr = (int64_t)recon_addrs[li];
+         const int64_t off = addr - (int64_t)wi * 4;
+         if (addr < 0 || off < -4096 || off > 4094 || (off & 3) != 0) {
+            ok = false;
+            break;
+         }
+         prog->words[wi] = (LGPU_SETRECON_FUNCT7 << 25) |
+                           ((uint32_t)(off & 0x1FFF) << 12) |
+                           LGPU_OP_CUSTOM0;
+      }
+      if (!ok || found != x->nr_recon_sites) {
+         if (lp_lgpu_debug_enabled())
+            fprintf(stderr, "lp_lgpu: setrecon fixup failed "
+                    "(sites %u, labels %u, setrecons %u)\n",
+                    x->nr_recon_sites, nr_recon_addrs, found);
+         free(prog->words);
+         free(prog);
+         prog = NULL;
+      }
+   }
 
    if (prog) {
       prog->stage = x->stage;
@@ -1266,6 +2398,12 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
       free(x);
       return NULL;
    }
+   /* Cold-cache shaders can arrive in register form (decl_reg /
+    * load_reg / store_reg intrinsics); the native JIT path lowers
+    * those to SSA before compiling, so do the same on the clone.
+    * (With a warm shader cache the serialized NIR is already SSA
+    * and this is a no-op.) */
+   NIR_PASS(_, x->nir, nir_lower_reg_intrinsics_to_ssa);
    NIR_PASS(_, x->nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             lgpu_type_size_vec4, 0);
 
@@ -1306,9 +2444,8 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
       x->func = LLVMAddFunction(x->mod, "lgpu_entry", fn_ty);
       for (unsigned i = 0; i < 4; i++)
          x->arg[i] = LLVMGetParam(x->func, i);
-      LLVMBasicBlockRef entry =
-         LLVMAppendBasicBlockInContext(x->ctx, x->func, "entry");
-      LLVMPositionBuilderAtEnd(x->bld, entry);
+      /* Basic blocks are created by the CF walker (xlate_function),
+       * in NIR block index order. */
    }
 
    for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
@@ -1317,25 +2454,11 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
    if (!xlate_function(x, impl))
       goto out;
 
-   if (stage == MESA_SHADER_FRAGMENT) {
-      if (!x->fs_color_written) {
-         xlate_fail(x, "FS writes no color output");
-         goto out;
-      }
-      LLVMValueRef bits[NIR_MAX_VEC_COMPONENTS];
-      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
-         bits[i] = LLVMBuildBitCast(x->bld, x->fs_color[i],
-                                    int_type(x, 32), "");
-      emit_rtwrite(x, bits, 0);
-   }
-   emit_endpgm(x);
-   LLVMBuildRetVoid(x->bld);
-
 out:
    if (x->fail) {
       if (lp_lgpu_debug_enabled()) {
          fprintf(stderr, "lp_lgpu: %s translation declined: %s\n",
-                 stage == MESA_SHADER_FRAGMENT ? "FS" : "VS",
+                 stage_name(x),
                  x->fail_reason);
          nir_print_shader(x->nir, stderr);
       }
@@ -1346,6 +2469,12 @@ out:
       if (x->ctx)
          LLVMContextDispose(x->ctx);
       free(x->defs);
+      free(x->block_bb);
+      free(x->def_slotted);
+      free(x->def_slots);
+      free(x->def_block);
+      free(x->phi_edges);
+      free(x->recon_sites);
       free(x->tex_handle_defs);
       free(x->handle_slot_img);
       free(x->handle_slot_samp);
@@ -1359,12 +2488,18 @@ out:
    LLVMDisposeModule(x->mod);
    LLVMContextDispose(x->ctx);
    free(x->defs);
+   free(x->block_bb);
+   free(x->def_slotted);
+   free(x->def_slots);
+   free(x->def_block);
+   free(x->phi_edges);
+   free(x->recon_sites);
    free(x->tex_handle_defs);
    free(x->handle_slot_img);
    free(x->handle_slot_samp);
    ralloc_free(x->nir);
       if (prog && lp_lgpu_debug_enabled()) {
-         fprintf(stderr, "lp_lgpu: %s words:", stage == MESA_SHADER_FRAGMENT ? "FS" : "VS");
+         fprintf(stderr, "lp_lgpu: %s words:", stage_name(x));
          for (unsigned wi = 0; wi < prog->n_words; wi++)
             fprintf(stderr, " %08x", prog->words[wi]);
          fprintf(stderr, "\n");
@@ -1372,7 +2507,7 @@ out:
    if (prog && lp_lgpu_debug_enabled())
       fprintf(stderr, "lp_lgpu: %s translated: %u words, %u interp "
               "channels, in %u / out %u slots\n",
-              stage == MESA_SHADER_FRAGMENT ? "FS" : "VS", prog->n_words,
+              stage_name(x), prog->n_words,
               prog->interp_channels, prog->nr_input_slots,
               prog->nr_output_slots);
    if (prog && lp_lgpu_debug_enabled())

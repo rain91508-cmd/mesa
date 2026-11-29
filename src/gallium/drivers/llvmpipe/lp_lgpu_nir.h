@@ -40,7 +40,7 @@ struct lp_lgpu_tex_slot {
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
-   unsigned stage;           /**< MESA_SHADER_VERTEX / MESA_SHADER_FRAGMENT */
+   unsigned stage;           /**< MESA_SHADER_VERTEX / FRAGMENT / COMPUTE */
    /** FS: number of flat interp channels (attr space) referenced. */
    unsigned interp_channels;
    /** VS: number of output slots (driver_location space) written. */
@@ -59,8 +59,10 @@ struct lp_lgpu_program {
 /* True when LGPU_DEBUG is set in the environment (read once, cached). */
 bool lp_lgpu_debug_enabled(void);
 
-/* Translate NIR for stage (MESA_SHADER_VERTEX or MESA_SHADER_FRAGMENT).
- * Returns NULL when the shader uses anything outside the S2 subset;
+/* Translate NIR for stage (MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT
+ * or MESA_SHADER_COMPUTE).
+ * Returns NULL when the shader uses anything outside the implemented
+ * subset;
  * the NIR passed in is never modified (translation works on a clone). */
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage);

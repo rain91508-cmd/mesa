@@ -29,6 +29,7 @@ files_llvmpipe = files(
   'lp_lgpu.c',
   'lp_lgpu.h',
   'lp_lgpu_fs.c',
+  'lp_lgpu_cs.c',
   'lp_lgpu_interp.c',
   'lp_lgpu_interp.h',
   'lp_lgpu_nir.c',

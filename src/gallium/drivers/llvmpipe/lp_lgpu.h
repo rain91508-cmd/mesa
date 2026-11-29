@@ -20,6 +20,8 @@ struct draw_vs_jit_context;
 struct draw_vertex_buffer;
 struct lp_fragment_shader_variant_key;
 struct lp_jit_context;
+struct lp_jit_cs_context;
+struct lp_jit_cs_thread_data;
 struct lp_jit_resources;
 struct lp_jit_thread_data;
 struct pipe_vertex_buffer;
@@ -70,5 +72,20 @@ bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                          unsigned start_instance,
                          const unsigned *fetch_elts,
                          unsigned draw_id, unsigned view_id);
+
+/* Compute side (lp_lgpu_cs.c, S4). Called from cs_exec_fn instead
+ * of the variant's JIT function when the variant carries a
+ * translated program; the argument list mirrors lp_jit_cs_func
+ * with the program prepended. */
+void lp_lgpu_cs_func(const void *prog,
+                     const struct lp_jit_cs_context *context,
+                     const struct lp_jit_resources *resources,
+                     uint32_t x, uint32_t y, uint32_t z,
+                     uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+                     uint32_t grid_size_x, uint32_t grid_size_y,
+                     uint32_t grid_size_z,
+                     uint32_t work_dim, uint32_t draw_id,
+                     struct vertex_header *io,
+                     struct lp_jit_cs_thread_data *thread_data);
 
 #endif

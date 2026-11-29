@@ -96,6 +96,10 @@ struct lp_compute_shader_variant
 
    lp_jit_cs_func jit_function;
 
+   /* LGPU sim (S4): translated Xlgpu program for this variant
+    * (struct lp_lgpu_program), or NULL when native. */
+   void *lgpu_prog;
+
    /* Total number of LLVM instructions generated */
    unsigned nr_instrs;
 
