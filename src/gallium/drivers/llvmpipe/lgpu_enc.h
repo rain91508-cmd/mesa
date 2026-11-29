@@ -65,6 +65,18 @@
 #define LGPU_PARAM_SAMP_TABLE_BYTES_QW 3u
 #define LGPU_PARAM_FIRST_HANDLE_QW 4u
 
+/* SFU group (custom-0; funct7 = op, funct3 = 0, rs2 = 0). */
+#define LGPU_SFU_RCP_FUNCT7 0x20u
+#define LGPU_SFU_RSQRT_FUNCT7 0x21u
+#define LGPU_SFU_SQRT_APPROX_FUNCT7 0x22u
+#define LGPU_SFU_SIN_FUNCT7 0x23u
+#define LGPU_SFU_COS_FUNCT7 0x24u
+#define LGPU_SFU_EXP2_FUNCT7 0x25u
+#define LGPU_SFU_LOG2_FUNCT7 0x26u
+
+/* FS position coefficients qword (FS param block; isa/lgpu_isa.py). */
+#define LGPU_PARAM_FS_POS_QW 68u
+
 /* SLM aperture base (spec section 6). */
 #define LGPU_SLM_APERTURE_BASE 0xFFFE00000000ull
 
@@ -101,5 +113,19 @@
 #define LGPU_CSR_WARPWIDTH 0x8E0u
 #define LGPU_CSR_STAGE 0x8E1u
 #define LGPU_CSR_SLMSIZE 0x8E2u
+
+/* FS constant-buffer bases (S5, fork-local addition -- not yet in
+ * the generated header): FS load_ubo (llvmpipe carries Vulkan push
+ * constants as UBO 0) reads bases published at param qwords 36..51
+ * (after the tex handle area at qwords 4..35). */
+#define LGPU_PARAM_FS_CONST_BASE_QW 36u
+
+/* setrecon.far (S5, fork-local extension -- proposed pin, not yet
+ * in the generated header): custom-0 funct7 = 0x04, signed byte
+ * offset split imm[12:0] -> bits [24:12], imm[17:13] -> bits [11:7];
+ * range +-128 KiB. Emitted only by the translator's setrecon fixup
+ * when the pinned 13-bit form cannot reach the reconvergence point
+ * (large shaders: the fractal FS's sites sit up to ~74 KiB away). */
+#define LGPU_SETRECON_FAR_FUNCT7 0x04u
 
 #endif /* LGPU_ENC_H */
