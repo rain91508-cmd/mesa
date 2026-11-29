@@ -426,15 +426,33 @@ lp_lgpu_fs_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
    return true;
 }
 
+/* Capture mode (LGPU_CAPTURE env, used by the block pipeline's
+ * COMP step): the translator runs and dumps words for variants
+ * the sim execution path does not support -- notably depth-tested
+ * pipelines, where depth is the block pipeline's BE/ZS function,
+ * not the FS's. Execution in capture mode still runs the LGPU FS
+ * function (which ignores depth), so capture renders are not
+ * reference images; only the word dump is consumed. Default sim
+ * behavior (no env) is unchanged. */
+static bool
+lp_lgpu_capture_mode(void)
+{
+   static int cached = -1;
+   if (cached < 0)
+      cached = getenv("LGPU_CAPTURE") != NULL ? 1 : 0;
+   return cached != 0;
+}
+
 bool
 lp_lgpu_fs_variant_supported(const struct lp_fragment_shader_variant_key *key)
 {
+   const bool capture = lp_lgpu_capture_mode();
    return key->nr_cbufs == 1 &&
           key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM &&
-          key->zsbuf_format == PIPE_FORMAT_NONE &&
+          (capture || key->zsbuf_format == PIPE_FORMAT_NONE) &&
           key->cbuf_nr_samples[0] == 1 &&
           !key->multisample &&
-          !key->depth.enabled &&
+          (capture || !key->depth.enabled) &&
           !key->alpha.enabled &&
           !key->blend.logicop_enable &&
           !key->blend.alpha_to_coverage &&
