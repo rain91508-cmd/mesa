@@ -1360,6 +1360,19 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       if (cs_stage(x))
          cs_sysval3(x, instr, LGPU_CSR_WGSIZE_X);
       break;
+   case nir_intrinsic_load_vertex_id: {
+      /* M3 (block-validation phase): the VS system value behind
+       * gl_VertexIndex; the CSR provider (VS shim / SH block)
+       * serves LGPU_CSR_VERTEXID per lane. Needed by shaders that
+       * source their position from the vertex index alone (no
+       * vertex elements), e.g. fullscreen-triangle VSes. */
+      if (x->stage != MESA_SHADER_VERTEX)
+         break;
+      LLVMValueRef v = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_VERTEXID),
+                                      int_type(x, 32), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
    case nir_intrinsic_load_global_invocation_id: {
       if (!cs_stage(x))
          break;

@@ -101,9 +101,30 @@ lp_lgpu_vs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    }
 }
 
+/* Capture mode (LGPU_CAPTURE env), mirroring lp_lgpu_fs.c: the
+ * block pipeline's COMP runs the ICD in this mode to extract word
+ * streams; subset widenings for capture live behind it. */
+static bool
+lp_lgpu_vs_capture_mode(void)
+{
+   static int cached = -1;
+   if (cached < 0)
+      cached = getenv("LGPU_CAPTURE") != NULL ? 1 : 0;
+   return cached != 0;
+}
+
 bool
 lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
 {
+   /* M3 widening (block-validation phase): a zero-element VS
+    * sources everything from system values (gl_VertexIndex) and
+    * marshals trivially -- nr_in_slots is 0, so the fetch loop in
+    * the jit func never touches an element or a vertex buffer.
+    * Admitted under LGPU_CAPTURE only, mirroring the M2 FS
+    * widening discipline; the block GEOM/SH path is the gate. */
+   if (key->nr_vertex_elements == 0 && lp_lgpu_vs_capture_mode() &&
+       !key->has_gs_or_tes && !key->need_edgeflags && !key->clip_user)
+      return true;
    if (key->nr_vertex_elements != 2 || key->has_gs_or_tes ||
        key->need_edgeflags || key->clip_user)
       return false;
