@@ -34,6 +34,7 @@
 #include <llvm-c/Object.h>
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
+#include <llvm-c/Support.h>
 
 /* Per-target init entry points (extern "C" in libLLVM). */
 void LLVMInitializeRISCVTargetInfo(void);
@@ -132,8 +133,16 @@ struct lgpu_xlate {
    nir_block *end_block;           /* impl end block (= exit) */
    bool cur_terminated;
 
-   /* FS color output collected from store_output (FRAG_RESULT_DATA0). */
+   /* FS color output collected from store_output (FRAG_RESULT_DATA0).
+    * S5: the producing def + component are recorded alongside, so
+    * the exit-block epilogue can reload the value through
+    * def_comp_as (a def used cross-block is slotted; reading the
+    * raw LLVM value in the exit block would not dominate it when
+    * the store sits under divergent control flow -- the S4 FS
+    * limitation the fractal shader hits). */
    LLVMValueRef fs_color[NIR_MAX_VEC_COMPONENTS];
+   nir_def *fs_color_def[NIR_MAX_VEC_COMPONENTS];
+   unsigned fs_color_comp[NIR_MAX_VEC_COMPONENTS];
    bool fs_color_written;
 };
 
@@ -442,6 +451,209 @@ emit_csrr(struct lgpu_xlate *x, uint32_t csr)
                                            strlen(constraints), true, false,
                                            LLVMInlineAsmDialectATT, false);
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
+}
+
+/* ------------------------------------------------------------------ */
+/* S5: LLVM intrinsic helpers + the SFU emitter. The intrinsics used  */
+/* here (fma, minnum, maxnum, sqrt, round) all lower to pure RISC-V  */
+/* instruction sequences on this target (verified with llc against  */
+/* the deps LLVM 20.1.8: fma -> fmadd.s, minnum -> fmin.s, sqrt ->    */
+/* fsqrt.s, round -> a magic-constant + fcvt RMM sequence), so no    */
+/* libcall relocation ever reaches .text.                            */
+/* ------------------------------------------------------------------ */
+
+static LLVMValueRef
+intrinsic_decl(struct lgpu_xlate *x, const char *name, LLVMTypeRef *types,
+               unsigned ntypes)
+{
+   const unsigned id = LLVMLookupIntrinsicID(name, strlen(name));
+   if (!id)
+      return NULL;
+   return LLVMGetIntrinsicDeclaration(x->mod, id, types, ntypes);
+}
+
+static LLVMValueRef
+emit_fma32(struct lgpu_xlate *x, LLVMValueRef a, LLVMValueRef b,
+           LLVMValueRef c)
+{
+   LLVMTypeRef ty = f32_type(x);
+   LLVMValueRef fn = intrinsic_decl(x, "llvm.fma", &ty, 1);
+   LLVMTypeRef pty[3] = { ty, ty, ty };
+   LLVMValueRef args[3] = { a, b, c };
+   return LLVMBuildCall2(x->bld, LLVMFunctionType(ty, pty, 3, false), fn,
+                         args, 3, "");
+}
+
+static LLVMValueRef
+emit_minmax32(struct lgpu_xlate *x, bool is_min, LLVMValueRef a,
+              LLVMValueRef b)
+{
+   /* llvm.minnum/maxnum lower to fmin.s/fmax.s, whose semantics are
+    * exactly NIR fmin/fmax and RISC-V: a NaN operand yields the
+    * other operand, both NaN yields the canonical NaN, and
+    * min(+0,-0) = -0 / max(+0,-0) = +0. The interpreter's fmin_s /
+    * fmax_s implement the same rules (verified in S5). */
+   LLVMTypeRef ty = f32_type(x);
+   LLVMValueRef fn = intrinsic_decl(x, is_min ? "llvm.minnum" : "llvm.maxnum",
+                                    &ty, 1);
+   LLVMTypeRef pty[2] = { ty, ty };
+   LLVMValueRef args[2] = { a, b };
+   return LLVMBuildCall2(x->bld, LLVMFunctionType(ty, pty, 2, false), fn,
+                         args, 2, "");
+}
+
+static LLVMValueRef
+emit_sqrt32(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef ty = f32_type(x);
+   LLVMValueRef fn = intrinsic_decl(x, "llvm.sqrt", &ty, 1);
+   return LLVMBuildCall2(x->bld, LLVMFunctionType(ty, &ty, 1, false), fn,
+                         &a, 1, "");
+}
+
+static LLVMValueRef
+emit_round32(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef ty = f32_type(x);
+   LLVMValueRef fn = intrinsic_decl(x, "llvm.round", &ty, 1);
+   return LLVMBuildCall2(x->bld, LLVMFunctionType(ty, &ty, 1, false), fn,
+                         &a, 1, "");
+}
+
+/* One SFU instruction (custom-0, funct7 = op): stage the source in
+ * ft11 (f31), emit the word with rs1 = rd = ft11, move the result
+ * back out -- the same staging pattern as emit_interp. */
+static LLVMValueRef
+emit_sfu(struct lgpu_xlate *x, unsigned funct7, LLVMValueRef src)
+{
+   const uint32_t word = (funct7 << 25) | (31 << 15) /* rs1 = ft11 */ |
+                         (31 << 7) /* rd = ft11 */ | LGPU_OP_CUSTOM0;
+   char asm_text[96];
+   snprintf(asm_text, sizeof(asm_text),
+            "fmv.w.x ft11, $1\n\t.word 0x%08x\n\tfmv.x.w $0, ft11", word);
+   const char *constraints = "=r,r,~{f31}";
+   LLVMTypeRef asm_ty = LLVMFunctionType(int_type(x, 32),
+                                         (LLVMTypeRef[]){ int_type(x, 32) },
+                                         1, false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, src, int_type(x, 32), "");
+   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, &bits, 1, "");
+   return LLVMBuildBitCast(x->bld, call, f32_type(x), "");
+}
+
+/* An f32 constant from its exact bit pattern. */
+static LLVMValueRef
+f32_const_bits(struct lgpu_xlate *x, uint32_t bits)
+{
+   return LLVMBuildBitCast(
+      x->bld, LLVMConstInt(int_type(x, 32), bits, false), f32_type(x), "");
+}
+
+/* Range reduction for fsin/fcos (S5): the SFU hardware domain is
+ * [-pi, pi], so reduce x by kf = round(x / (2pi)) with the two-term
+ * Cody-Waite split 2pi ~= C1 + C2:
+ *   C0 = f32(1/(2pi)) = 0.15915493667125702  (bits 0x3E22F983)
+ *   C1 = f32(2pi)     = 6.2831854820251465   (bits 0x40C90FDB)
+ *   C2 = f32(2pi - C1) = -1.7484555314695172e-07 (bits 0xB43BBD2E)
+ * r = fmaf(-kf, C1, x); r = fmaf(-kf, C2, r). For |x| <= pi the
+ * product x*C0 rounds to at most 0.5 in magnitude and the only
+ * nonzero kf case is the hairline at |x| = f32(pi) itself, where
+ * r lands within ~2e-7 of -+pi -- inside the SFU domain and within
+ * its error class; for all smaller |x|, kf = 0 and the reduction is
+ * an exact identity (both fmaf steps add -0). The fractal shader
+ * feeds |args| up to 8*pi (kf up to 4), where the residual 2pi
+ * representation error contributes < 1e-7 rad. */
+static LLVMValueRef
+emit_trig_reduce(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMValueRef kf = emit_round32(
+      x, LLVMBuildFMul(x->bld, a, f32_const_bits(x, 0x3E22F983u), ""));
+   LLVMValueRef r = emit_fma32(x, LLVMBuildFNeg(x->bld, kf, ""),
+                               f32_const_bits(x, 0x40C90FDBU), a);
+   r = emit_fma32(x, LLVMBuildFNeg(x->bld, kf, ""),
+                  f32_const_bits(x, 0xB43BBD2Eu), r);
+   return r;
+}
+
+/* nir ftrunc via an i64 round trip: FPToSI lowers to fcvt.l.s with
+ * rm = RTZ (truncation), SIToFP back to fcvt.s.l. Caveat (S5):
+ * |x| >= 2^63 saturates at the fcvt instead of producing the exact
+ * integer-valued float; shader values are far below that. */
+static LLVMValueRef
+emit_ftrunc32(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMValueRef i = LLVMBuildFPToSI(x->bld, a,
+                                    LLVMInt64TypeInContext(x->ctx), "");
+   return LLVMBuildSIToFP(x->bld, i, f32_type(x), "");
+}
+
+/* copysign(mag, sign_src) from integer bit ops. */
+static LLVMValueRef
+emit_copysign32(struct lgpu_xlate *x, LLVMValueRef mag, LLVMValueRef sign_src)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef mb = LLVMBuildBitCast(x->bld, mag, i32, "");
+   LLVMValueRef sb = LLVMBuildBitCast(x->bld, sign_src, i32, "");
+   LLVMValueRef bits = LLVMBuildOr(
+      x->bld,
+      LLVMBuildAnd(x->bld, mb, LLVMConstInt(i32, 0x7FFFFFFFu, false), ""),
+      LLVMBuildAnd(x->bld, sb, LLVMConstInt(i32, 0x80000000u, false), ""),
+      "");
+   return LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
+}
+
+/* Load one f32 from the FS param block (a0 + byte offset). */
+static LLVMValueRef
+param_f32(struct lgpu_xlate *x, unsigned byte_off)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef addr = LLVMBuildAdd(x->bld, x->arg[0],
+                                    LLVMConstInt(i64, byte_off, false), "");
+   LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
+                                        LLVMPointerType(f32_type(x), 0), "");
+   LLVMValueRef v = LLVMBuildLoad2(x->bld, f32_type(x), ptr, "");
+   LLVMSetAlignment(v, 4);
+   return v;
+}
+
+/* gl_FragCoord (S5), reproducing llvmpipe's lp_bld_interp.c exactly:
+ * chan 0/1 are the pixel coords + 0.5 (interp_attrib's pixoff form),
+ * chan 2/3 are interp_attrib_linear over the position slot's z/w
+ * plane coefficients -- NO perspective divide. The coefficients are
+ * the six f32 at param byte offset LGPU_PARAM_FS_POS_QW*8, filled
+ * by the FS shim from the JIT a0/dadx/dady arrays (coefficient
+ * indices 2 and 3). pxf/pyf are the fcvt'd pix.x/pix.y CSRs. */
+static void
+xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
+{
+   const unsigned comp0 = nir_intrinsic_component(instr);
+   const unsigned ncomp = instr->def.num_components;
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef px = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_PIX_X),
+                                    i32, "");
+   LLVMValueRef py = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_PIX_Y),
+                                    i32, "");
+   LLVMValueRef pxf = LLVMBuildSIToFP(x->bld, px, f32_type(x), "");
+   LLVMValueRef pyf = LLVMBuildSIToFP(x->bld, py, f32_type(x), "");
+   const unsigned base = LGPU_PARAM_FS_POS_QW * 8;
+   LLVMValueRef all[4];
+   all[0] = LLVMBuildFAdd(x->bld, pxf,
+                          LLVMConstReal(f32_type(x), 0.5), "");
+   all[1] = LLVMBuildFAdd(x->bld, pyf,
+                          LLVMConstReal(f32_type(x), 0.5), "");
+   all[2] = emit_fma32(x, param_f32(x, base + 4), pxf,
+                       param_f32(x, base + 0));
+   all[2] = emit_fma32(x, param_f32(x, base + 8), pyf, all[2]);
+   all[3] = emit_fma32(x, param_f32(x, base + 16), pxf,
+                       param_f32(x, base + 12));
+   all[3] = emit_fma32(x, param_f32(x, base + 20), pyf, all[3]);
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < ncomp; i++)
+      comps[i] = all[comp0 + i];
+   def_set(x, &instr->def, comps, ncomp, true);
 }
 
 /* Load param-block qword `qw` (the a0 pointer plus a qword index),
@@ -899,11 +1111,12 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
 
-   /* Fragment: interp per component. */
+   /* Fragment: the position slot is gl_FragCoord (S5). */
    if (x->in_is_position[base]) {
-      xlate_fail(x, "load_input of position slot (system value path)");
+      xlate_load_fragcoord(x, instr);
       return;
    }
+   /* Fragment: interp per component. */
    const int mode = x->in_interp_mode[base];
    if (mode < 0 || !x->in_is_float[base]) {
       xlate_fail(x, "load_input of unknown/non-float FS input");
@@ -974,6 +1187,8 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          return;
       }
       x->fs_color[comp0 + i] = v;
+      x->fs_color_def[comp0 + i] = instr->src[0].ssa;
+      x->fs_color_comp[comp0 + i] = i;
    }
    x->fs_color_written = true;
 }
@@ -1198,6 +1413,17 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_ubo: {
+      if (x->stage == MESA_SHADER_FRAGMENT) {
+         /* FS (S5): llvmpipe carries the Vulkan push constants as
+          * UBO 0; the FS shim publishes every constant buffer's base
+          * at param qwords LGPU_PARAM_FS_CONST_BASE_QW + idx. The
+          * access form is the CS one (index src, offset src). */
+         LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_FS_CONST_BASE_QW,
+                                            &instr->src[0], &instr->src[1]);
+         if (addr)
+            cs_load(x, instr, addr);
+         break;
+      }
       if (!cs_stage(x))
          break;
       LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_CS_CONST_BASE_QW,
@@ -1352,6 +1578,27 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       return;
    }
 
+   if (op == nir_op_ffma || op == nir_op_ffma_weak) {
+      /* ffma_weak permits unfused mul+add; the fused form is what
+       * the native path contracts to as well, and the interpreter
+       * executes fmadd.s exactly. */
+      for (unsigned c = 0; c < ncomp; c++) {
+         LLVMValueRef fa = def_comp_as(x, alu->src[0].src.ssa,
+                                       alu->src[0].swizzle[c], true);
+         LLVMValueRef fb = def_comp_as(x, alu->src[1].src.ssa,
+                                       alu->src[1].swizzle[c], true);
+         LLVMValueRef fc = def_comp_as(x, alu->src[2].src.ssa,
+                                       alu->src[2].swizzle[c], true);
+         if (!fa || !fb || !fc) {
+            xlate_fail(x, "ffma source missing");
+            return;
+         }
+         comps[c] = emit_fma32(x, fa, fb, fc);
+      }
+      def_set(x, def, comps, ncomp, true);
+      return;
+   }
+
    const nir_op_info *info = &nir_op_infos[op];
    const bool out_float = (info->output_type & nir_type_float) != 0;
    if (def->bit_size == 64 && out_float) {
@@ -1396,11 +1643,34 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       case nir_op_iadd: r = LLVMBuildAdd(x->bld, a, b, ""); break;
       case nir_op_isub: r = LLVMBuildSub(x->bld, a, b, ""); break;
       case nir_op_imul: r = LLVMBuildMul(x->bld, a, b, ""); break;
-      case nir_op_ineg: r = LLVMBuildNeg(x->bld, a, ""); break;
+      case nir_op_ineg: {
+         /* Same width discipline as inot: negate at the def's bit
+          * size so narrow values stay clean in their i32 lane. */
+         r = LLVMBuildNeg(x->bld, a, "");
+         if (def->bit_size < 32)
+            r = LLVMBuildAnd(x->bld, r,
+                             LLVMConstInt(LLVMTypeOf(r),
+                                          (1ull << def->bit_size) - 1,
+                                          false), "");
+         break;
+      }
       case nir_op_iand: r = LLVMBuildAnd(x->bld, a, b, ""); break;
       case nir_op_ior:  r = LLVMBuildOr(x->bld, a, b, ""); break;
       case nir_op_ixor: r = LLVMBuildXor(x->bld, a, b, ""); break;
-      case nir_op_inot: r = LLVMBuildNot(x->bld, a, ""); break;
+      case nir_op_inot: {
+         /* NIR bools (and narrow ints) live in i32 lanes as clean
+          * low-bit values (comparisons zext to i32). A full-width
+          * NOT would set every high bit, making the result nonzero
+          * under both inputs -- an inot-guarded branch would always
+          * take the same side. Mask to the def's bit size. */
+         r = LLVMBuildNot(x->bld, a, "");
+         if (def->bit_size < 32)
+            r = LLVMBuildAnd(x->bld, r,
+                             LLVMConstInt(LLVMTypeOf(r),
+                                          (1ull << def->bit_size) - 1,
+                                          false), "");
+         break;
+      }
       case nir_op_ishl: r = LLVMBuildShl(x->bld, a, b, ""); break;
       case nir_op_ishr: r = LLVMBuildAShr(x->bld, a, b, ""); break;
       case nir_op_ushr: r = LLVMBuildLShr(x->bld, a, b, ""); break;
@@ -1518,6 +1788,104 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildSelect(x->bld, c1, tv, fv, "");
          break;
       }
+      case nir_op_fmin: r = emit_minmax32(x, true, a, b); break;
+      case nir_op_fmax: r = emit_minmax32(x, false, a, b); break;
+      case nir_op_fsqrt: r = emit_sqrt32(x, a); break;
+      case nir_op_frcp:
+         /* Exact: gallivm's lp_build_rcp is an IEEE FDiv in this
+          * build (the RCPPS path is disabled), NOT sfu.rcp. */
+         r = LLVMBuildFDiv(x->bld, LLVMConstReal(f32_type(x), 1.0), a, "");
+         break;
+      case nir_op_frsq: {
+         /* Exact: lp_build_rsqrt is rcp(sqrt(x)) -- an exact divide
+          * of the exact sqrt, NOT sfu.rsqrt. */
+         LLVMValueRef sq = emit_sqrt32(x, a);
+         r = LLVMBuildFDiv(x->bld, LLVMConstReal(f32_type(x), 1.0), sq, "");
+         break;
+      }
+      case nir_op_fexp2: r = emit_sfu(x, LGPU_SFU_EXP2_FUNCT7, a); break;
+      case nir_op_flog2: r = emit_sfu(x, LGPU_SFU_LOG2_FUNCT7, a); break;
+      case nir_op_fpow: {
+         /* SFU-class by design (plan-sanctioned divergence from
+          * native): pow(x, y) = exp2(y * log2(x)). */
+         LLVMValueRef lg = emit_sfu(x, LGPU_SFU_LOG2_FUNCT7, a);
+         r = emit_sfu(x, LGPU_SFU_EXP2_FUNCT7,
+                      LLVMBuildFMul(x->bld, lg, b, ""));
+         break;
+      }
+      case nir_op_fsin:
+         r = emit_sfu(x, LGPU_SFU_SIN_FUNCT7, emit_trig_reduce(x, a));
+         break;
+      case nir_op_fcos:
+         r = emit_sfu(x, LGPU_SFU_COS_FUNCT7, emit_trig_reduce(x, a));
+         break;
+      case nir_op_ftrunc: r = emit_ftrunc32(x, a); break;
+      case nir_op_ffloor: {
+         LLVMValueRef t = emit_ftrunc32(x, a);
+         LLVMValueRef gt = LLVMBuildFCmp(x->bld, LLVMRealOGT, t, a, "");
+         r = LLVMBuildSelect(
+            x->bld, gt,
+            LLVMBuildFSub(x->bld, t, LLVMConstReal(f32_type(x), 1.0), ""),
+            t, "");
+         break;
+      }
+      case nir_op_fceil: {
+         LLVMValueRef t = emit_ftrunc32(x, a);
+         LLVMValueRef lt = LLVMBuildFCmp(x->bld, LLVMRealOLT, t, a, "");
+         r = LLVMBuildSelect(
+            x->bld, lt,
+            LLVMBuildFAdd(x->bld, t, LLVMConstReal(f32_type(x), 1.0), ""),
+            t, "");
+         break;
+      }
+      case nir_op_fround_even: {
+         /* Round to nearest, ties to even, via the 1.5*2^23 magic
+          * add (exact identity for |x| >= 2^23, where every float
+          * is already an integer). Note: this Mesa's opcode set has
+          * no ties-away frnd op (GLSL round() reaches NIR already
+          * lowered by the SPIR-V frontend); the ties-away form, if
+          * it ever appears, is trunc(x + copysign(0.5, x)) built
+          * from emit_ftrunc32 + emit_copysign32. */
+         LLVMValueRef magic = LLVMConstReal(f32_type(x), 12582912.0);
+         r = LLVMBuildFSub(
+            x->bld, LLVMBuildFAdd(x->bld, a, magic, ""), magic, "");
+         break;
+      }
+      case nir_op_fsign: {
+         LLVMValueRef eq = LLVMBuildFCmp(x->bld, LLVMRealOEQ, a,
+                                         LLVMConstReal(f32_type(x), 0.0),
+                                         "");
+         LLVMValueRef cs = emit_copysign32(
+            x, LLVMConstReal(f32_type(x), 1.0), a);
+         r = LLVMBuildSelect(x->bld, eq,
+                             LLVMConstReal(f32_type(x), 0.0), cs, "");
+         break;
+      }
+      case nir_op_b2f32: {
+         LLVMValueRef ne = LLVMBuildICmp(
+            x->bld, LLVMIntNE, a, LLVMConstInt(LLVMTypeOf(a), 0, false),
+            "");
+         r = LLVMBuildSelect(x->bld, ne,
+                             LLVMConstReal(f32_type(x), 1.0),
+                             LLVMConstReal(f32_type(x), 0.0), "");
+         break;
+      }
+      case nir_op_imin:
+         r = LLVMBuildSelect(
+            x->bld, LLVMBuildICmp(x->bld, LLVMIntSLT, a, b, ""), a, b, "");
+         break;
+      case nir_op_imax:
+         r = LLVMBuildSelect(
+            x->bld, LLVMBuildICmp(x->bld, LLVMIntSGT, a, b, ""), a, b, "");
+         break;
+      case nir_op_umin:
+         r = LLVMBuildSelect(
+            x->bld, LLVMBuildICmp(x->bld, LLVMIntULT, a, b, ""), a, b, "");
+         break;
+      case nir_op_umax:
+         r = LLVMBuildSelect(
+            x->bld, LLVMBuildICmp(x->bld, LLVMIntUGT, a, b, ""), a, b, "");
+         break;
       default:
          xlate_fail(x, "alu op outside S2 subset");
          return;
@@ -1994,6 +2362,17 @@ emit_instr(struct lgpu_xlate *x, nir_instr *instr)
       /* Dead after nir_lower_io: loads/stores were rewritten to
        * intrinsics; the deref nodes themselves carry no code. */
       break;
+   case nir_instr_type_undef: {
+      /* Undefined SSA values (S5: the fractal FS carries one for
+       * the unused FragCoord padding): any value is legal, use 0. */
+      nir_undef_instr *undef = nir_instr_as_undef(instr);
+      LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < undef->def.num_components; i++)
+         comps[i] = LLVMConstInt(int_type(x, undef->def.bit_size), 0,
+                                 false);
+      def_set(x, &undef->def, comps, undef->def.num_components, false);
+      break;
+   }
    case nir_instr_type_load_const: {
       nir_load_const_instr *lc = nir_instr_as_load_const(instr);
       if (x->tex_handle_defs && x->tex_handle_defs[lc->def.index])
@@ -2225,9 +2604,19 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
          return false;
       }
       LLVMValueRef bits[NIR_MAX_VEC_COMPONENTS];
-      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
-         bits[i] = LLVMBuildBitCast(x->bld, x->fs_color[i],
-                                    int_type(x, 32), "");
+      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+         LLVMValueRef v = x->fs_color[i];
+         if (x->fs_color_def[i]) {
+            /* Reload through the def slot (see the fs_color_def
+             * comment): valid here even when the producing def was
+             * computed under divergent control flow. */
+            LLVMValueRef rv = def_comp_as(x, x->fs_color_def[i],
+                                          x->fs_color_comp[i], true);
+            if (rv)
+               v = rv;
+         }
+         bits[i] = LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
+      }
       emit_rtwrite(x, bits, 0);
    }
    emit_endpgm(x);
@@ -2246,6 +2635,23 @@ codegen(struct lgpu_xlate *x)
    LLVMInitializeRISCVTargetMC();
    LLVMInitializeRISCVAsmPrinter();
    LLVMInitializeRISCVAsmParser();
+
+   /* The interpreter executes raw .text with no loader, so the module
+    * must be relocation-free.  By default the RISC-V backend loads
+    * general FP constants from a .rodata constant pool via %hi/%lo
+    * pairs -- those are .text relocations and the pooled bytes would
+    * never be loaded (S5: the fractal FS is the first shader with
+    * non-lui-materializable constants; the pool loads silently read
+    * address 0).  Force register materialization of FP immediates
+    * (worst case lui+addiw+fmv for f32, a bounded sequence for f64)
+    * and of large integer constants instead. */
+   static bool llc_opts_done;
+   if (!llc_opts_done) {
+      llc_opts_done = true;
+      const char *llc_argv[] = { "lgpu", "--riscv-lower-fpimm-cost=16",
+                                 "--riscv-disable-using-constant-pool-for-large-ints" };
+      LLVMParseCommandLineOptions(3, llc_argv, "lgpu codegen");
+   }
 
    LLVMTargetRef target;
    if (LLVMGetTargetFromTriple("riscv64-unknown-elf", &target, &err)) {
@@ -2272,6 +2678,25 @@ codegen(struct lgpu_xlate *x)
    LLVMObjectFileRef of = LLVMCreateObjectFile(obj);
    if (!of)
       return NULL;
+
+   /* Belt and braces: any non-empty .rela.text section means .text
+    * carries relocations, whatever the iterator query below says. */
+   {
+      LLVMSectionIteratorRef rs = LLVMGetSections(of);
+      for (; !LLVMIsSectionIteratorAtEnd(of, rs);
+           LLVMMoveToNextSection(rs)) {
+         const char *rname = LLVMGetSectionName(rs);
+         if (rname && strcmp(rname, ".rela.text") == 0 &&
+             LLVMGetSectionSize(rs) > 0) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: .rela.text present (relocations)\n");
+            LLVMDisposeSectionIterator(rs);
+            LLVMDisposeObjectFile(of);
+            return NULL;
+         }
+      }
+      LLVMDisposeSectionIterator(rs);
+   }
 
    struct lp_lgpu_program *prog = NULL;
    uint64_t recon_addrs[256];
@@ -2350,13 +2775,33 @@ codegen(struct lgpu_xlate *x)
             if (recon_labels[li] == label)
                addr = (int64_t)recon_addrs[li];
          const int64_t off = addr - (int64_t)wi * 4;
-         if (addr < 0 || off < -4096 || off > 4094 || (off & 3) != 0) {
+         if (addr < 0 || (off & 3) != 0 ||
+             !((off >= -4096 && off <= 4094) ||
+               (off >= -131072 && off <= 131068))) {
             ok = false;
             break;
          }
-         prog->words[wi] = (LGPU_SETRECON_FUNCT7 << 25) |
-                           ((uint32_t)(off & 0x1FFF) << 12) |
-                           LGPU_OP_CUSTOM0;
+         if (off >= -4096 && off <= 4094) {
+            prog->words[wi] = (LGPU_SETRECON_FUNCT7 << 25) |
+                              ((uint32_t)(off & 0x1FFF) << 12) |
+                              LGPU_OP_CUSTOM0;
+         } else {
+            /* S5 fork-local extension (proposed pin): setrecon.far,
+             * funct7 = LGPU_SETRECON_FAR_FUNCT7, signed byte offset
+             * split imm[12:0] -> bits [24:12], imm[17:13] -> bits
+             * [11:7] (the rd field position); range +-128 KiB. The
+             * fractal FS is ~78 KiB of .text and its reconvergence
+             * points sit up to ~74 KiB from their branch sites --
+             * far outside the pinned 13-bit form's +-4094 range
+             * (the S4 report's documented decline). Only the fixup
+             * emits this form, only when the standard form cannot
+             * reach; the interpreter decodes both. */
+            const uint32_t imm = (uint32_t)(off & 0x3FFFF);
+            prog->words[wi] = (LGPU_SETRECON_FAR_FUNCT7 << 25) |
+                              ((imm & 0x1FFF) << 12) |
+                              (((imm >> 13) & 0x1F) << 7) |
+                              LGPU_OP_CUSTOM0;
+         }
       }
       if (!ok || found != x->nr_recon_sites) {
          if (lp_lgpu_debug_enabled())
