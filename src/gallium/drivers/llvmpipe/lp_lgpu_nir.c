@@ -2786,7 +2786,7 @@ codegen(struct lgpu_xlate *x)
                               ((uint32_t)(off & 0x1FFF) << 12) |
                               LGPU_OP_CUSTOM0;
          } else {
-            /* S5 fork-local extension (proposed pin): setrecon.far,
+            /* setrecon.far (pinned, spec D-ISA-14):
              * funct7 = LGPU_SETRECON_FAR_FUNCT7, signed byte offset
              * split imm[12:0] -> bits [24:12], imm[17:13] -> bits
              * [11:7] (the rd field position); range +-128 KiB. The

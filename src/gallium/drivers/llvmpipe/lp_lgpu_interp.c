@@ -1169,7 +1169,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       }
       case OP_CUSTOM0: {
          if (f7 == LGPU_SETRECON_FAR_FUNCT7) {
-            /* setrecon.far (S5 fork-local extension; see lgpu_enc.h):
+            /* setrecon.far (pinned, spec D-ISA-14; see lgpu_enc.h):
              * 18-bit signed byte offset, imm[12:0] in bits [24:12],
              * imm[17:13] in bits [11:7]. */
             const int64_t off = sext((((insn >> 12) & 0x1FFF)) |
