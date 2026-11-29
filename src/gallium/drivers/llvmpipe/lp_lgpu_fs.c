@@ -24,6 +24,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "pipe/p_state.h"
@@ -43,12 +44,28 @@
 #include "lp_lgpu_tex.h"
 #include "lgpu_enc.h"
 
-/* Per-lane stack for translated code (function calls / spills). The
+/* Per-lane stack for translated code (SSA slots / spills). The
  * interpreter addresses host memory by identity, so a plain buffer
- * works; 2 KiB per lane is far above the translated shaders' frames. */
-#define LP_LGPU_STACK_PER_LANE 2048
-static _Thread_local _Alignas(16)
-   uint8_t lp_lgpu_fs_stack[LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE];
+ * works. S5: the fractal FS demotes thousands of SSA defs to stack
+ * slots, so its per-lane frame is tens of KiB -- the S2-era 2 KiB
+ * per lane overflowed the buffer and segfaulted the host. 256 KiB
+ * per lane, heap-allocated once per rasterizer thread. */
+#define LP_LGPU_STACK_PER_LANE (256 * 1024)
+static _Thread_local uint8_t *lp_lgpu_fs_stack;
+
+static uint8_t *
+lp_lgpu_fs_stack_base(void)
+{
+   if (!lp_lgpu_fs_stack) {
+      lp_lgpu_fs_stack = aligned_alloc(
+         16, LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE);
+      if (!lp_lgpu_fs_stack) {
+         fprintf(stderr, "lp_lgpu: FS stack allocation failed\n");
+         abort();
+      }
+   }
+   return lp_lgpu_fs_stack;
+}
 
 /* The current variant's program, set by lp_lgpu_fs_prepare() on the
  * rasterizer thread immediately before the frag func runs. */
@@ -59,6 +76,7 @@ lp_lgpu_fs_prepare(const void *prog)
 {
    lp_lgpu_fs_prog = (const struct lp_lgpu_program *)prog;
 }
+
 
 struct lp_lgpu_fs_csr {
    uint32_t pix_x[LP_LGPU_WARP_WIDTH];
@@ -488,8 +506,28 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    /* ISA section 9: FS a0 = param block pointer. S3 fills the
     * descriptor tables + handle qwords (isa/lgpu_isa.py param-block
     * layout) when the program uses textures; other programs keep the
-    * zeroed placeholder behavior of S2. */
-   uint64_t params[4 + LP_LGPU_MAX_TEX_SLOTS] = { 0 };
+    * zeroed placeholder behavior of S2. S5: the block extends to
+    * qword 80 so it also carries the constant-buffer bases (qwords
+    * 36..51, for FS load_ubo / push constants) and the position
+    * plane coefficients at qword LGPU_PARAM_FS_POS_QW (byte 544). */
+   uint64_t params[80] = { 0 };
+   {
+      /* Position slot z/w plane coefficients: the JIT coefficient
+       * arrays are [attrib][chan] with attrib 0 = position, so the
+       * z and w planes are flat indices 2 and 3 (the same indices
+       * the interp w triple below reads). */
+      float *pos = (float *)&params[LGPU_PARAM_FS_POS_QW];
+      pos[0] = src_a0[2];
+      pos[1] = src_dadx[2];
+      pos[2] = src_dady[2];
+      pos[3] = src_a0[3];
+      pos[4] = src_dadx[3];
+      pos[5] = src_dady[3];
+      /* Constant-buffer bases for FS load_ubo. */
+      for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++)
+         params[LGPU_PARAM_FS_CONST_BASE_QW + i] =
+            (uint64_t)(uintptr_t)res->constants[i].u;
+   }
    uint8_t img_table[LP_LGPU_MAX_IMG_ENTRIES * LGPU_IMG_DESC_SIZE];
    uint8_t samp_table[LP_LGPU_MAX_SAMP_ENTRIES * LGPU_SAMP_DESC_SIZE];
    unsigned nr_img_entries = 0;
@@ -665,6 +703,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       csr.pix_y[i] = y;
    }
 
+
    struct lp_lgpu_warp_state w;
    memset(&w, 0, sizeof(w));
    /* All 16 stamp lanes execute; lanes outside the stamp mask are
@@ -695,11 +734,12 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       w.interp_pix_x[i] = csr.pix_x[i];
       w.interp_pix_y[i] = csr.pix_y[i];
       w.x[i][10] = (uint64_t)(uintptr_t)params; /* a0 */
-      w.x[i][2] = (uint64_t)(uintptr_t)(lp_lgpu_fs_stack +
+      w.x[i][2] = (uint64_t)(uintptr_t)(lp_lgpu_fs_stack_base() +
                      (size_t)(i + 1) * LP_LGPU_STACK_PER_LANE); /* sp */
    }
 
-   if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
+   const int rc = lp_lgpu_warp_run(&w, prog->words, prog->n_words);
+   if (rc != 0) {
       fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u word=0x%08x\n",
               w.fault_pc, w.fault_word);
       return;
