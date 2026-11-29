@@ -111,11 +111,16 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
    const struct pipe_vertex_element *e1 = &key->vertex_element[1];
    if (e0->instance_divisor || e1->instance_divisor)
       return false;
-   const bool e0_pos = e0->src_format == PIPE_FORMAT_R32G32_FLOAT;
-   const bool e1_pos = e1->src_format == PIPE_FORMAT_R32G32_FLOAT;
-   const bool e0_col = e0->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
-   const bool e1_col = e1->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
-   return (e0_pos && e1_col) || (e1_pos && e0_col);
+   /* M2 widening (block-validation phase): the marshaling below is
+    * format-generic (util_format_description channel counts), so any
+    * pair of float32 elements is in the subset -- the S2 gate's
+    * pos+color pairing was a bring-up restriction, not a marshaling
+    * requirement. texquad (pos2+uv2) and pos3+color3 pairs land here. */
+   const bool e0_f32 = e0->src_format == PIPE_FORMAT_R32G32_FLOAT ||
+                       e0->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
+   const bool e1_f32 = e1->src_format == PIPE_FORMAT_R32G32_FLOAT ||
+                       e1->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
+   return e0_f32 && e1_f32;
 }
 
 void
