@@ -2397,6 +2397,328 @@ lp_build_ifloor_fract_safe(struct lp_build_context *bld,
 }
 
 
+/* ------------------------------------------------------------------ */
+/* LGPU reference SFU (LGPU_REF_SFU)                                   */
+/*                                                                     */
+/* When the LGPU_REF_SFU environment variable is set, the f32          */
+/* shader-arithmetic builders lp_build_exp2, lp_build_log2,            */
+/* lp_build_log2_safe, lp_build_sin_or_cos and lp_build_pow emit the   */
+/* D-ISA-12 SFU algorithms (lgpu docs/SFU_Algorithms.md; executable    */
+/* reference lgpu tools/sfu_ref.py) instead of gallivm's own           */
+/* approximations -- the same operation graphs the LGPU sim executes   */
+/* (translator lp_lgpu_nir.c + the interpreter SFU block in            */
+/* lp_lgpu_interp.c), so a native render with the switch on is the     */
+/* bit-exact reference for the sim and the future FL/CL/RTL stages.    */
+/* The switch defaults off and is a no-op when unset.                  */
+/*                                                                     */
+/* rcp/rsqrt/sqrt need no variant: lp_build_rcp is an IEEE FDiv,       */
+/* lp_build_rsqrt is rcp(sqrt(x)) and lp_build_sqrt the exact          */
+/* llvm.sqrt -- precisely what the sim translator emits (FDiv,         */
+/* fsqrt + FDiv, fsqrt), so both paths already agree bit-for-bit.      */
+/* FMA steps emit llvm.fma (guaranteed fused, matching the sim's       */
+/* fmadd.s / fmaf); plain mul/add/sub/div steps are emitted            */
+/* uncontracted, exactly as in sfu_ref.py.                             */
+/* ------------------------------------------------------------------ */
+
+static bool
+lp_build_lgpu_ref_sfu(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("LGPU_REF_SFU", false) ? 1 : 0;
+   return enabled != 0;
+}
+
+/* An f32 constant vector from its exact bit pattern. */
+static LLVMValueRef
+lp_build_lgpu_const_bits(struct lp_build_context *bld, uint32_t bits)
+{
+   LLVMValueRef v = lp_build_const_int_vec(bld->gallivm, bld->type,
+                                           (int32_t)bits);
+   return LLVMBuildBitCast(bld->gallivm->builder, v, bld->vec_type, "");
+}
+
+static LLVMValueRef
+lp_build_lgpu_ci(struct lp_build_context *bld, uint32_t v)
+{
+   return lp_build_const_int_vec(bld->gallivm, bld->type, (int32_t)v);
+}
+
+/* True fused multiply-add (llvm.fma), single-rounded. */
+static LLVMValueRef
+lp_build_lgpu_fma(struct lp_build_context *bld,
+                  LLVMValueRef a, LLVMValueRef b, LLVMValueRef c)
+{
+   char intrinsic[64];
+   lp_format_intrinsic(intrinsic, sizeof intrinsic, "llvm.fma",
+                       bld->vec_type);
+   LLVMValueRef args[] = { a, b, c };
+   return lp_build_intrinsic(bld->gallivm->builder, intrinsic,
+                             bld->vec_type, args, 3, 0);
+}
+
+static LLVMValueRef
+lp_build_lgpu_unary(struct lp_build_context *bld, const char *name,
+                    LLVMValueRef a)
+{
+   char intrinsic[64];
+   lp_format_intrinsic(intrinsic, sizeof intrinsic, name, bld->vec_type);
+   return lp_build_intrinsic_unary(bld->gallivm->builder, intrinsic,
+                                   bld->vec_type, a);
+}
+
+/* Horner in fma form, coefficients lowest-degree first (sfu_ref.py). */
+static LLVMValueRef
+lp_build_lgpu_horner(struct lp_build_context *bld, const uint32_t *coefs,
+                     unsigned n, LLVMValueRef x)
+{
+   LLVMValueRef p = lp_build_lgpu_const_bits(bld, coefs[n - 1]);
+   for (int i = (int)n - 2; i >= 0; i--)
+      p = lp_build_lgpu_fma(bld, p, x,
+                            lp_build_lgpu_const_bits(bld, coefs[i]));
+   return p;
+}
+
+static const uint32_t lp_build_lgpu_exp2_coefs[7] = {
+   0x3F800000u, 0x3F317219u, 0x3E75FDF0u, 0x3D635716u,
+   0x3C1D94F2u, 0x3AAFC47Fu, 0x3922363Fu
+};
+static const uint32_t lp_build_lgpu_log2_coefs[6] = {
+   0x4038AA3Bu, 0x3F76384Fu, 0x3F13BB62u, 0x3ED30CFDu,
+   0x3EA3CC70u, 0x3E90D7D3u
+};
+static const uint32_t lp_build_lgpu_sin_coefs[7] = {
+   0x3F800000u, 0xBE2AAAABU, 0x3C088889u, 0xB9500CFFu,
+   0x3638EE84u, 0xB2D702C7u, 0x2F297305u
+};
+static const uint32_t lp_build_lgpu_cos_coefs[7] = {
+   0x3F800000u, 0xBF000000u, 0x3D2AAAABU, 0xBAB60B5Du,
+   0x37D00BE2u, 0xB493C636u, 0x3108CDF7u
+};
+
+/* sfu.exp2 (SFU_Algorithms.md section 5): RNE integer split, degree-6
+ * minimax on [-1/2, 1/2], scaling by bit construction, two-step scale
+ * in the denormal-result range. Mirrors lgpu_sfu_exp2 op-for-op. */
+static LLVMValueRef
+lp_build_lgpu_exp2(struct lp_build_context *bld, LLVMValueRef x)
+{
+   LLVMBuilderRef b = bld->gallivm->builder;
+   LLVMTypeRef int_vec = bld->int_vec_type;
+   LLVMValueRef zero = lp_build_const_vec(bld->gallivm, bld->type, 0.0);
+   LLVMValueRef c128 = lp_build_const_vec(bld->gallivm, bld->type, 128.0);
+   LLVMValueRef cm150 = lp_build_const_vec(bld->gallivm, bld->type, -150.0);
+
+   LLVMValueRef isnan = LLVMBuildFCmp(b, LLVMRealUNO, x, x, "");
+   /* Main path on a clamped copy so the fptosi is always in range;
+    * out-of-range and NaN lanes are overridden by the selects below. */
+   LLVMValueRef xc = LLVMBuildSelect(b, isnan, zero, x, "");
+   xc = LLVMBuildSelect(b, LLVMBuildFCmp(b, LLVMRealOGT, xc, c128, ""),
+                        c128, xc, "");
+   xc = LLVMBuildSelect(b, LLVMBuildFCmp(b, LLVMRealOLT, xc, cm150, ""),
+                        cm150, xc, "");
+   LLVMValueRef xf = lp_build_lgpu_unary(bld, "llvm.rint", xc);
+   LLVMValueRef n = LLVMBuildFPToSI(b, xf, int_vec, "");
+   LLVMValueRef f = LLVMBuildFSub(b, xc, xf, "");
+   LLVMValueRef p = lp_build_lgpu_horner(bld, lp_build_lgpu_exp2_coefs,
+                                         7, f);
+   /* n == 128: p *= 2, n = 127 */
+   LLVMValueRef is128 = LLVMBuildICmp(b, LLVMIntEQ, n,
+                                      lp_build_lgpu_ci(bld, 128), "");
+   p = LLVMBuildSelect(b, is128,
+                       LLVMBuildFMul(b, p,
+                                     lp_build_const_vec(bld->gallivm,
+                                                        bld->type, 2.0),
+                                     ""),
+                       p, "");
+   n = LLVMBuildSelect(b, is128, lp_build_lgpu_ci(bld, 127), n, "");
+   /* result = p * bit_float((n + 127) << 23) */
+   LLVMValueRef sh = LLVMBuildShl(b,
+      LLVMBuildAdd(b, n, lp_build_lgpu_ci(bld, 127), ""),
+      lp_build_lgpu_ci(bld, 23), "");
+   LLVMValueRef res = LLVMBuildFMul(b, p,
+                                    LLVMBuildBitCast(b, sh, bld->vec_type,
+                                                     ""), "");
+   /* Denormal-result range: (p * 2^(n+64)) * 2^-64 */
+   LLVMValueRef sh2 = LLVMBuildShl(b,
+      LLVMBuildAdd(b, n, lp_build_lgpu_ci(bld, 191), ""),
+      lp_build_lgpu_ci(bld, 23), "");
+   LLVMValueRef den = LLVMBuildFMul(b,
+      LLVMBuildFMul(b, p, LLVMBuildBitCast(b, sh2, bld->vec_type, ""), ""),
+      lp_build_lgpu_const_bits(bld, 0x1F800000u), "");
+   res = LLVMBuildSelect(b,
+      LLVMBuildICmp(b, LLVMIntSGE, n, lp_build_lgpu_ci(bld, (uint32_t)-125),
+                    ""),
+      res, den, "");
+   /* Thresholds and specials (lgpu_sfu_exp2 order). */
+   res = LLVMBuildSelect(b, LLVMBuildFCmp(b, LLVMRealOGE, x, c128, ""),
+                         lp_build_lgpu_const_bits(bld, 0x7F800000u), res,
+                         "");
+   res = LLVMBuildSelect(b, LLVMBuildFCmp(b, LLVMRealOLE, x, cm150, ""),
+                         zero, res, "");
+   res = LLVMBuildSelect(b, isnan,
+                         lp_build_lgpu_const_bits(bld, 0x7FC00000u), res,
+                         "");
+   return res;
+}
+
+/* sfu.log2 (SFU_Algorithms.md section 6): sqrt(2)-centred atanh form,
+ * residual-corrected division for s, degree-5 minimax in s^2.
+ * Mirrors lgpu_sfu_log2 op-for-op. */
+static LLVMValueRef
+lp_build_lgpu_log2(struct lp_build_context *bld, LLVMValueRef x)
+{
+   LLVMBuilderRef b = bld->gallivm->builder;
+   LLVMTypeRef int_vec = bld->int_vec_type;
+
+   LLVMValueRef bits = LLVMBuildBitCast(b, x, int_vec, "");
+   LLVMValueRef sign = LLVMBuildAnd(b, bits,
+                                    lp_build_lgpu_ci(bld, 0x80000000u), "");
+   LLVMValueRef a = LLVMBuildAnd(b, bits,
+                                 lp_build_lgpu_ci(bld, 0x7FFFFFFFu), "");
+   LLVMValueRef isnan = LLVMBuildFCmp(b, LLVMRealUNO, x, x, "");
+   LLVMValueRef iszero = LLVMBuildICmp(b, LLVMIntEQ, a,
+                                       lp_build_lgpu_ci(bld, 0), "");
+   LLVMValueRef isinf = LLVMBuildICmp(b, LLVMIntEQ, a,
+                                      lp_build_lgpu_ci(bld, 0x7F800000u),
+                                      "");
+   LLVMValueRef sgn = LLVMBuildICmp(b, LLVMIntNE, sign,
+                                    lp_build_lgpu_ci(bld, 0), "");
+
+   /* Denormal prescale: xb = bits(x * 2^32), e_adj = -32. */
+   LLVMValueRef den = LLVMBuildICmp(b, LLVMIntULT, a,
+                                    lp_build_lgpu_ci(bld, 0x00800000u), "");
+   LLVMValueRef xscaled = LLVMBuildFMul(b, x,
+      lp_build_lgpu_const_bits(bld, 0x4F800000u), "");
+   LLVMValueRef xb = LLVMBuildSelect(b, den,
+      LLVMBuildBitCast(b, xscaled, int_vec, ""), bits, "");
+   LLVMValueRef e_adj = LLVMBuildSelect(b, den,
+                                        lp_build_lgpu_ci(bld, (uint32_t)-32),
+                                        lp_build_lgpu_ci(bld, 0), "");
+
+   LLVMValueRef sig = LLVMBuildAnd(b, xb,
+                                   lp_build_lgpu_ci(bld, 0x007FFFFFu), "");
+   LLVMValueRef biased = LLVMBuildAnd(b,
+      LLVMBuildLShr(b, xb, lp_build_lgpu_ci(bld, 23), ""),
+      lp_build_lgpu_ci(bld, 0xFF), "");
+   LLVMValueRef hi_sel = LLVMBuildICmp(b, LLVMIntUGE, sig,
+                                       lp_build_lgpu_ci(bld, 0x3504F4u), "");
+   LLVMValueRef m_bits = LLVMBuildSelect(b, hi_sel,
+      LLVMBuildOr(b, lp_build_lgpu_ci(bld, 126u << 23), sig, ""),
+      LLVMBuildOr(b, lp_build_lgpu_ci(bld, 127u << 23), sig, ""), "");
+   LLVMValueRef e = LLVMBuildAdd(b,
+      LLVMBuildSub(b, biased, lp_build_lgpu_ci(bld, 127), ""),
+      LLVMBuildAdd(b,
+                   LLVMBuildSelect(b, hi_sel, lp_build_lgpu_ci(bld, 1),
+                                   lp_build_lgpu_ci(bld, 0), ""),
+                   e_adj, ""), "");
+   LLVMValueRef mf = LLVMBuildBitCast(b, m_bits, bld->vec_type, "");
+   LLVMValueRef one = lp_build_const_vec(bld->gallivm, bld->type, 1.0);
+   LLVMValueRef num = LLVMBuildFSub(b, mf, one, "");
+   LLVMValueRef hi = LLVMBuildFAdd(b, mf, one, "");
+   LLVMValueRef lo = LLVMBuildFSub(b, mf,
+                                   LLVMBuildFSub(b, hi, one, ""), "");
+   LLVMValueRef s0 = LLVMBuildFDiv(b, num, hi, "");
+   LLVMValueRef r = LLVMBuildFSub(b,
+      lp_build_lgpu_fma(bld, LLVMBuildFNeg(b, hi, ""), s0, num),
+      LLVMBuildFMul(b, lo, s0, ""), "");
+   LLVMValueRef s = LLVMBuildFAdd(b, s0, LLVMBuildFDiv(b, r, hi, ""), "");
+   LLVMValueRef t = LLVMBuildFMul(b, s, s, "");
+   LLVMValueRef q = lp_build_lgpu_horner(bld, lp_build_lgpu_log2_coefs,
+                                         6, t);
+   LLVMValueRef res = lp_build_lgpu_fma(bld, s, q,
+                                        LLVMBuildSIToFP(b, e,
+                                                        bld->vec_type, ""));
+   /* Specials with lgpu_sfu_log2 precedence (later selects win):
+    * +inf -> +inf; sign -> NaN (covers -inf); +-0 -> -inf; NaN -> NaN. */
+   res = LLVMBuildSelect(b, isinf,
+                         lp_build_lgpu_const_bits(bld, 0x7F800000u), res,
+                         "");
+   res = LLVMBuildSelect(b, sgn,
+                         lp_build_lgpu_const_bits(bld, 0x7FC00000u), res,
+                         "");
+   res = LLVMBuildSelect(b, iszero,
+                         lp_build_lgpu_const_bits(bld, 0xFF800000u), res,
+                         "");
+   res = LLVMBuildSelect(b, isnan,
+                         lp_build_lgpu_const_bits(bld, 0x7FC00000u), res,
+                         "");
+   return res;
+}
+
+/* The sim translator's emit_trig_reduce (lp_lgpu_nir.c), mirrored
+ * exactly: kf = round(x * f32(1/(2pi))) with llvm.round (ties away
+ * from zero); r = fmaf(-kf, C1, x); r = fmaf(-kf, C2, r) with
+ * C1 = f32(2pi) = 0x40C90FDB and C2 = f32(2pi - C1) = 0xB43BBD2E.
+ * For |x| <= pi, kf = 0 and the sequence is an exact identity. */
+static LLVMValueRef
+lp_build_lgpu_trig_reduce(struct lp_build_context *bld, LLVMValueRef x)
+{
+   LLVMBuilderRef b = bld->gallivm->builder;
+   LLVMValueRef kf = lp_build_lgpu_unary(bld, "llvm.round",
+      LLVMBuildFMul(b, x, lp_build_lgpu_const_bits(bld, 0x3E22F983u), ""));
+   LLVMValueRef nkf = LLVMBuildFNeg(b, kf, "");
+   LLVMValueRef r = lp_build_lgpu_fma(bld, nkf,
+      lp_build_lgpu_const_bits(bld, 0x40C90FDBU), x);
+   r = lp_build_lgpu_fma(bld, nkf,
+                         lp_build_lgpu_const_bits(bld, 0xB43BBD2Eu), r);
+   return r;
+}
+
+/* sfu.sin / sfu.cos (SFU_Algorithms.md section 7) on the translator-
+ * reduced argument: Sterbenz fold at pi/2, degree-6 minimax in y^2.
+ * Mirrors lgpu_sfu_sin / lgpu_sfu_cos op-for-op. */
+static LLVMValueRef
+lp_build_lgpu_sin_or_cos(struct lp_build_context *bld, LLVMValueRef a,
+                         bool cos)
+{
+   LLVMBuilderRef b = bld->gallivm->builder;
+   LLVMTypeRef int_vec = bld->int_vec_type;
+   LLVMValueRef x = lp_build_lgpu_trig_reduce(bld, a);
+   LLVMValueRef bits = LLVMBuildBitCast(b, x, int_vec, "");
+   LLVMValueRef mag = LLVMBuildAnd(b, bits,
+                                   lp_build_lgpu_ci(bld, 0x7FFFFFFFu), "");
+   LLVMValueRef nonfinite = LLVMBuildICmp(b, LLVMIntUGE, mag,
+      lp_build_lgpu_ci(bld, 0x7F800000u), "");
+   LLVMValueRef swapped = LLVMBuildICmp(b, LLVMIntUGT, mag,
+      lp_build_lgpu_ci(bld, 0x3FC90FDBU), "");
+   LLVMValueRef absf = LLVMBuildBitCast(b, mag, bld->vec_type, "");
+   LLVMValueRef y = LLVMBuildSelect(b, swapped,
+      LLVMBuildFSub(b, lp_build_lgpu_const_bits(bld, 0x40490FDBU), absf,
+                    ""),
+      absf, "");
+   LLVMValueRef t = LLVMBuildFMul(b, y, y, "");
+   LLVMValueRef res;
+   if (cos) {
+      LLVMValueRef r = lp_build_lgpu_horner(bld, lp_build_lgpu_cos_coefs,
+                                            7, t);
+      res = LLVMBuildSelect(b, swapped, LLVMBuildFNeg(b, r, ""), r, "");
+   } else {
+      LLVMValueRef r = LLVMBuildFMul(b, y,
+         lp_build_lgpu_horner(bld, lp_build_lgpu_sin_coefs, 7, t), "");
+      LLVMValueRef rbits = LLVMBuildOr(b,
+         LLVMBuildBitCast(b, r, int_vec, ""),
+         LLVMBuildAnd(b, bits, lp_build_lgpu_ci(bld, 0x80000000u), ""),
+         "");
+      res = LLVMBuildBitCast(b, rbits, bld->vec_type, "");
+   }
+   res = LLVMBuildSelect(b, nonfinite,
+                         lp_build_lgpu_const_bits(bld, 0x7FC00000u), res,
+                         "");
+   return res;
+}
+
+/* pow as the sim composes it: exp2(y * log2(x)) with the D-ISA-12
+ * log2/exp2 -- and NO x == 0 select (native lp_build_pow has one;
+ * the sim's composition does not). */
+static LLVMValueRef
+lp_build_lgpu_pow(struct lp_build_context *bld, LLVMValueRef x,
+                  LLVMValueRef y)
+{
+   LLVMValueRef lg = lp_build_lgpu_log2(bld, x);
+   return lp_build_lgpu_exp2(bld,
+      LLVMBuildFMul(bld->gallivm->builder, lg, y, ""));
+}
+
 LLVMValueRef
 lp_build_sqrt(struct lp_build_context *bld,
               LLVMValueRef a)
@@ -2655,6 +2977,10 @@ lp_build_sin_or_cos(struct lp_build_context *bld,
                     LLVMValueRef a,
                     bool cos)
 {
+   if (bld->type.floating && bld->type.width == 32 &&
+       lp_build_lgpu_ref_sfu())
+      return lp_build_lgpu_sin_or_cos(bld, a, cos);
+
    struct gallivm_state *gallivm = bld->gallivm;
    LLVMBuilderRef b = gallivm->builder;
    struct lp_type int_type = lp_int_type(bld->type);
@@ -2905,6 +3231,10 @@ lp_build_pow(struct lp_build_context *bld,
              LLVMValueRef x,
              LLVMValueRef y)
 {
+   if (bld->type.floating && bld->type.width == 32 &&
+       lp_build_lgpu_ref_sfu())
+      return lp_build_lgpu_pow(bld, x, y);
+
    /* TODO: optimize the constant case */
    if (gallivm_debug & GALLIVM_DEBUG_PERF &&
        LLVMIsConstant(x) && LLVMIsConstant(y)) {
@@ -3082,6 +3412,9 @@ lp_build_exp2(struct lp_build_context *bld,
       LLVMValueRef args[] = { x };
       return lp_build_intrinsic(builder, intrinsic, vec_type, args, 1, 0);
    }
+
+   if (type.floating && type.width == 32 && lp_build_lgpu_ref_sfu())
+      return lp_build_lgpu_exp2(bld, x);
 
    assert(lp_check_value(bld->type, x));
 
@@ -3371,6 +3704,9 @@ lp_build_log2(struct lp_build_context *bld,
               LLVMValueRef x)
 {
    LLVMValueRef res;
+   if (bld->type.floating && bld->type.width == 32 &&
+       lp_build_lgpu_ref_sfu())
+      return lp_build_lgpu_log2(bld, x);
    lp_build_log2_approx(bld, x, NULL, NULL, &res, false);
    return res;
 }
@@ -3386,6 +3722,9 @@ lp_build_log2_safe(struct lp_build_context *bld,
                    LLVMValueRef x)
 {
    LLVMValueRef res;
+   if (bld->type.floating && bld->type.width == 32 &&
+       lp_build_lgpu_ref_sfu())
+      return lp_build_lgpu_log2(bld, x);
    lp_build_log2_approx(bld, x, NULL, NULL, &res, true);
    return res;
 }
