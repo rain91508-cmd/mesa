@@ -26,7 +26,10 @@ typedef void (*lp_lgpu_sample_fn)(const struct lp_jit_resources *res,
                                   float *out);
 
 /* Process-lifetime cache, keyed by (memcmp of both static states,
- * sample_key, tex_unit, samp_unit). Returns NULL on build failure. */
+ * sample_key, tex_unit, samp_unit). The cache is a fixed-size
+ * table (LP_LGPU_TEX_CACHE_SIZE entries, a build-time parameter
+ * defined in lp_lgpu_tex.c); returns NULL on build failure or when
+ * the table is full. */
 lp_lgpu_sample_fn
 lp_lgpu_tex_get_fn(const struct lp_static_texture_state *tex_state,
                    const struct lp_static_sampler_state *samp_state,
