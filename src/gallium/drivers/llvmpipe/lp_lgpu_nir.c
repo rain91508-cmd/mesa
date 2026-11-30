@@ -3589,40 +3589,66 @@ codegen(struct lgpu_xlate *x)
     * conversion (the BVH leaf kernel's f16 vertex format path) to a
     * __extendhfsf2 libcall, whose relocation codegen must reject.
     * The interpreters implement fcvt.s.h, so enable Zfh. */
-   /* M5: CodeGenLevelNone (FastISel). At O1+ the SelectionDAG
-    * instruction selector silently drops a handful of reachable
-    * blocks in very large, deeply-nested shaders -- morton_sort
-    * (261 blocks) loses exactly the five blocks carrying recon
-    * labels 17-21, with their setrecon placeholders, although the
-    * pre-ISel IR is complete and every block is reachable
-    * (verified with llc -stop-before=riscv-isel and -O0, which
-    * keeps all 48). The setrecon fixup then rightly refuses the
-    * program. Code quality is irrelevant to the model -- the
-    * words are executed by the interpreters, not timed -- so
-    * select at O0, where FastISel lowers every block 1:1. If
-    * FastISel ever bails to SelectionDAG for a function and the
-    * drop recurs, the fixup failure surfaces it as a decline,
-    * never as silent corruption. */
+   /* M5: two-attempt code generation. Neither selector level
+    * survives every shader in the exercised set:
+    *  - At O1+ the SelectionDAG instruction selector silently
+    *    drops a handful of reachable blocks in very large,
+    *    deeply-nested shaders -- morton_sort (261 blocks) loses
+    *    exactly the five blocks carrying recon labels 17-21,
+    *    with their setrecon placeholders, although the pre-ISel
+    *    IR is complete and every block is reachable (verified
+    *    with llc -stop-before=riscv-isel and -O0, which keeps
+    *    all 48). The setrecon fixup then rightly refuses.
+    *  - At O0 (FastISel) every block lowers 1:1, but the code
+    *    bloats ~2.6x: the fractal FS grows from ~78 KiB to
+    *    ~200 KiB of .text and its reconvergence offsets pass
+    *    even setrecon.far's +-128 KiB reach, so the fixup
+    *    rightly refuses that form too.
+    * So emit at the default level first (compact code, the
+    * S1-S5/M1-M4-proven form) and, when the object checks or
+    * the setrecon fixup reject the result, retry at
+    * CodeGenLevelNone, each attempt from a fresh clone of
+    * the module (the first attempt's pipeline mutates it).
+    * A program is accepted only from an
+    * attempt that passes every check; if both attempts fail,
+    * the variant declines -- never silent corruption. */
+   struct lp_lgpu_program *prog = NULL;
+   static const LLVMCodeGenOptLevel attempt_levels[2] = {
+      LLVMCodeGenLevelDefault, LLVMCodeGenLevelNone
+   };
+   for (unsigned attempt = 0; attempt < 2 && !prog; attempt++) {
    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
       target, "riscv64-unknown-elf", "generic-rv64",
       "+m,+a,+f,+d,+zfh,-c",
-      LLVMCodeGenLevelNone, LLVMRelocStatic, LLVMCodeModelSmall);
+      attempt_levels[attempt], LLVMRelocStatic, LLVMCodeModelSmall);
    if (!tm)
       return NULL;
 
    LLVMMemoryBufferRef obj = NULL;
-   if (LLVMTargetMachineEmitToMemoryBuffer(tm, x->mod, LLVMObjectFile,
-                                           &err, &obj)) {
+   /* Emit from a fresh clone per attempt: the default-level
+    * pipeline mutates the module it runs on (its IR passes
+    * rewrite blocks around the inline-asm recon labels), and
+    * the retry must start from the pristine module -- with a
+    * shared module the None attempt reproduced the Default
+    * attempt's object exactly (morton_sort: 43 of 48 labels
+    * in both). The object buffer is independent of the
+    * module, so the clone dies with the emit. */
+   LLVMModuleRef amod = LLVMCloneModule(x->mod);
+   const bool emit_failed =
+      LLVMTargetMachineEmitToMemoryBuffer(tm, amod, LLVMObjectFile,
+                                          &err, &obj) != 0;
+   LLVMDisposeModule(amod);
+   if (emit_failed) {
       if (lp_lgpu_debug_enabled())
          fprintf(stderr, "lp_lgpu: codegen failed: %s\n", err);
       LLVMDisposeTargetMachine(tm);
-      return NULL;
+      goto next_attempt;
    }
    LLVMDisposeTargetMachine(tm);
 
    LLVMObjectFileRef of = LLVMCreateObjectFile(obj);
    if (!of)
-      return NULL;
+      goto next_attempt;
 
    /* Belt and braces: any non-empty .rela.text section means .text
     * carries relocations, whatever the iterator query below says. */
@@ -3637,13 +3663,12 @@ codegen(struct lgpu_xlate *x)
                fprintf(stderr, "lp_lgpu: .rela.text present (relocations)\n");
             LLVMDisposeSectionIterator(rs);
             LLVMDisposeObjectFile(of);
-            return NULL;
+            goto next_attempt;
          }
       }
       LLVMDisposeSectionIterator(rs);
    }
 
-   struct lp_lgpu_program *prog = NULL;
    uint64_t recon_addrs[256];
    unsigned recon_labels[256];
    unsigned nr_recon_addrs = 0;
@@ -3758,6 +3783,9 @@ codegen(struct lgpu_xlate *x)
          prog = NULL;
       }
    }
+
+   next_attempt:;
+   } /* codegen attempt loop */
 
    if (prog) {
       prog->stage = x->stage;
