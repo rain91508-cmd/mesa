@@ -32,12 +32,13 @@
 #define RF_OPAQUE            0x001u
 #define RF_NO_OPAQUE         0x002u
 #define RF_TERMINATE_ON_FIRST_HIT 0x004u
-#define RF_SKIP_TRIANGLES    0x008u
-#define RF_SKIP_AABBS        0x010u
-#define RF_CULL_BACK_FACING  0x020u
-#define RF_CULL_FRONT_FACING 0x040u
-#define RF_CULL_OPAQUE       0x080u
-#define RF_CULL_NO_OPAQUE    0x100u
+#define RF_SKIP_CLOSEST_HIT  0x008u
+#define RF_CULL_BACK_FACING  0x010u
+#define RF_CULL_FRONT_FACING 0x020u
+#define RF_CULL_OPAQUE       0x040u
+#define RF_CULL_NO_OPAQUE    0x080u
+#define RF_SKIP_TRIANGLES    0x100u
+#define RF_SKIP_AABBS        0x200u
 
 #define TRAV_STACK_MAX 64
 
