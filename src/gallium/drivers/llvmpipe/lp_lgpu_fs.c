@@ -39,6 +39,7 @@
 #include "lp_texture_handle.h"
 
 #include "lp_lgpu.h"
+#include "lp_lgpu_trav.h"
 #include "lp_lgpu_interp.h"
 #include "lp_lgpu_nir.h"
 #include "lp_lgpu_tex.h"
@@ -222,6 +223,52 @@ struct lp_lgpu_tex_ctx {
       samp_entry_static[LP_LGPU_MAX_SAMP_ENTRIES];
    struct lp_jit_sampler samp_entry_jit[LP_LGPU_MAX_SAMP_ENTRIES];
 };
+
+/* M5: synchronous ray-query service (the fork form of the RT
+ * block's traversal; the block pipeline's SH issues the same
+ * queries asynchronously to the RT block process). Runs the
+ * traversal core over the AS in process memory -- the handle is
+ * the AS buffer's host address, exactly the lvp form. A
+ * candidate (non-opaque / AABB) result is outside the pinned
+ * one-shot subset and faults the warp. */
+static bool
+lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
+                    const struct lp_lgpu_trace_op *op)
+{
+   (void)opaque;
+   const unsigned B = op->group_base;
+   if (B + 7 > 31)
+      return false;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      if (!(op->active & (1u << l)))
+         continue;
+      const uint64_t handle = w->x[l][op->rs1];
+      const uint32_t packed = (uint32_t)w->x[l][op->rs2];
+      if (!handle)
+         return false;
+      float origin[3], dir[3];
+      uint32_t ray_bits[8];
+      for (unsigned k = 0; k < 8; k++)
+         ray_bits[k] = (uint32_t)w->f[l][B + k];
+      memcpy(origin, ray_bits + 0, 12);
+      memcpy(dir, ray_bits + 3, 12);
+      float tmin, tmax;
+      memcpy(&tmin, ray_bits + 6, 4);
+      memcpy(&tmax, ray_bits + 7, 4);
+      struct lgpu_trav_hit hit;
+      const int rc = lp_lgpu_trav_query(NULL, handle, origin, dir,
+                                        tmin, tmax,
+                                        packed & 0xFFFF,
+                                        (packed >> 16) & 0xFF,
+                                        &hit, NULL);
+      if (rc != LGPU_TRAV_OK)
+         return false;
+      const uint32_t *hw = (const uint32_t *)&hit;
+      for (unsigned k = 0; k < 8; k++)
+         w->f[l][B + k] = 0xFFFFFFFF00000000ull | hw[k];
+   }
+   return true;
+}
 
 static bool
 lp_lgpu_fs_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
@@ -545,6 +592,25 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++)
          params[LGPU_PARAM_FS_CONST_BASE_QW + i] =
             (uint64_t)(uintptr_t)res->constants[i].u;
+      /* M5 (E-M5-2): FS SSBO base VAs at qwords 52 + binding. */
+      for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++)
+         params[LGPU_PARAM_FS_SSBO_BASE_QW + i] =
+            (uint64_t)(uintptr_t)res->ssbos[i].u;
+      /* M5: acceleration-structure handles. Each AS slot names a
+       * u64 inside a constant buffer (the descriptor set's AS
+       * entry); publish its value -- the AS buffer's address --
+       * at handle qword 4 + slot. */
+      for (unsigned i = 0; i < prog->nr_as_slots; i++) {
+         const uint8_t *cbuf_base =
+            (const uint8_t *)(uintptr_t)res->constants[prog->as_slots[i].cbuf_idx].u;
+         uint64_t va = 0;
+         if (cbuf_base)
+            memcpy(&va, cbuf_base + prog->as_slots[i].offset, 8);
+         params[LGPU_PARAM_FIRST_HANDLE_QW + i] = va;
+         if (lp_lgpu_debug_enabled())
+            fprintf(stderr, "lp_lgpu: FS as slot %u: addr 0x%llx\n",
+                    i, (unsigned long long)va);
+      }
    }
    uint8_t img_table[LP_LGPU_MAX_IMG_ENTRIES * LGPU_IMG_DESC_SIZE];
    uint8_t samp_table[LP_LGPU_MAX_SAMP_ENTRIES * LGPU_SAMP_DESC_SIZE];
@@ -730,6 +796,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * The commit loop below still gates on stamp_mask. */
    w.initial_mask = 0xFFFF;
    w.initial_dead = (~stamp_mask) & 0xFFFF;
+   w.trace_op = lp_lgpu_fs_trace_op;
+   w.trace_opaque = NULL;
    if (prog->uses_textures) {
       w.tex_op = lp_lgpu_fs_tex_op;
       w.tex_opaque = &tex_ctx;

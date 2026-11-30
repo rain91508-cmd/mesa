@@ -589,7 +589,13 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader 
       NIR_PASS(_, nir, lvp_nir_lower_push_constants, &shader->push_constant_size);
    }
 
-   NIR_PASS(_, nir, lvp_nir_lower_ray_queries);
+   /* LGPU (M5): with LGPU_SIM set, the llvmpipe LGPU translator
+    * consumes ray queries in intrinsic form (rq_initialize /
+    * rq_proceed / rq_load -> trace.query sends), so the lowering
+    * to inlined traversal must not run. The native path is
+    * unaffected whenever the env is unset. */
+   if (!getenv("LGPU_SIM"))
+      NIR_PASS(_, nir, lvp_nir_lower_ray_queries);
 
    if (nir->info.stage == MESA_SHADER_COMPUTE ||
        nir->info.stage == MESA_SHADER_TASK ||

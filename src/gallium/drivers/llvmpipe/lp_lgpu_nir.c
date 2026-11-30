@@ -99,6 +99,29 @@ struct lgpu_xlate {
     * tex_slots; handle_slot_* maps a handle def index to its slot
     * (-1 = none), split by kind because a def's role is fixed by
     * the src type that referenced it. */
+   /* M5: ray queries (see emit_trace). Query state is keyed by
+    * the ray-query deref's SSA index; at most LGPU_MAX_QUERIES
+    * live query objects per shader. Group bases alternate 16/8
+    * so two queries can be outstanding from one warp (the M5
+    * async gate shape). */
+   struct lgpu_query {
+      bool present;
+      unsigned deref_index;
+      int as_slot;
+      unsigned base;
+      bool emitted;
+      uint32_t flags, cull;
+      nir_def *origin_def, *dir_def, *tmin_def, *tmax_def;
+      LLVMValueRef summary[8];
+      LLVMValueRef handle;
+   } queries[8];
+   unsigned nr_queries;
+   unsigned query_pool;
+   int as_slot_cbuf[LP_LGPU_MAX_AS_SLOTS];
+   uint32_t as_slot_offset[LP_LGPU_MAX_AS_SLOTS];
+   unsigned nr_as_slots;
+   bool uses_ray_queries;
+
    bool *tex_handle_defs; /* [LGPU_MAX_DEFS] */
    bool uses_textures;
    struct lp_lgpu_tex_slot tex_slots[LP_LGPU_MAX_TEX_SLOTS];
@@ -114,6 +137,17 @@ struct lgpu_xlate {
    LLVMBasicBlockRef exit_bb;
    bool *def_slotted;              /* [LGPU_MAX_DEFS] */
    LLVMValueRef *def_slots;        /* [LGPU_MAX_DEFS * 4] i64 allocas */
+   /* M5: array registers. nir_lower_reg_intrinsics_to_ssa lowers
+    * only scalar registers (num_array_elems == 0); array registers
+    * (the BVH build kernels' local arrays, indexed dynamically)
+    * survive to the walk and are demoted here to frame arrays of
+    * i64 slots, one per (element, component). Indexed by the
+    * decl_reg def's index. */
+   struct lgpu_reg {
+      LLVMValueRef base;   /* [elems * comps] i64 array alloca */
+      unsigned elems, comps, bit_size;
+      bool present;
+   } *regs;                 /* [LGPU_MAX_DEFS] */
    int *def_block;                 /* [LGPU_MAX_DEFS] block index or -1 */
    struct lgpu_phi_edge {
       nir_block *pred;
@@ -392,6 +426,163 @@ emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
       out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
 }
 
+static LLVMValueRef param_handle(struct lgpu_xlate *x, unsigned qword);
+
+/* ------------------------------------------------------------------ */
+/* Ray queries (M5, E-M5-1). rq_initialize records its operands    */
+/* (traced like tex handles); the first rq_proceed of a query      */
+/* emits ONE trace.query send (custom-1 funct7 0x7F) and captures  */
+/* the 8-word hit summary out of the f-register group into SSA;    */
+/* rq_load reads the summary (or, for the instance-node getters,   */
+/* loads through the summary's node offset). Only the opaque       */
+/* one-shot subset is supported: the initialize flags must be a    */
+/* compile-time constant carrying Opaque, which makes every hit    */
+/* commit in the RT block (force_opaque), so the proceed loop      */
+/* terminates after one send and candidate flows never arise.      */
+/* ------------------------------------------------------------------ */
+
+static const char *const lgpu_trace_group_regs[2][8] = {
+   { "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7" }, /* base 16 */
+   { "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5" }, /* base 8 */
+};
+
+static int
+as_slot_for(struct lgpu_xlate *x, unsigned cbuf, uint32_t offset)
+{
+   for (unsigned i = 0; i < x->nr_as_slots; i++)
+      if (x->as_slot_cbuf[i] == (int)cbuf && x->as_slot_offset[i] == offset)
+         return (int)i;
+   if (x->nr_as_slots >= LP_LGPU_MAX_AS_SLOTS)
+      return -1;
+   const unsigned i = x->nr_as_slots++;
+   x->as_slot_cbuf[i] = (int)cbuf;
+   x->as_slot_offset[i] = offset;
+   return (int)i;
+}
+
+static struct lgpu_query *
+query_for(struct lgpu_xlate *x, unsigned deref_index, bool create)
+{
+   for (unsigned i = 0; i < x->nr_queries; i++)
+      if (x->queries[i].present &&
+          x->queries[i].deref_index == deref_index)
+         return &x->queries[i];
+   if (!create || x->nr_queries >= 8)
+      return NULL;
+   struct lgpu_query *q = &x->queries[x->nr_queries++];
+   memset(q, 0, sizeof(*q));
+   q->present = true;
+   q->deref_index = deref_index;
+   q->as_slot = -1;
+   return q;
+}
+
+static void
+emit_trace(struct lgpu_xlate *x, struct lgpu_query *q)
+{
+   const unsigned base = q->base;
+   const unsigned gi = base == 16 ? 0 : 1;
+   const uint32_t word = (LGPU_TRACE_FUNCT7 << 25) |
+                         (30 << 20) /* rs2 = t5 (packed flags/cull) */ |
+                         (29 << 15) /* rs1 = t4 (TLAS handle) */ |
+                         (LGPU_TRACE_F3_QUERY << 12) |
+                         (base << 7) /* rd field = group base */ |
+                         LGPU_OP_CUSTOM1;
+   LLVMValueRef in_bits[8];
+   for (unsigned c = 0; c < 3; c++) {
+      in_bits[c] = def_comp_as(x, q->origin_def, c, true);
+      in_bits[3 + c] = def_comp_as(x, q->dir_def, c, true);
+   }
+   in_bits[6] = def_comp_as(x, q->tmin_def, 0, true);
+   in_bits[7] = def_comp_as(x, q->tmax_def, 0, true);
+   for (unsigned i = 0; i < 8; i++) {
+      if (!in_bits[i]) {
+         xlate_fail(x, "trace operand missing");
+         return;
+      }
+      in_bits[i] = LLVMBuildBitCast(x->bld, in_bits[i], int_type(x, 32), "");
+   }
+   LLVMValueRef handle =
+      param_handle(x, LGPU_PARAM_FIRST_HANDLE_QW + (unsigned)q->as_slot);
+   LLVMValueRef packed = LLVMConstInt(
+      LLVMInt64TypeInContext(x->ctx),
+      (uint64_t)q->flags | ((uint64_t)q->cull << 16), false);
+   q->handle = handle;
+
+   char asm_text[1024];
+   int n = snprintf(asm_text, sizeof(asm_text),
+                    "fmv.w.x %s, $8\n\tfmv.w.x %s, $9\n\tfmv.w.x %s, $10\n\t"
+                    "fmv.w.x %s, $11\n\tfmv.w.x %s, $12\n\tfmv.w.x %s, $13\n\t"
+                    "fmv.w.x %s, $14\n\tfmv.w.x %s, $15\n\t"
+                    "mv t4, $16\n\tmv t5, $17\n\t.word 0x%08x\n\t"
+                    "fmv.x.w $0, %s\n\tfmv.x.w $1, %s\n\tfmv.x.w $2, %s\n\t"
+                    "fmv.x.w $3, %s\n\tfmv.x.w $4, %s\n\tfmv.x.w $5, %s\n\t"
+                    "fmv.x.w $6, %s\n\tfmv.x.w $7, %s",
+                    lgpu_trace_group_regs[gi][0], lgpu_trace_group_regs[gi][1],
+                    lgpu_trace_group_regs[gi][2], lgpu_trace_group_regs[gi][3],
+                    lgpu_trace_group_regs[gi][4], lgpu_trace_group_regs[gi][5],
+                    lgpu_trace_group_regs[gi][6], lgpu_trace_group_regs[gi][7],
+                    word,
+                    lgpu_trace_group_regs[gi][0], lgpu_trace_group_regs[gi][1],
+                    lgpu_trace_group_regs[gi][2], lgpu_trace_group_regs[gi][3],
+                    lgpu_trace_group_regs[gi][4], lgpu_trace_group_regs[gi][5],
+                    lgpu_trace_group_regs[gi][6], lgpu_trace_group_regs[gi][7]);
+   if (n < 0 || (size_t)n >= sizeof(asm_text)) {
+      xlate_fail(x, "trace asm overflow");
+      return;
+   }
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef out_elem[8] = { i32, i32, i32, i32, i32, i32, i32, i32 };
+   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 8, false);
+   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32, i32,
+                                i32, i32, i64, i64 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
+   char constraints[256];
+   snprintf(constraints, sizeof(constraints),
+            "=r,=r,=r,=r,=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r,"
+            "~{%s},~{%s},~{%s},~{%s},~{%s},~{%s},~{%s},~{%s},"
+            "~{x29},~{x30},~{memory}",
+            lgpu_trace_group_regs[gi][0], lgpu_trace_group_regs[gi][1],
+            lgpu_trace_group_regs[gi][2], lgpu_trace_group_regs[gi][3],
+            lgpu_trace_group_regs[gi][4], lgpu_trace_group_regs[gi][5],
+            lgpu_trace_group_regs[gi][6], lgpu_trace_group_regs[gi][7]);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[10];
+   for (unsigned i = 0; i < 8; i++)
+      args[i] = in_bits[i];
+   args[8] = handle;
+   args[9] = packed;
+   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+   for (unsigned i = 0; i < 8; i++)
+      q->summary[i] = LLVMBuildExtractValue(x->bld, call, i, "");
+   q->emitted = true;
+   x->uses_ray_queries = true;
+}
+
+/* Load one f32/u32 field of the query's committed instance node:
+ * address = TLAS handle + summary node offset + byte offset. */
+static LLVMValueRef
+rq_node_load(struct lgpu_xlate *x, struct lgpu_query *q, uint32_t byte_off,
+             bool is_float)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef addr = LLVMBuildAdd(
+      x->bld, q->handle,
+      LLVMBuildAdd(x->bld,
+                   LLVMBuildZExt(x->bld, q->summary[7], i64, ""),
+                   LLVMConstInt(i64, byte_off, false), ""), "");
+   LLVMTypeRef ty = is_float ? f32_type(x) : int_type(x, 32);
+   LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
+                                        LLVMPointerType(ty, 0), "");
+   LLVMValueRef v = LLVMBuildLoad2(x->bld, ty, ptr, "");
+   LLVMSetAlignment(v, 4);
+   return v;
+}
+
 static LLVMValueRef
 param_handle(struct lgpu_xlate *x, unsigned qword)
 {
@@ -453,6 +644,74 @@ emit_csrr(struct lgpu_xlate *x, uint32_t csr)
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
 }
 
+/* Ballot (M5, E-M5-3): stage the predicate in t4, emit the ballot
+ * word (rd = t5), move the warp mask out. The caller relativizes
+ * the mask to the subgroup. */
+static LLVMValueRef
+emit_ballot(struct lgpu_xlate *x, LLVMValueRef pred_i32)
+{
+   const uint32_t word = (LGPU_MASK_FUNCT7 << 25) | (29 << 15) |
+                         (LGPU_MASK_F3_BALLOT << 12) | (30 << 7) |
+                         LGPU_OP_CUSTOM0;
+   char asm_text[96];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t4, $1\n\t.word 0x%08x\n\tmv $0, t5", word);
+   const char *constraints = "=r,r,~{x29},~{x30},~{memory}";
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef param_ty[1] = { int_type(x, 32) };
+   LLVMTypeRef asm_ty = LLVMFunctionType(i64, param_ty, 1, false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[1] = { pred_i32 };
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 1, "");
+}
+
+/* shfl.idx (M5, E-M5-3): value in t4 (x-form, i64) or ft8 (f-form,
+ * i32 bits), absolute source lane in t5, result via t6 / ft8. */
+static LLVMValueRef
+emit_shfl_idx(struct lgpu_xlate *x, LLVMValueRef value, LLVMValueRef lane_i32,
+              bool fclass)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   char asm_text[160];
+   if (fclass) {
+      const uint32_t word = (LGPU_SHFL_IDX_FUNCT7 << 25) | (30 << 20) |
+                            (28 << 15) | (LGPU_SHFL_F3_F << 12) |
+                            (28 << 7) | LGPU_OP_CUSTOM0;
+      snprintf(asm_text, sizeof(asm_text),
+               "fmv.w.x ft8, $1\n\tmv t5, $2\n\t.word 0x%08x\n\t"
+               "fmv.x.w $0, ft8", word);
+      const char *constraints = "=r,r,r,~{f28},~{x30},~{memory}";
+      LLVMTypeRef param_ty[2] = { i32, i32 };
+      LLVMTypeRef asm_ty = LLVMFunctionType(i32, param_ty, 2, false);
+      LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                              strlen(asm_text), constraints,
+                                              strlen(constraints), true,
+                                              false,
+                                              LLVMInlineAsmDialectATT, false);
+      LLVMValueRef args[2] = { value, lane_i32 };
+      return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
+   }
+   const uint32_t word = (LGPU_SHFL_IDX_FUNCT7 << 25) | (30 << 20) |
+                         (29 << 15) | (LGPU_SHFL_F3_X << 12) |
+                         (31 << 7) | LGPU_OP_CUSTOM0;
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t4, $1\n\tmv t5, $2\n\t.word 0x%08x\n\tmv $0, t6",
+            word);
+   const char *constraints = "=r,r,r,~{x29},~{x30},~{x31},~{memory}";
+   LLVMTypeRef param_ty[2] = { i64, i32 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(i64, param_ty, 2, false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[2] = { value, lane_i32 };
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
+}
+
 /* ------------------------------------------------------------------ */
 /* S5: LLVM intrinsic helpers + the SFU emitter. The intrinsics used  */
 /* here (fma, minnum, maxnum, sqrt, round) all lower to pure RISC-V  */
@@ -461,6 +720,8 @@ emit_csrr(struct lgpu_xlate *x, uint32_t csr)
 /* fsqrt.s, round -> a magic-constant + fcvt RMM sequence), so no    */
 /* libcall relocation ever reaches .text.                            */
 /* ------------------------------------------------------------------ */
+
+static bool src_is_float(struct lgpu_xlate *x, nir_alu_src *src);
 
 static LLVMValueRef
 intrinsic_decl(struct lgpu_xlate *x, const char *name, LLVMTypeRef *types,
@@ -1275,6 +1536,37 @@ cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
    return param_qword_dyn(x, qw);
 }
 
+/* FS form of cs_ssbo_base (M5, E-M5-2): identical descriptor
+ * handling; the binding-index form reads the FS SSBO base area
+ * (param qwords LGPU_PARAM_FS_SSBO_BASE_QW + binding). */
+static LLVMValueRef
+fs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+             unsigned addr_idx)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   if (nir_src_bit_size(instr->src[addr_idx]) == 64) {
+      LLVMValueRef desc = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
+      if (!desc) {
+         xlate_fail(x, "ssbo descriptor address missing");
+         return NULL;
+      }
+      LLVMValueRef ptr =
+         LLVMBuildIntToPtr(x->bld, desc, LLVMPointerType(i64, 0), "");
+      LLVMValueRef base = LLVMBuildLoad2(x->bld, i64, ptr, "");
+      LLVMSetAlignment(base, 8);
+      return base;
+   }
+   LLVMValueRef idx = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
+   if (!idx) {
+      xlate_fail(x, "ssbo index missing");
+      return NULL;
+   }
+   LLVMValueRef qw = LLVMBuildAdd(
+      x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
+      LLVMConstInt(i64, LGPU_PARAM_FS_SSBO_BASE_QW, false), "");
+   return param_qword_dyn(x, qw);
+}
+
 static void
 cs_load(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr)
 {
@@ -1410,6 +1702,22 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_const_buf_base_addr_lvp: {
+      if (x->stage == MESA_SHADER_FRAGMENT) {
+         /* M5: the FS SSBO/AS descriptor chains bottom out here;
+          * FS const bases live at param qwords 36 + idx. */
+         LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+         LLVMValueRef idx = def_comp_as(x, instr->src[0].ssa, 0, false);
+         if (!idx) {
+            xlate_fail(x, "const buf index missing");
+            break;
+         }
+         LLVMValueRef qw = LLVMBuildAdd(
+            x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
+            LLVMConstInt(i64, LGPU_PARAM_FS_CONST_BASE_QW, false), "");
+         LLVMValueRef base = param_qword_dyn(x, qw);
+         def_set(x, &instr->def, &base, 1, false);
+         break;
+      }
       if (!cs_stage(x))
          break;
       LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
@@ -1446,6 +1754,15 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_ssbo: {
+      if (x->stage == MESA_SHADER_FRAGMENT) {
+         /* M5 (E-M5-2): FS SSBO, same two address forms as CS;
+          * the index form reads FS param qwords 52 + binding. */
+         LLVMValueRef base = fs_ssbo_base(x, instr, 0);
+         LLVMValueRef off = cs_offset(x, &instr->src[1]);
+         if (base && off)
+            cs_load(x, instr, LLVMBuildAdd(x->bld, base, off, ""));
+         break;
+      }
       if (!cs_stage(x))
          break;
       LLVMValueRef base = cs_ssbo_base(x, instr, 0);
@@ -1455,6 +1772,13 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_store_ssbo: {
+      if (x->stage == MESA_SHADER_FRAGMENT) {
+         LLVMValueRef base = fs_ssbo_base(x, instr, 1);
+         LLVMValueRef off = cs_offset(x, &instr->src[2]);
+         if (base && off)
+            cs_store(x, instr, LLVMBuildAdd(x->bld, base, off, ""), 0);
+         break;
+      }
       if (!cs_stage(x))
          break;
       LLVMValueRef base = cs_ssbo_base(x, instr, 1);
@@ -1518,14 +1842,468 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          break;
       /* Mesa 26.3.1 folds memory barriers into this intrinsic: a
        * nonzero memory-semantics index adds the fence half (the
-       * bar.wg itself is already an arrival + .wg acqrel fence). */
+       * bar.wg itself is already an arrival + .wg acqrel fence).
+       * M5: the bar.wg half is emitted ONLY for a workgroup
+       * execution scope — the BVH build kernels also emit this
+       * intrinsic with execution_scope NONE (OpMemoryBarrier),
+       * where an arrival would corrupt the generation count. */
       if (nir_intrinsic_memory_semantics(instr) != 0) {
          const unsigned scope = nir_intrinsic_memory_scope(instr);
          emit_fence(x, LGPU_FENCE_ACQREL_FUNCT7,
                     scope == SCOPE_WORKGROUP ? LGPU_FENCE_SCOPE_WG
                                              : LGPU_FENCE_SCOPE_GPU);
       }
-      emit_barwg(x);
+      if (nir_intrinsic_execution_scope(instr) == SCOPE_WORKGROUP)
+         emit_barwg(x);
+      break;
+   }
+   case nir_intrinsic_decl_reg: {
+      /* Scalar registers were lowered to SSA on the clone; only
+       * array registers (geometry recorded in cf_prepass) remain,
+       * and they need no code here — accesses go to the frame
+       * array. */
+      if (!x->regs || instr->def.index >= LGPU_MAX_DEFS ||
+          !x->regs[instr->def.index].present)
+         xlate_fail(x, "decl_reg outside M5 array subset");
+      break;
+   }
+   case nir_intrinsic_load_reg:
+   case nir_intrinsic_load_reg_indirect: {
+      if (nir_intrinsic_legacy_fabs(instr) || nir_intrinsic_legacy_fneg(instr)) {
+         xlate_fail(x, "load_reg legacy modifiers outside subset");
+         break;
+      }
+      nir_def *decl = instr->src[0].ssa;
+      if (!x->regs || decl->index >= LGPU_MAX_DEFS ||
+          !x->regs[decl->index].present || !x->regs[decl->index].base) {
+         xlate_fail(x, "load_reg of unknown register");
+         break;
+      }
+      struct lgpu_reg *r = &x->regs[decl->index];
+      LLVMValueRef idx = LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                                      nir_intrinsic_base(instr), false);
+      if (instr->intrinsic == nir_intrinsic_load_reg_indirect) {
+         LLVMValueRef dyn = def_comp_as(x, instr->src[1].ssa, 0, false);
+         if (!dyn) { xlate_fail(x, "load_reg index missing"); break; }
+         idx = LLVMBuildAdd(x->bld, idx,
+                            LLVMBuildZExt(x->bld, dyn,
+                                          LLVMInt64TypeInContext(x->ctx),
+                                          ""), "");
+      }
+      LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < instr->def.num_components; c++) {
+         LLVMValueRef slot = LLVMBuildAdd(
+            x->bld, LLVMBuildMul(x->bld, idx,
+                                 LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                                              r->comps, false), ""),
+            LLVMConstInt(LLVMInt64TypeInContext(x->ctx), c, false), "");
+         LLVMValueRef gep = LLVMBuildGEP2(
+            x->bld, LLVMInt64TypeInContext(x->ctx), r->base, &slot, 1, "");
+         LLVMValueRef bits = LLVMBuildLoad2(
+            x->bld, LLVMInt64TypeInContext(x->ctx), gep, "");
+         comps[c] = r->bit_size == 64
+                       ? bits
+                       : LLVMBuildTrunc(x->bld, bits,
+                                        int_type(x, r->bit_size), "");
+      }
+      def_set(x, &instr->def, comps, instr->def.num_components, false);
+      break;
+   }
+   case nir_intrinsic_store_reg:
+   case nir_intrinsic_store_reg_indirect: {
+      const bool indirect =
+         instr->intrinsic == nir_intrinsic_store_reg_indirect;
+      nir_def *decl = instr->src[1].ssa;
+      if (!x->regs || decl->index >= LGPU_MAX_DEFS ||
+          !x->regs[decl->index].present || !x->regs[decl->index].base) {
+         xlate_fail(x, "store_reg of unknown register");
+         break;
+      }
+      struct lgpu_reg *r = &x->regs[decl->index];
+      LLVMValueRef idx = LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                                      nir_intrinsic_base(instr), false);
+      if (indirect) {
+         LLVMValueRef dyn = def_comp_as(x, instr->src[2].ssa, 0, false);
+         if (!dyn) { xlate_fail(x, "store_reg index missing"); break; }
+         idx = LLVMBuildAdd(x->bld, idx,
+                            LLVMBuildZExt(x->bld, dyn,
+                                          LLVMInt64TypeInContext(x->ctx),
+                                          ""), "");
+      }
+      const unsigned wrmask = nir_intrinsic_write_mask(instr);
+      for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; c++) {
+         if (!(wrmask & (1u << c)))
+            continue;
+         LLVMValueRef bits = def_comp_bits(x, instr->src[0].ssa, c);
+         if (!bits) { xlate_fail(x, "store_reg value missing"); break; }
+         LLVMValueRef slot = LLVMBuildAdd(
+            x->bld, LLVMBuildMul(x->bld, idx,
+                                 LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                                              r->comps, false), ""),
+            LLVMConstInt(LLVMInt64TypeInContext(x->ctx), c, false), "");
+         LLVMValueRef gep = LLVMBuildGEP2(
+            x->bld, LLVMInt64TypeInContext(x->ctx), r->base, &slot, 1, "");
+         LLVMBuildStore(x->bld, bits, gep);
+      }
+      break;
+   }
+   case nir_intrinsic_global_atomic: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
+      LLVMValueRef val = def_comp_as(x, instr->src[1].ssa, 0, false);
+      if (!addr || !val) {
+         xlate_fail(x, "global_atomic operand missing");
+         break;
+      }
+      LLVMAtomicRMWBinOp op;
+      switch (nir_intrinsic_atomic_op(instr)) {
+      case nir_atomic_op_iadd: op = LLVMAtomicRMWBinOpAdd; break;
+      case nir_atomic_op_imin: op = LLVMAtomicRMWBinOpMin; break;
+      case nir_atomic_op_imax: op = LLVMAtomicRMWBinOpMax; break;
+      case nir_atomic_op_umin: op = LLVMAtomicRMWBinOpUMin; break;
+      case nir_atomic_op_umax: op = LLVMAtomicRMWBinOpUMax; break;
+      case nir_atomic_op_iand: op = LLVMAtomicRMWBinOpAnd; break;
+      case nir_atomic_op_ior:  op = LLVMAtomicRMWBinOpOr; break;
+      case nir_atomic_op_ixor: op = LLVMAtomicRMWBinOpXor; break;
+      case nir_atomic_op_xchg: op = LLVMAtomicRMWBinOpXchg; break;
+      default:
+         xlate_fail(x, "global_atomic op outside M5 subset");
+         op = LLVMAtomicRMWBinOpAdd;
+         break;
+      }
+      if (x->fail)
+         break;
+      const unsigned bs = instr->def.bit_size;
+      LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
+                                           LLVMPointerType(int_type(x, bs), 0),
+                                           "");
+      LLVMValueRef old = LLVMBuildAtomicRMW(x->bld, op, ptr, val,
+                                            LLVMAtomicOrderingSequentiallyConsistent,
+                                            false);
+      LLVMSetAlignment(old, bs / 8);
+      def_set(x, &instr->def, &old, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_subgroup_invocation: {
+      LLVMValueRef lane = emit_csrr(x, LGPU_CSR_LANEID);
+      LLVMValueRef v = LLVMBuildAnd(
+         x->bld, LLVMBuildTrunc(x->bld, lane, int_type(x, 32), ""),
+         LLVMConstInt(int_type(x, 32), 7, false), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_subgroup_size: {
+      /* Pipelines are created with requiredSubgroupSize = 8 (the
+       * BVH build's spec constant); the ISA subgroup ops below
+       * implement exactly that size. */
+      LLVMValueRef v = LLVMConstInt(int_type(x, 32), 8, false);
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_elect: {
+      LLVMValueRef lane = emit_csrr(x, LGPU_CSR_LANEID);
+      LLVMValueRef first = LLVMBuildICmp(
+         x->bld, LLVMIntEQ,
+         LLVMBuildAnd(x->bld,
+                      LLVMBuildTrunc(x->bld, lane, int_type(x, 32), ""),
+                      LLVMConstInt(int_type(x, 32), 7, false), ""),
+         LLVMConstInt(int_type(x, 32), 0, false), "");
+      LLVMValueRef v = LLVMBuildZExt(x->bld, first, int_type(x, 32), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_ballot: {
+      LLVMValueRef pred = def_comp_as(x, instr->src[0].ssa, 0, false);
+      if (!pred) { xlate_fail(x, "ballot predicate missing"); break; }
+      LLVMValueRef mask = emit_ballot(x, pred);
+      /* Warp-absolute bits -> subgroup-relative: shift down by
+       * the subgroup base lane and keep 8 bits. */
+      LLVMValueRef lane = emit_csrr(x, LGPU_CSR_LANEID);
+      LLVMValueRef base = LLVMBuildAnd(
+         x->bld, LLVMBuildTrunc(x->bld, lane, int_type(x, 32), ""),
+         LLVMConstInt(int_type(x, 32), ~7u, false), "");
+      LLVMValueRef rel = LLVMBuildAnd(
+         x->bld,
+         LLVMBuildLShr(x->bld,
+                       LLVMBuildTrunc(x->bld, mask, int_type(x, 32), ""),
+                       base, ""),
+         LLVMConstInt(int_type(x, 32), 0xFF, false), "");
+      LLVMValueRef v = instr->def.bit_size == 64
+                          ? LLVMBuildZExt(x->bld, rel,
+                                          LLVMInt64TypeInContext(x->ctx), "")
+                          : rel;
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_xor: {
+      const bool is_float =
+         instr->src[0].ssa->index < LGPU_MAX_DEFS &&
+         x->defs[instr->src[0].ssa->index].valid &&
+         x->defs[instr->src[0].ssa->index].is_float;
+      LLVMValueRef val = def_comp_as(x, instr->src[0].ssa, 0, is_float);
+      LLVMValueRef sel = def_comp_as(x, instr->src[1].ssa, 0, false);
+      if (!val || !sel) { xlate_fail(x, "shuffle operand missing"); break; }
+      LLVMValueRef lane = LLVMBuildTrunc(x->bld,
+                                         emit_csrr(x, LGPU_CSR_LANEID),
+                                         int_type(x, 32), "");
+      LLVMValueRef abs_lane;
+      switch (instr->intrinsic) {
+      case nir_intrinsic_shuffle: {
+         LLVMValueRef base = LLVMBuildAnd(
+            x->bld, lane, LLVMConstInt(int_type(x, 32), ~7u, false), "");
+         abs_lane = LLVMBuildAdd(x->bld, base, sel, "");
+         break;
+      }
+      case nir_intrinsic_shuffle_down:
+         abs_lane = LLVMBuildAdd(x->bld, lane, sel, "");
+         break;
+      case nir_intrinsic_shuffle_up:
+         abs_lane = LLVMBuildSub(x->bld, lane, sel, "");
+         break;
+      default: /* shuffle_xor */
+         abs_lane = LLVMBuildXor(x->bld, lane, sel, "");
+         break;
+      }
+      LLVMValueRef r;
+      if (is_float) {
+         LLVMValueRef bits = LLVMBuildBitCast(x->bld, val,
+                                              int_type(x, 32), "");
+         r = emit_shfl_idx(x, bits, abs_lane, true);
+         r = LLVMBuildBitCast(x->bld, r, f32_type(x), "");
+      } else {
+         LLVMValueRef v64 = LLVMBuildZExt(x->bld, val,
+                                          LLVMInt64TypeInContext(x->ctx),
+                                          "");
+         r = emit_shfl_idx(x, v64, abs_lane, false);
+         r = LLVMBuildTrunc(x->bld, r, int_type(x, instr->def.bit_size),
+                            "");
+      }
+      def_set(x, &instr->def, &r, 1, is_float);
+      break;
+   }
+   case nir_intrinsic_rq_initialize: {
+      if (x->stage != MESA_SHADER_FRAGMENT)
+         break;
+      /* Operands: [deref, accel, flags, cull_mask, origin, tmin,
+       * dir, tmax]. Flags and cull mask must be compile-time
+       * constants, and the flags must carry Opaque (the M5
+       * one-shot subset, E-M5-1). */
+      if (!nir_src_is_const(instr->src[2]) ||
+          !nir_src_is_const(instr->src[3])) {
+         xlate_fail(x, "ray query flags/cull not constant (M5 subset)");
+         break;
+      }
+      const uint32_t flags = (uint32_t)nir_src_as_uint(instr->src[2]);
+      const uint32_t cull = (uint32_t)nir_src_as_uint(instr->src[3]);
+      if (!(flags & LGPU_TRACE_RAY_FLAG_OPAQUE)) {
+         xlate_fail(x, "ray query without Opaque flag (M5 subset)");
+         break;
+      }
+      nir_instr *accel_instr = nir_def_instr(instr->src[1].ssa);
+      if (!accel_instr || accel_instr->type != nir_instr_type_intrinsic) {
+         xlate_fail(x, "ray query AS operand form (M5 subset)");
+         break;
+      }
+      nir_intrinsic_instr *accel_ii = nir_instr_as_intrinsic(accel_instr);
+      if (accel_ii->intrinsic != nir_intrinsic_load_ubo ||
+          !nir_src_is_const(accel_ii->src[0]) ||
+          !nir_src_is_const(accel_ii->src[1])) {
+         xlate_fail(x, "ray query AS operand not a traced load_ubo");
+         break;
+      }
+      const int slot = as_slot_for(
+         x, (unsigned)nir_src_as_uint(accel_ii->src[0]),
+         (uint32_t)nir_src_as_uint(accel_ii->src[1]));
+      if (slot < 0) {
+         xlate_fail(x, "too many AS slots (M5 subset)");
+         break;
+      }
+      struct lgpu_query *q = query_for(x, instr->src[0].ssa->index, true);
+      if (!q) {
+         xlate_fail(x, "too many ray query objects (M5 subset)");
+         break;
+      }
+      q->as_slot = slot;
+      q->flags = flags;
+      q->cull = cull;
+      q->base = (x->query_pool++ % 2 == 0) ? 16 : 8;
+      q->emitted = false;
+      q->origin_def = instr->src[4].ssa;
+      q->tmin_def = instr->src[5].ssa;
+      q->dir_def = instr->src[6].ssa;
+      q->tmax_def = instr->src[7].ssa;
+      break;
+   }
+   case nir_intrinsic_rq_proceed: {
+      struct lgpu_query *q = query_for(x, instr->src[0].ssa->index, false);
+      if (!q || q->as_slot < 0) {
+         xlate_fail(x, "rq_proceed without initialize");
+         break;
+      }
+      if (!q->emitted)
+         emit_trace(x, q);
+      if (x->fail)
+         break;
+      /* The one-shot send completes the query: proceed reports
+       * false (no candidate iteration in the opaque subset). */
+      LLVMValueRef done = LLVMConstInt(int_type(x, 1), 0, false);
+      def_set(x, &instr->def, &done, 1, false);
+      break;
+   }
+   case nir_intrinsic_rq_load: {
+      struct lgpu_query *q = query_for(x, instr->src[0].ssa->index, false);
+      if (!q || !q->emitted) {
+         xlate_fail(x, "rq_load without a completed proceed");
+         break;
+      }
+      if (!nir_intrinsic_committed(instr)) {
+         xlate_fail(x, "candidate rq_load outside M5 subset");
+         break;
+      }
+      LLVMTypeRef i32 = int_type(x, 32);
+      switch (nir_intrinsic_ray_query_value(instr)) {
+      case nir_ray_query_value_intersection_type: {
+         LLVMValueRef v = LLVMBuildAnd(x->bld, q->summary[0],
+                                       LLVMConstInt(i32, 3, false), "");
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
+      case nir_ray_query_value_intersection_t: {
+         LLVMValueRef v = LLVMBuildBitCast(x->bld, q->summary[1],
+                                           f32_type(x), "");
+         def_set(x, &instr->def, &v, 1, true);
+         break;
+      }
+      case nir_ray_query_value_intersection_barycentrics: {
+         LLVMValueRef v[2];
+         v[0] = LLVMBuildBitCast(x->bld, q->summary[2], f32_type(x), "");
+         v[1] = LLVMBuildBitCast(x->bld, q->summary[3], f32_type(x), "");
+         def_set(x, &instr->def, v, 2, true);
+         break;
+      }
+      case nir_ray_query_value_intersection_primitive_index:
+         def_set(x, &instr->def, &q->summary[4], 1, false);
+         break;
+      case nir_ray_query_value_intersection_geometry_index: {
+         LLVMValueRef v = LLVMBuildAnd(x->bld, q->summary[5],
+                                       LLVMConstInt(i32, 0xFFFFFF, false),
+                                       "");
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
+      case nir_ray_query_value_intersection_instance_custom_index: {
+         LLVMValueRef v = LLVMBuildAnd(x->bld, q->summary[6],
+                                       LLVMConstInt(i32, 0xFFFFFF, false),
+                                       "");
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
+      case nir_ray_query_value_intersection_instance_id: {
+         LLVMValueRef v = rq_node_load(x, q, 68, false);
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
+      case nir_ray_query_value_intersection_instance_sbt_index: {
+         LLVMValueRef raw = rq_node_load(x, q, 12, false);
+         LLVMValueRef v = LLVMBuildAnd(x->bld, raw,
+                                       LLVMConstInt(i32, 0xFFFFFF, false),
+                                       "");
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
+      case nir_ray_query_value_intersection_front_face: {
+         LLVMValueRef bit = LLVMBuildAnd(
+            x->bld,
+            LLVMBuildLShr(x->bld, q->summary[0],
+                          LLVMConstInt(i32, 8, false), ""),
+            LLVMConstInt(i32, 1, false), "");
+         LLVMValueRef v = LLVMBuildICmp(x->bld, LLVMIntNE, bit,
+                                        LLVMConstInt(i32, 0, false), "");
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
+      case nir_ray_query_value_intersection_object_to_world:
+      case nir_ray_query_value_intersection_world_to_object: {
+         const uint32_t mat_base =
+            nir_intrinsic_ray_query_value(instr) ==
+                   nir_ray_query_value_intersection_object_to_world
+               ? 72 : 16;
+         const unsigned col = nir_intrinsic_column(instr);
+         LLVMValueRef v[3];
+         for (unsigned r = 0; r < 3; r++)
+            v[r] = rq_node_load(x, q, mat_base + col * 4 + r * 16, true);
+         def_set(x, &instr->def, v, 3, true);
+         break;
+      }
+      case nir_ray_query_value_world_ray_origin: {
+         LLVMValueRef v[3];
+         for (unsigned c = 0; c < 3; c++)
+            v[c] = def_comp_as(x, q->origin_def, c, true);
+         def_set(x, &instr->def, v, 3, true);
+         break;
+      }
+      case nir_ray_query_value_world_ray_direction: {
+         LLVMValueRef v[3];
+         for (unsigned c = 0; c < 3; c++)
+            v[c] = def_comp_as(x, q->dir_def, c, true);
+         def_set(x, &instr->def, v, 3, true);
+         break;
+      }
+      case nir_ray_query_value_tmin: {
+         LLVMValueRef v = def_comp_as(x, q->tmin_def, 0, true);
+         def_set(x, &instr->def, &v, 1, true);
+         break;
+      }
+      case nir_ray_query_value_flags: {
+         LLVMValueRef v = LLVMConstInt(i32, q->flags, false);
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
+      case nir_ray_query_value_intersection_object_ray_origin:
+      case nir_ray_query_value_intersection_object_ray_direction: {
+         /* mul_vec3_mat over the instance's wto matrix (node +
+          * 16), in the reference lowering's operation order:
+          * origin starts from the translation column, direction
+          * from the j=0 product; both then accumulate j=1,2. */
+         const bool is_origin =
+            nir_intrinsic_ray_query_value(instr) ==
+            nir_ray_query_value_intersection_object_ray_origin;
+         nir_def *vec_def = is_origin ? q->origin_def : q->dir_def;
+         LLVMValueRef vec[3], m[3][4];
+         for (unsigned c = 0; c < 3; c++)
+            vec[c] = def_comp_as(x, vec_def, c, true);
+         for (unsigned r = 0; r < 3; r++)
+            for (unsigned c = 0; c < 4; c++)
+               m[r][c] = rq_node_load(x, q, 16 + r * 16 + c * 4, true);
+         LLVMValueRef v[3];
+         for (unsigned r = 0; r < 3; r++) {
+            LLVMValueRef acc = is_origin
+                                  ? m[r][3]
+                                  : LLVMBuildFMul(x->bld, vec[0], m[r][0],
+                                                  "");
+            if (is_origin)
+               acc = LLVMBuildFAdd(x->bld, acc,
+                                   LLVMBuildFMul(x->bld, vec[0], m[r][0],
+                                                 ""), "");
+            acc = LLVMBuildFAdd(x->bld, acc,
+                                LLVMBuildFMul(x->bld, vec[1], m[r][1], ""),
+                                "");
+            acc = LLVMBuildFAdd(x->bld, acc,
+                                LLVMBuildFMul(x->bld, vec[2], m[r][2], ""),
+                                "");
+            v[r] = acc;
+         }
+         def_set(x, &instr->def, v, 3, true);
+         break;
+      }
+      default:
+         xlate_fail(x, "rq_load value outside M5 subset");
+         break;
+      }
       break;
    }
    default:
@@ -1591,6 +2369,28 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       return;
    }
 
+   if (op == nir_op_f2f32 &&
+       alu->src[0].src.ssa->bit_size == 16) {
+      /* M5: f16 -> f32 (the BVH leaf kernel's vertex-format
+       * conversions). The source def carries f16 bit patterns in
+       * i16 lanes; go through the slot bits to avoid the generic
+       * fetch's same-width bitcast assumption. fcvt.s.h in the
+       * backend (Zfh), no libcall. */
+      for (unsigned c = 0; c < ncomp; c++) {
+         LLVMValueRef bits = def_comp_bits(x, alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[c]);
+         if (!bits) {
+            xlate_fail(x, "f2f32 f16 source missing");
+            return;
+         }
+         LLVMValueRef h = LLVMBuildBitCast(
+            x->bld, LLVMBuildTrunc(x->bld, bits, int_type(x, 16), ""),
+            LLVMHalfTypeInContext(x->ctx), "");
+         comps[c] = LLVMBuildFPExt(x->bld, h, f32_type(x), "");
+      }
+      def_set(x, def, comps, ncomp, true);
+      return;
+   }
    if (op == nir_op_ffma || op == nir_op_ffma_weak) {
       /* ffma_weak permits unfused mul+add; the fused form is what
        * the native path contracts to as well, and the interpreter
@@ -1732,17 +2532,11 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
                            int_type(x, 32), "");
          break;
       case nir_op_i2f32:
-         if (alu->src[0].src.ssa->bit_size != 32) {
-            xlate_fail(x, "i2f32 source width outside subset");
-            return;
-         }
+         /* M5: 64-bit sources occur in the BVH build kernels
+          * (emulated-float header fields); SIToFP is width-generic. */
          r = LLVMBuildSIToFP(x->bld, a, f32_type(x), "");
          break;
       case nir_op_u2f32:
-         if (alu->src[0].src.ssa->bit_size != 32) {
-            xlate_fail(x, "u2f32 source width outside subset");
-            return;
-         }
          r = LLVMBuildUIToFP(x->bld, a, f32_type(x), "");
          break;
       case nir_op_f2i32:
@@ -1752,6 +2546,10 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildFPToUI(x->bld, a, int_type(x, 32), "");
          break;
       case nir_op_f2f32:
+         if (alu->src[0].src.ssa->bit_size == 64) {
+            r = LLVMBuildFPTrunc(x->bld, a, f32_type(x), "");
+            break;
+         }
          if (alu->src[0].src.ssa->bit_size != 32) {
             xlate_fail(x, "f2f32 source width outside subset");
             return;
@@ -1899,6 +2697,69 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildSelect(
             x->bld, LLVMBuildICmp(x->bld, LLVMIntUGT, a, b, ""), a, b, "");
          break;
+      case nir_op_idiv: r = LLVMBuildSDiv(x->bld, a, b, ""); break;
+      case nir_op_udiv: r = LLVMBuildUDiv(x->bld, a, b, ""); break;
+      case nir_op_imod: r = LLVMBuildSRem(x->bld, a, b, ""); break;
+      case nir_op_umod: r = LLVMBuildURem(x->bld, a, b, ""); break;
+      case nir_op_bit_count: {
+         LLVMTypeRef ty[1] = { LLVMTypeOf(a) };
+         LLVMValueRef decl = intrinsic_decl(x, "llvm.ctpop", ty, 1);
+         if (!decl) { xlate_fail(x, "ctpop unavailable"); return; }
+         LLVMValueRef args[1] = { a };
+         r = LLVMBuildCall2(x->bld, LLVMFunctionType(LLVMTypeOf(a), ty, 1,
+                                                     false),
+                            decl, args, 1, "");
+         break;
+      }
+      case nir_op_ufind_msb:
+      case nir_op_ifind_msb: {
+         /* findMSB: (width-1) - ctlz(v), with v = a (unsigned) or
+          * ~a for negative signed inputs; ctlz(0) = width yields
+          * the required -1. */
+         LLVMValueRef v = a;
+         if (op == nir_op_ifind_msb) {
+            LLVMValueRef neg = LLVMBuildICmp(x->bld, LLVMIntSLT, a,
+                                             LLVMConstInt(LLVMTypeOf(a), 0,
+                                                          false), "");
+            v = LLVMBuildSelect(x->bld, neg, LLVMBuildNot(x->bld, a, ""),
+                                a, "");
+         }
+         const unsigned w = LLVMGetIntTypeWidth(LLVMTypeOf(a));
+         LLVMTypeRef ty[1] = { LLVMTypeOf(a) };
+         LLVMValueRef decl = intrinsic_decl(x, "llvm.ctlz", ty, 1);
+         if (!decl) { xlate_fail(x, "ctlz unavailable"); return; }
+         LLVMTypeRef fty = LLVMFunctionType(
+            LLVMTypeOf(a),
+            (LLVMTypeRef[]){ LLVMTypeOf(a), LLVMInt1TypeInContext(x->ctx) },
+            2, false);
+         LLVMValueRef args[2] = { v, LLVMConstInt(LLVMInt1TypeInContext(x->ctx),
+                                                  0, false) };
+         LLVMValueRef clz = LLVMBuildCall2(x->bld, fty, decl, args, 2, "");
+         r = LLVMBuildSub(x->bld,
+                          LLVMConstInt(LLVMTypeOf(a), w - 1, false), clz, "");
+         if (LLVMTypeOf(r) != int_type(x, 32))
+            r = LLVMBuildTrunc(x->bld, r, int_type(x, 32), "");
+         break;
+      }
+      case nir_op_isign: {
+         LLVMValueRef zero = LLVMConstInt(LLVMTypeOf(a), 0, false);
+         LLVMValueRef gt = LLVMBuildZExt(
+            x->bld, LLVMBuildICmp(x->bld, LLVMIntSGT, a, zero, ""),
+            int_type(x, 32), "");
+         LLVMValueRef lt = LLVMBuildZExt(
+            x->bld, LLVMBuildICmp(x->bld, LLVMIntSLT, a, zero, ""),
+            int_type(x, 32), "");
+         r = LLVMBuildSub(x->bld, gt, lt, "");
+         break;
+      }
+      case nir_op_iabs: {
+         LLVMValueRef neg = LLVMBuildICmp(
+            x->bld, LLVMIntSLT, a, LLVMConstInt(LLVMTypeOf(a), 0, false),
+            "");
+         r = LLVMBuildSelect(x->bld, neg, LLVMBuildNeg(x->bld, a, ""), a,
+                             "");
+         break;
+      }
       default:
          xlate_fail(x, "alu op outside S2 subset");
          return;
@@ -2142,6 +3003,29 @@ cf_prepass(struct lgpu_xlate *x, nir_function_impl *impl)
       xlate_fail(x, "out of memory (cf prepass)");
       return false;
    }
+   x->regs = calloc(LGPU_MAX_DEFS, sizeof(*x->regs));
+   if (!x->regs) {
+      xlate_fail(x, "out of memory (regs)");
+      return false;
+   }
+   /* M5: record array-register geometry (decl_reg defs). */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_decl_reg)
+            continue;
+         const unsigned elems = nir_intrinsic_num_array_elems(intr);
+         if (elems == 0 || intr->def.index >= LGPU_MAX_DEFS)
+            continue;
+         struct lgpu_reg *r = &x->regs[intr->def.index];
+         r->elems = elems;
+         r->comps = nir_intrinsic_num_components(intr);
+         r->bit_size = nir_intrinsic_bit_size(intr);
+         r->present = true;
+      }
+   }
    for (unsigned i = 0; i < LGPU_MAX_DEFS; i++)
       x->def_block[i] = -1;
 
@@ -2247,6 +3131,17 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
             x->def_slots[i * NIR_MAX_VEC_COMPONENTS + c] =
                LLVMBuildAlloca(x->bld, LLVMInt64TypeInContext(x->ctx), "");
       }
+      if (x->regs) {
+         for (unsigned i = 0; i < LGPU_MAX_DEFS; i++) {
+            if (!x->regs[i].present)
+               continue;
+            x->regs[i].base = LLVMBuildArrayAlloca(
+               x->bld, LLVMInt64TypeInContext(x->ctx),
+               LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                            x->regs[i].elems * x->regs[i].comps, false),
+               "");
+         }
+      }
    }
    /* Recon labels naming this block sit at its head: the label asm
     * defines a named symbol (checked in codegen) at the address of
@@ -2256,9 +3151,24 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
       if (site->target != block || site->label_emitted)
          continue;
       site->label_emitted = true;
-      char asm_text[64];
-      snprintf(asm_text, sizeof(asm_text), "lgpu_recon_%u:\n\tnop",
-               site->label);
+      char asm_text[96];
+      /* M5: the nop carries the label number as an addi-to-x0
+       * immediate, making every label's encoding unique. Morton's
+       * bitonic stages compile to runs of byte-identical blocks;
+       * the backend's identical-block folding merged five of them
+       * into a survivor and their (identical) label asms vanished
+       * with the copies (48 sites, 43 labels). addi x0, x0, N is
+       * an architectural nop (x0 discards the result) that both
+       * interpreters execute as such, but its encoding differs
+       * per label, so no two label blocks are fold-identical.
+       * Label numbers are bounded by the 12-bit immediate. */
+      if (site->label >= 2048) {
+         xlate_fail(x, "recon label count outside M5 subset");
+         return;
+      }
+      snprintf(asm_text, sizeof(asm_text),
+               "lgpu_recon_%u:\n\taddi x0, x0, %u",
+               site->label, site->label);
       LLVMTypeRef asm_ty =
          LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), NULL, 0, false);
       LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
@@ -2390,7 +3300,9 @@ emit_instr(struct lgpu_xlate *x, nir_instr *instr)
       nir_load_const_instr *lc = nir_instr_as_load_const(instr);
       if (x->tex_handle_defs && x->tex_handle_defs[lc->def.index])
          break; /* bindless handle plumbing: skipped (S3) */
-      if (lc->def.bit_size != 32 && lc->def.bit_size != 64) {
+      if (lc->def.bit_size != 1 && lc->def.bit_size != 8 &&
+          lc->def.bit_size != 16 && lc->def.bit_size != 32 &&
+          lc->def.bit_size != 64) {
          xlate_fail(x, "load_const bit_size outside subset");
          return;
       }
@@ -2672,9 +3584,29 @@ codegen(struct lgpu_xlate *x)
          fprintf(stderr, "lp_lgpu: no RISC-V target: %s\n", err);
       return NULL;
    }
+   /* M5: the ISA base (isa/LGPU_Shader_ISA_Spec.md) is
+    * rv64imafd_..._zfh; without +zfh the backend lowers half->float
+    * conversion (the BVH leaf kernel's f16 vertex format path) to a
+    * __extendhfsf2 libcall, whose relocation codegen must reject.
+    * The interpreters implement fcvt.s.h, so enable Zfh. */
+   /* M5: CodeGenLevelNone (FastISel). At O1+ the SelectionDAG
+    * instruction selector silently drops a handful of reachable
+    * blocks in very large, deeply-nested shaders -- morton_sort
+    * (261 blocks) loses exactly the five blocks carrying recon
+    * labels 17-21, with their setrecon placeholders, although the
+    * pre-ISel IR is complete and every block is reachable
+    * (verified with llc -stop-before=riscv-isel and -O0, which
+    * keeps all 48). The setrecon fixup then rightly refuses the
+    * program. Code quality is irrelevant to the model -- the
+    * words are executed by the interpreters, not timed -- so
+    * select at O0, where FastISel lowers every block 1:1. If
+    * FastISel ever bails to SelectionDAG for a function and the
+    * drop recurs, the fixup failure surfaces it as a decline,
+    * never as silent corruption. */
    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-      target, "riscv64-unknown-elf", "generic-rv64", "+m,+a,+f,+d,-c",
-      LLVMCodeGenLevelDefault, LLVMRelocStatic, LLVMCodeModelSmall);
+      target, "riscv64-unknown-elf", "generic-rv64",
+      "+m,+a,+f,+d,+zfh,-c",
+      LLVMCodeGenLevelNone, LLVMRelocStatic, LLVMCodeModelSmall);
    if (!tm)
       return NULL;
 
@@ -2835,6 +3767,12 @@ codegen(struct lgpu_xlate *x)
       prog->uses_textures = x->uses_textures;
       prog->nr_tex_slots = x->nr_tex_slots;
       memcpy(prog->tex_slots, x->tex_slots, sizeof(x->tex_slots));
+      prog->uses_ray_queries = x->uses_ray_queries;
+      prog->nr_as_slots = x->nr_as_slots;
+      for (unsigned i = 0; i < x->nr_as_slots; i++) {
+         prog->as_slots[i].cbuf_idx = (uint8_t)x->as_slot_cbuf[i];
+         prog->as_slots[i].offset = x->as_slot_offset[i];
+      }
    }
    return prog;
 }
@@ -2973,8 +3911,32 @@ out:
          fprintf(stderr, "lp_lgpu: tex slot %u: %s cbuf %u offset 0x%x\n",
                  s, prog->tex_slots[s].is_image ? "image" : "sampler",
                  prog->tex_slots[s].cbuf_idx, prog->tex_slots[s].offset);
+   if (prog && lp_lgpu_debug_enabled())
+      for (unsigned s = 0; s < prog->nr_as_slots; s++)
+         fprintf(stderr, "lp_lgpu: as slot %u: cbuf %u offset 0x%x\n",
+                 s, prog->as_slots[s].cbuf_idx, prog->as_slots[s].offset);
    free(x);
    return prog;
+}
+
+bool
+lp_lgpu_nir_has_ray_queries(struct nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_rq_initialize ||
+             intr->intrinsic == nir_intrinsic_rq_proceed ||
+             intr->intrinsic == nir_intrinsic_rq_load)
+            return true;
+      }
+   }
+   return false;
 }
 
 void

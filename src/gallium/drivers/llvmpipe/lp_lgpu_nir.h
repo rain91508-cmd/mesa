@@ -37,6 +37,13 @@ struct lp_lgpu_tex_slot {
    bool is_image;
 };
 
+#define LP_LGPU_MAX_AS_SLOTS 8
+
+struct lp_lgpu_as_slot {
+   uint8_t cbuf_idx;
+   uint32_t offset;
+};
+
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
@@ -54,6 +61,16 @@ struct lp_lgpu_program {
    bool uses_textures;
    unsigned nr_tex_slots;
    struct lp_lgpu_tex_slot tex_slots[LP_LGPU_MAX_TEX_SLOTS];
+   /* M5: ray queries. as_slots are discovered by the translator
+    * from the rq_initialize acceleration-structure operand (a
+    * load_ubo of the descriptor-set buffer); param-block qword
+    * 4 + slot holds the AS address at run time (the handle area
+    * is shared with tex slots; a shader uses disjoint slots for
+    * the two kinds in practice -- rtquery uses slot 0 for the AS
+    * and no tex slots). */
+   bool uses_ray_queries;
+   unsigned nr_as_slots;
+   struct lp_lgpu_as_slot as_slots[LP_LGPU_MAX_AS_SLOTS];
 };
 
 /* True when LGPU_DEBUG is set in the environment (read once, cached). */
@@ -66,6 +83,11 @@ bool lp_lgpu_debug_enabled(void);
  * the NIR passed in is never modified (translation works on a clone). */
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage);
+
+/* M5: true when the shader's NIR still carries ray-query
+ * intrinsics (lvp's ray-query lowering was skipped under the LGPU
+ * pipeline guard), i.e. the gallivm path cannot compile it. */
+bool lp_lgpu_nir_has_ray_queries(struct nir_shader *nir);
 
 void lp_lgpu_program_destroy(struct lp_lgpu_program *prog);
 

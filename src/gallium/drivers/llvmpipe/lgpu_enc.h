@@ -54,6 +54,23 @@
 #define LGPU_TEX_AUX_SIZE 0u
 #define LGPU_TEX_AUX_LEVELS 1u
 
+/* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;
+ * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query
+ * word (ray flags [15:0], cull mask [23:16]); rd = f-group
+ * base (ray in, committed hit record out, in place). */
+#define LGPU_TRACE_FUNCT7 0x7Fu
+#define LGPU_TRACE_F3_QUERY 0u
+#define LGPU_TRACE_RAY_FLAG_OPAQUE 0x001u
+#define LGPU_TRACE_RAY_FLAG_NO_OPAQUE 0x002u
+#define LGPU_TRACE_RAY_FLAG_TERMINATE_ON_FIRST_HIT 0x004u
+#define LGPU_TRACE_RAY_FLAG_SKIP_TRIANGLES 0x008u
+#define LGPU_TRACE_RAY_FLAG_SKIP_AABBS 0x010u
+#define LGPU_TRACE_RAY_FLAG_CULL_BACK_FACING 0x020u
+#define LGPU_TRACE_RAY_FLAG_CULL_FRONT_FACING 0x040u
+#define LGPU_TRACE_RAY_FLAG_CULL_OPAQUE 0x080u
+#define LGPU_TRACE_RAY_FLAG_CULL_NO_OPAQUE 0x100u
+#define LGPU_TRACE_HIT_FRONT_FACE_BIT 0x100u
+
 /* Descriptor sizes (D-ISA-13; isa/lgpu_isa.py IMG/SAMP_DESC_FIELDS). */
 #define LGPU_IMG_DESC_SIZE 32u
 #define LGPU_SAMP_DESC_SIZE 16u
@@ -120,6 +137,26 @@
  * published at param qwords 36..51 (after the tex handle area at
  * qwords 4..35 -- at most 32 one-qword-per-slot handles). */
 #define LGPU_PARAM_FS_CONST_BASE_QW 36u
+
+/* FS SSBO bases (M5; pinned as PARAM_FS_SSBO_BASE_QW in
+ * isa/lgpu_isa.py, E-M5-2): FS load_ssbo / store_ssbo read
+ * bases published at param qwords 52..67 (the area reserved
+ * through S5, between the const bases and the position area). */
+#define LGPU_PARAM_FS_SSBO_BASE_QW 52u
+
+/* Mask + shfl groups (custom-0; pinned M5, E-M5-3). */
+#define LGPU_MASK_FUNCT7 0x02u
+#define LGPU_MASK_F3_ACTIVEMASK 0u
+#define LGPU_MASK_F3_BALLOT 1u
+#define LGPU_MASK_F3_VOTE_ALL 2u
+#define LGPU_MASK_F3_VOTE_ANY 3u
+#define LGPU_MASK_F3_VOTE_UNI 4u
+#define LGPU_SHFL_IDX_FUNCT7 0x05u
+#define LGPU_SHFL_UPDOWN_FUNCT7 0x06u
+#define LGPU_SHFL_BFLY_FUNCT7 0x07u
+#define LGPU_SHFL_F3_X 0u
+#define LGPU_SHFL_F3_F 2u
+#define LGPU_SHFL_F3_DOWN_BIT 1u
 
 /* setrecon.far (S5; adopted into the ISA contract 2026-11-29,
  * spec D-ISA-14, pinned in isa/lgpu_isa.py): custom-0 funct7 =

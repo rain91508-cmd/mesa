@@ -3990,6 +3990,33 @@ generate_variant(struct llvmpipe_context *lp,
 
    llvmpipe_fs_variant_fastpath(variant);
 
+   /* LGPU sim (M5): a fragment shader using ray queries cannot
+    * be compiled by gallivm when the LGPU pipeline guard keeps
+    * lvp's ray-query lowering off -- the NIR still carries rq_*
+    * intrinsics, which lp_bld_nir_soa does not implement (it
+    * prints "Unsupported intrinsic" and dereferences the missing
+    * values). Translate first; on success the variant runs the
+    * LGPU shim and the gallivm compile below is skipped. On
+    * decline, fall through to the stock path (which cannot run
+    * the shader either; a decline is a hard failure in the block
+    * phase, never a silent fallback). */
+   bool lgpu_rq_done = false;
+   if (lp_lgpu_sim_enabled() &&
+       lp_lgpu_fs_variant_supported(&variant->key) &&
+       key->coverage_samples == 1 &&
+       lp_lgpu_nir_has_ray_queries(shader->base.ir.nir)) {
+      struct lp_lgpu_program *prog =
+         lp_lgpu_translate_nir(shader->base.ir.nir,
+                               MESA_SHADER_FRAGMENT);
+      if (prog) {
+         variant->lgpu_prog = prog;
+         variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
+         variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
+         lgpu_rq_done = true;
+      }
+   }
+
+   if (!lgpu_rq_done) {
    lp_jit_init_types(variant->gallivm, &jit);
 
    if (variant->jit_function[RAST_EDGE_TEST] == NULL)
@@ -4081,6 +4108,7 @@ generate_variant(struct llvmpipe_context *lp,
          variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
       }
    }
+   } /* !lgpu_rq_done */
 
    if (linear_pipeline) {
       if (jit.linear_function) {
