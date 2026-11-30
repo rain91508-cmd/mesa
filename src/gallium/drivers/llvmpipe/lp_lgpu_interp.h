@@ -53,6 +53,26 @@ struct lp_lgpu_tex_op {
 typedef bool (*lp_lgpu_tex_fn)(void *opaque, struct lp_lgpu_warp_state *w,
                                const struct lp_lgpu_tex_op *op);
 
+/* Trace op descriptor handed to the shim's trace callback (M5).
+ * group_base is the f-register group base B of the in-place query
+ * group (ray in f[B..B+7], committed hit record out); rs1 holds the
+ * TLAS handle, rs2 the packed query word (ray flags in bits [15:0],
+ * cull mask in bits [23:16]). The fork form is synchronous: the
+ * callback runs the query for every active lane and installs the
+ * hit record itself, returning false to fault the warp. (The block
+ * pipeline's copy of this interpreter carries the async form.) */
+struct lp_lgpu_trace_op {
+   unsigned group_base;
+   unsigned rs1;
+   unsigned rs2;
+   uint32_t active;
+   uint32_t dead;
+   uint32_t exited;
+};
+
+typedef bool (*lp_lgpu_trace_fn)(void *opaque, struct lp_lgpu_warp_state *w,
+                                 const struct lp_lgpu_trace_op *op);
+
 /* One mask/PC-stack frame: a divergent branch parks one side of
  * the split here until the reconvergence point (spec sections
  * 5.1/5.2, D-ISA-9: every nesting level's restore mask is a proper
@@ -84,6 +104,8 @@ struct lp_lgpu_warp_state {
     * callback validates handles against. */
    lp_lgpu_tex_fn tex_op;
    void *tex_opaque;
+   lp_lgpu_trace_fn trace_op;
+   void *trace_opaque;
    const uint8_t *tex_img_table;
    uint32_t tex_img_table_bytes;
    const uint8_t *tex_samp_table;

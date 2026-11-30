@@ -50,7 +50,14 @@
 #include "lgpu_enc.h"
 
 /* Per-lane stack for translated code (spills / demoted SSA slots). */
-#define LP_LGPU_CS_STACK_PER_LANE 2048
+/* Per-lane interpreter stack. 2048 B sufficed for the S4 kernels,
+ * but the BVH build kernels are far larger: lbvh_main's compiled
+ * entry frame alone is 5136 B, and a frame that overruns the lane's
+ * slice writes into the neighbouring lane / the heap (found at M5
+ * as a free() abort in this function). Match the block SH's CS
+ * stack: 64 KiB per lane. */
+#define LP_LGPU_CS_STACK_PER_LANE (64 * 1024)
+#define LP_LGPU_CS_SLM_SIZE (64 * 1024)
 /* Per-lane stacks are allocated per workgroup (below), indexed by
  * (warp, lane): the translator's cross-block SSA slots live on the
  * stack, so a warp suspended at bar.wg must find its stack exactly
@@ -132,6 +139,12 @@ lp_lgpu_cs_func(const void *prog_,
       grid_x + (uint64_t)grid_size_x *
                   (grid_y + (uint64_t)grid_size_y * grid_z);
 
+   uint8_t *slm_buf = calloc(1, LP_LGPU_CS_SLM_SIZE);
+   if (!slm_buf) {
+      fprintf(stderr, "lp_lgpu: CS shim SLM alloc failed\n");
+      return;
+   }
+
    struct lp_lgpu_warp_state *warps = calloc(n_warps, sizeof(*warps));
    struct lp_lgpu_cs_csr *csrs = calloc(n_warps, sizeof(*csrs));
    uint32_t *arrivals = calloc(n_warps, sizeof(uint32_t));
@@ -170,8 +183,17 @@ lp_lgpu_cs_func(const void *prog_,
                            ? 0xFFFFFFFFu
                            : ((1u << lanes) - 1);
       w->initial_dead = 0;
-      w->slm = (uint8_t *)thread_data->shared;
-      w->slm_size = context->shared_size;
+      /* M5: do not use thread_data->shared. llvmpipe sizes it from
+       * nir->info.shared_size, which UNDERSTATES the kernel's true
+       * shared footprint for the BVH morton sort (8192 declared;
+       * the front-end's shared layout places wg_id at byte 8192
+       * and the merge params beyond, a 8212+ byte footprint the
+       * native path tolerates only via heap slack). The LGPU SLM
+       * aperture is 64 KiB (the ISA slmsize); back the workgroup
+       * with a zeroed 64 KiB buffer of our own and let the
+       * interpreter window-check against the aperture. */
+      w->slm = slm_buf;
+      w->slm_size = LP_LGPU_CS_SLM_SIZE;
       w->csr_read = lp_lgpu_cs_csr_read;
       w->csr_opaque = c;
 
@@ -241,4 +263,5 @@ lp_lgpu_cs_func(const void *prog_,
    free(csrs);
    free(arrivals);
    free(stacks);
+   free(slm_buf);
 }

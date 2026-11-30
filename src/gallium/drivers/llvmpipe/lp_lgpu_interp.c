@@ -930,6 +930,64 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          }
          break;
       }
+      case 0x2F: { /* AMO (A extension): scope is by address
+                   * (ISA section 5.5), aq/rl bits are not modeled.
+                   * Lanes serialize in lane order; killed lanes
+                   * read-and-compute but do not store. LR/SC are
+                   * outside the ISA (D-ISA-2) and fault. */
+         const unsigned amo_op = f7 >> 2;
+         unsigned size;
+         if (f3 == 2) size = 4;
+         else if (f3 == 3) size = 8;
+         else FAULT();
+         if (amo_op == 0x02 || amo_op == 0x03)  /* lr / sc */
+            FAULT();
+         for (unsigned l = 0; l < 32; l++) {
+            if (!(active & (1u << l)))
+               continue;
+            const uint64_t addr = w->x[l][rs1];
+            const uint64_t rhs = w->x[l][rs2];
+            uint64_t old = load_mem(w, addr, size, false);
+            uint64_t nv = old;
+            if (size == 4) {
+               const uint32_t o32 = (uint32_t)old, r32 = (uint32_t)rhs;
+               uint32_t n32 = o32;
+               switch (amo_op) {
+               case 0x00: n32 = o32 + r32; break;          /* add  */
+               case 0x01: n32 = r32; break;                /* swap */
+               case 0x04: n32 = o32 ^ r32; break;          /* xor  */
+               case 0x08: n32 = o32 | r32; break;          /* or   */
+               case 0x0C: n32 = o32 & r32; break;          /* and  */
+               case 0x10: n32 = (int32_t)o32 < (int32_t)r32 ? o32 : r32; break;
+               case 0x14: n32 = (int32_t)o32 > (int32_t)r32 ? o32 : r32; break;
+               case 0x18: n32 = o32 < r32 ? o32 : r32; break;
+               case 0x1C: n32 = o32 > r32 ? o32 : r32; break;
+               default: FAULT();
+               }
+               nv = n32;
+               if (!(killed & (1u << l)))
+                  store_mem(w, addr, nv, 4);
+               w->x[l][rd] = (uint64_t)(int64_t)(int32_t)(uint32_t)old;
+            } else {
+               switch (amo_op) {
+               case 0x00: nv = old + rhs; break;
+               case 0x01: nv = rhs; break;
+               case 0x04: nv = old ^ rhs; break;
+               case 0x08: nv = old | rhs; break;
+               case 0x0C: nv = old & rhs; break;
+               case 0x10: nv = (int64_t)old < (int64_t)rhs ? old : rhs; break;
+               case 0x14: nv = (int64_t)old > (int64_t)rhs ? old : rhs; break;
+               case 0x18: nv = old < rhs ? old : rhs; break;
+               case 0x1C: nv = old > rhs ? old : rhs; break;
+               default: FAULT();
+               }
+               if (!(killed & (1u << l)))
+                  store_mem(w, addr, nv, 8);
+               w->x[l][rd] = old;
+            }
+         }
+         break;
+      }
       case 0x53: { /* OP-FP: F/D arithmetic, conversions, moves */
          /* NOTE: S1 had the fmv funct7 pair swapped (it decoded 0x70
           * as fmv.w.x); the RISC-V spec — and LLVM's output, checked
@@ -1214,6 +1272,71 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             pc = next_pc;
             SAVE_EXEC();
             return LP_LGPU_RUN_BARRIER;
+         } else if (f7 == LGPU_MASK_FUNCT7) {
+            /* Mask group (pinned M5, E-M5-3): participants are the
+             * current exec mask; results are participant-uniform. */
+            if (f3 == LGPU_MASK_F3_ACTIVEMASK) {
+               for (unsigned l = 0; l < 32; l++)
+                  if (active & (1u << l))
+                     w->x[l][rd] = active;
+            } else if (f3 == LGPU_MASK_F3_BALLOT) {
+               uint32_t m = 0;
+               for (unsigned l = 0; l < 32; l++)
+                  if ((active & (1u << l)) && w->x[l][rs1] != 0)
+                     m |= 1u << l;
+               for (unsigned l = 0; l < 32; l++)
+                  if (active & (1u << l))
+                     w->x[l][rd] = m;
+            } else if (f3 == LGPU_MASK_F3_VOTE_ALL ||
+                       f3 == LGPU_MASK_F3_VOTE_ANY ||
+                       f3 == LGPU_MASK_F3_VOTE_UNI) {
+               bool any_t = false, any_f = false;
+               for (unsigned l = 0; l < 32; l++)
+                  if (active & (1u << l)) {
+                     if (w->x[l][rs1] != 0) any_t = true;
+                     else any_f = true;
+                  }
+               const uint64_t r = (f3 == LGPU_MASK_F3_VOTE_ALL)
+                     ? (uint64_t)!any_f
+                     : (f3 == LGPU_MASK_F3_VOTE_ANY)
+                           ? (uint64_t)any_t
+                           : (uint64_t)!(any_t && any_f);
+               for (unsigned l = 0; l < 32; l++)
+                  if (active & (1u << l))
+                     w->x[l][rd] = r;
+            } else {
+               FAULT();
+            }
+         } else if (f7 == LGPU_SHFL_IDX_FUNCT7 ||
+                    f7 == LGPU_SHFL_UPDOWN_FUNCT7 ||
+                    f7 == LGPU_SHFL_BFLY_FUNCT7) {
+            /* shfl group (pinned M5, E-M5-3): snapshot sources
+             * before any lane writes its destination; segment
+             * width is the full warp; an out-of-range up/down
+             * source yields the lane's own value. */
+            const bool fclass = (f3 & LGPU_SHFL_F3_F) != 0;
+            uint64_t snap[32];
+            for (unsigned l = 0; l < 32; l++)
+               snap[l] = fclass ? w->f[l][rs1] : w->x[l][rs1];
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               const uint32_t sel = (uint32_t)w->x[l][rs2];
+               unsigned src;
+               if (f7 == LGPU_SHFL_IDX_FUNCT7) {
+                  src = sel & 31u;
+               } else if (f7 == LGPU_SHFL_BFLY_FUNCT7) {
+                  src = (l ^ sel) & 31u;
+               } else if (f3 & LGPU_SHFL_F3_DOWN_BIT) {
+                  src = (sel > 31u - l) ? l : l + sel;
+               } else {
+                  src = (sel > l) ? l : l - sel;
+               }
+               if (fclass)
+                  w->f[l][rd] = box_f32(f32_of(snap[src]));
+               else
+                  w->x[l][rd] = snap[src];
+            }
          } else if (f7 >= LGPU_SFU_RCP_FUNCT7 &&
                     f7 <= LGPU_SFU_LOG2_FUNCT7) {
             /* SFU (S5): R-type on f-registers (rd = dest, rs1 = src),
@@ -1308,6 +1431,23 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             op.dead = dead;
             op.exited = exited;
             if (!w->tex_op(w->tex_opaque, w, &op))
+               FAULT();
+            break;
+         }
+         if (f7 == LGPU_TRACE_FUNCT7) {
+            /* trace.query (pinned M5, E-M5-1): synchronous in the
+             * fork — the shim's traversal service runs the query
+             * and installs the hit record before returning. */
+            if (f3 != LGPU_TRACE_F3_QUERY || !w->trace_op)
+               FAULT();
+            struct lp_lgpu_trace_op op;
+            op.group_base = rd;
+            op.rs1 = rs1;
+            op.rs2 = rs2;
+            op.active = active;
+            op.dead = dead;
+            op.exited = exited;
+            if (!w->trace_op(w->trace_opaque, w, &op))
                FAULT();
             break;
          }
