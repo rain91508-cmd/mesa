@@ -52,6 +52,61 @@ lp_lgpu_debug_enabled(void)
    return cached != 0;
 }
 
+/* LGPU-ACCT: machine-readable per-translation accounting for the
+ * LGPU<->Lavapipe CTS harness (lgpu repo, tests/cts).  When the
+ * LGPU_ACCT env var is set, every lp_lgpu_translate_nir() attempt
+ * emits exactly one line to stderr:
+ *
+ *    LGPU-ACCT translated stage=<FS|CS|VS> words=<n>
+ *    LGPU-ACCT declined stage=<FS|CS|VS> kind=<xlate|codegen|internal>
+ *
+ * (kind=xlate: the NIR translator rejected the shader and set a fail
+ * reason; kind=codegen: translation succeeded but RISC-V code
+ * generation produced no program; kind=internal: the attempt never
+ * reached translation, e.g. a NULL shader or a failed NIR clone.)
+ * The harness runs deqp-vk with stderr merged into the console
+ * stream and attributes each line to the test case that was
+ * executing, giving per-case translated/declined counts.  When
+ * LGPU_ACCT is unset there is no output and no behaviour change:
+ * translation results and every caller-visible outcome are
+ * identical.
+ */
+static bool
+lp_lgpu_acct_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0)
+      cached = getenv("LGPU_ACCT") != NULL ? 1 : 0;
+   return cached != 0;
+}
+
+static const char *
+lgpu_stage_str(unsigned stage)
+{
+   return stage == MESA_SHADER_FRAGMENT ? "FS" :
+          stage == MESA_SHADER_COMPUTE ? "CS" : "VS";
+}
+
+static void
+lp_lgpu_acct_translated(const char *stage, unsigned words)
+{
+   if (!lp_lgpu_acct_enabled())
+      return;
+   fprintf(stderr, "LGPU-ACCT translated stage=%s words=%u\n",
+           stage, words);
+   fflush(stderr);
+}
+
+static void
+lp_lgpu_acct_declined(const char *stage, const char *kind)
+{
+   if (!lp_lgpu_acct_enabled())
+      return;
+   fprintf(stderr, "LGPU-ACCT declined stage=%s kind=%s\n",
+           stage, kind);
+   fflush(stderr);
+}
+
 static unsigned
 lgpu_type_size_vec4(const struct glsl_type *type, bool bindless)
 {
@@ -3808,8 +3863,10 @@ codegen(struct lgpu_xlate *x)
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 {
-   if (!nir)
+   if (!nir) {
+      lp_lgpu_acct_declined(lgpu_stage_str(stage), "internal");
       return NULL;
+   }
 
    struct lgpu_xlate *x = calloc(1, sizeof(*x));
    x->stage = stage;
@@ -3819,6 +3876,7 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
     * on the clone only (same recipe as lvp_nir_lower_blend). */
    x->nir = nir_shader_clone(NULL, nir);
    if (!x->nir) {
+      lp_lgpu_acct_declined(lgpu_stage_str(stage), "internal");
       free(x);
       return NULL;
    }
@@ -3880,6 +3938,7 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 
 out:
    if (x->fail) {
+      lp_lgpu_acct_declined(stage_name(x), "xlate");
       if (lp_lgpu_debug_enabled()) {
          fprintf(stderr, "lp_lgpu: %s translation declined: %s\n",
                  stage_name(x),
@@ -3943,6 +4002,10 @@ out:
       for (unsigned s = 0; s < prog->nr_as_slots; s++)
          fprintf(stderr, "lp_lgpu: as slot %u: cbuf %u offset 0x%x\n",
                  s, prog->as_slots[s].cbuf_idx, prog->as_slots[s].offset);
+   if (prog)
+      lp_lgpu_acct_translated(stage_name(x), prog->n_words);
+   else
+      lp_lgpu_acct_declined(stage_name(x), "codegen");
    free(x);
    return prog;
 }
