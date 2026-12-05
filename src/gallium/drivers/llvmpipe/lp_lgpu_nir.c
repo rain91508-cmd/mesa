@@ -302,6 +302,22 @@ def_comp_bits(struct lgpu_xlate *x, nir_def *def, unsigned comp)
    return comp_to_bits(x, d->comp[comp], d->bit_size, d->is_float);
 }
 
+/* Fetch a 16-bit def's component as f32 through LLVM half. The
+ * def carries the raw f16 bit pattern in an i16 (loads and
+ * constants record it that way), so bitcast the bits to half and
+ * FPExt -- the idiom the f2f32 path in xlate_alu already uses. A
+ * direct bitcast i16 -> float is size-mismatched: the backend
+ * legalizes it through a stack temporary that stores 2 bytes and
+ * loads 4, manufacturing undefined upper bits the source
+ * semantics never had. */
+static LLVMValueRef
+def16_as_f32(struct lgpu_xlate *x, LLVMValueRef bits16)
+{
+   LLVMValueRef h = LLVMBuildBitCast(x->bld, bits16,
+                                     LLVMHalfTypeInContext(x->ctx), "");
+   return LLVMBuildFPExt(x->bld, h, f32_type(x), "");
+}
+
 /* Fetch a def's component as the requested kind, bitcasting when the
  * producer's natural kind differs (same width only, else NULL). */
 static LLVMValueRef
@@ -323,6 +339,8 @@ def_comp_as(struct lgpu_xlate *x, nir_def *def, unsigned comp, bool want_float)
                                                 int_type(x, w), "");
       if (!want_float)
          return v;
+      if (def->bit_size == 16)
+         return def16_as_f32(x, v);
       return LLVMBuildBitCast(
          x->bld, v,
          def->bit_size == 64 ? LLVMDoubleTypeInContext(x->ctx)
@@ -331,6 +349,8 @@ def_comp_as(struct lgpu_xlate *x, nir_def *def, unsigned comp, bool want_float)
    LLVMValueRef v = d->comp[comp];
    if (d->is_float == want_float)
       return v;
+   if (want_float && def->bit_size == 16)
+      return def16_as_f32(x, v);
    LLVMTypeRef ty = want_float
                        ? (def->bit_size == 64
                              ? LLVMDoubleTypeInContext(x->ctx)
