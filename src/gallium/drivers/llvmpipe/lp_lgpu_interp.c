@@ -126,6 +126,37 @@ box_f32(float f)
    return 0xFFFFFFFF00000000ull | bits;
 }
 
+/* Exact IEEE half -> float conversion: every half value is exactly
+ * representable as a float. NaN payloads are shifted up; canon_s at
+ * the use site canonicalizes them like every other FP op here. */
+static float
+f32_of_f16(uint64_t v)
+{
+   const uint32_t h = (uint32_t)v & 0xFFFFu;
+   const uint32_t sign = (h & 0x8000u) << 16;
+   const unsigned exp = (h >> 10) & 0x1Fu;
+   uint32_t frac = h & 0x3FFu;
+   uint32_t bits;
+   if (exp == 0x1Fu) {
+      bits = sign | 0x7F800000u | (frac << 13);
+   } else if (exp == 0) {
+      if (frac == 0) {
+         bits = sign;
+      } else {
+         /* subnormal half: normalize into a normal float */
+         unsigned e = 0;
+         while (!(frac & 0x400u)) {
+            frac <<= 1;
+            e++;
+         }
+         bits = sign | ((113u - e) << 23) | ((frac & 0x3FFu) << 13);
+      }
+   } else {
+      bits = sign | ((exp + 112u) << 23) | (frac << 13);
+   }
+   return f32_of(bits);
+}
+
 static double
 f64_of(uint64_t v)
 {
@@ -788,9 +819,14 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
          break;
       }
-      case 0x07: { /* FP loads: FLW / FLD */
+      case 0x07: { /* FP loads: FLH / FLW / FLD */
          const int64_t imm = sext(insn >> 20, 12);
-         if (f3 == 2) {
+         if (f3 == 1) {
+            for (unsigned l = 0; l < 32; l++)
+               if (active & (1u << l))
+                  w->f[l][rd] = 0xFFFFFFFFFFFF0000ull |
+                                load_mem(w, w->x[l][rs1] + imm, 2, false);
+         } else if (f3 == 2) {
             for (unsigned l = 0; l < 32; l++)
                if (active & (1u << l))
                   w->f[l][rd] = 0xFFFFFFFF00000000ull |
@@ -1044,9 +1080,13 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                else if (f3 == 1) w->f[l][rd] = bits_f64(fmax_d(f64_of(fa), f64_of(fb)));
                else FAULT();
                break;
-            case 0x20: /* fcvt.s.d */
-               if (rs2f != 1) FAULT();
-               w->f[l][rd] = box_f32(canon_s((float)f64_of(fa)));
+            case 0x20: /* fcvt.s.d / fcvt.s.h */
+               if (rs2f == 1)
+                  w->f[l][rd] = box_f32(canon_s((float)f64_of(fa)));
+               else if (rs2f == 2)
+                  w->f[l][rd] = box_f32(canon_s(f32_of_f16(fa)));
+               else
+                  FAULT();
                break;
             case 0x21: /* fcvt.d.s */
                if (rs2f != 0) FAULT();
