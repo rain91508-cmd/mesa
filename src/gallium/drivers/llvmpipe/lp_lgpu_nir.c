@@ -1542,8 +1542,18 @@ cs_offset(struct lgpu_xlate *x, nir_src *src)
    return LLVMBuildZExt(x->bld, off, LLVMInt64TypeInContext(x->ctx), "");
 }
 
-/* i64 address = base VA in param qword (base_qw + dynamic index)
- * plus the access offset. */
+/* i64 address of a UBO access.  Two source forms, discriminated by
+ * the index source's bit size exactly as in cs_ssbo_base: a 32-bit
+ * source is a buffer INDEX (base VA in param qword base_qw + index,
+ * plus the access offset; index 0 is the push-constant form from
+ * lvp_nir_lower_push_constants); a 64-bit source is the ADDRESS OF
+ * an lp_buffer_descriptor in descriptor-set memory -- the def of
+ * load_const_buf_base_addr_lvp plus the binding offset, the form
+ * llvmpipe's Vulkan lowering emits -- and the data base is the
+ * descriptor's first field.  Treating the 64-bit form as an index
+ * emits a second param-qword load through the pointer value,
+ * producing a wild address (param_qword(base_qw + descriptor VA))
+ * that segfaults the interpreter's load path. */
 static LLVMValueRef
 cs_buffer_addr(struct lgpu_xlate *x, unsigned base_qw, nir_src *index_src,
                nir_src *offset_src)
@@ -1553,6 +1563,13 @@ cs_buffer_addr(struct lgpu_xlate *x, unsigned base_qw, nir_src *index_src,
    LLVMValueRef off = cs_offset(x, offset_src);
    if (!idx || !off)
       return NULL;
+   if (nir_src_bit_size(*index_src) == 64) {
+      LLVMValueRef ptr =
+         LLVMBuildIntToPtr(x->bld, idx, LLVMPointerType(i64, 0), "");
+      LLVMValueRef base = LLVMBuildLoad2(x->bld, i64, ptr, "");
+      LLVMSetAlignment(base, 8);
+      return LLVMBuildAdd(x->bld, base, off, "");
+   }
    LLVMValueRef qw = LLVMBuildAdd(x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
                                   LLVMConstInt(i64, base_qw, false), "");
    LLVMValueRef base = param_qword_dyn(x, qw);
@@ -1792,8 +1809,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       if (x->stage == MESA_SHADER_FRAGMENT) {
          /* FS (S5): llvmpipe carries the Vulkan push constants as
           * UBO 0; the FS shim publishes every constant buffer's base
-          * at param qwords LGPU_PARAM_FS_CONST_BASE_QW + idx. The
-          * access form is the CS one (index src, offset src). */
+          * at param qwords LGPU_PARAM_FS_CONST_BASE_QW + idx.
+          * cs_buffer_addr discriminates the index form from the
+          * 64-bit base-address form (load_const_buf_base_addr_lvp). */
          LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_FS_CONST_BASE_QW,
                                             &instr->src[0], &instr->src[1]);
          if (addr)
