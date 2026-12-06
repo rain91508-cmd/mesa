@@ -146,8 +146,16 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
    LLVMValueRef lod = NULL;
    if (lod_control == LP_SAMPLER_LOD_BIAS ||
        lod_control == LP_SAMPLER_LOD_EXPLICIT) {
-      LLVMTypeRef fvec_ty = lp_build_vec_type(gallivm, type);
-      lod = LLVMBuildLoad2(gallivm->builder, fvec_ty, lod_ptr, "");
+      /* The fetch path consumes the lod as an integer vector (the
+       * caller passes the texel lod's raw bits); the sample/bias
+       * paths consume it as a float vector. Loading a fetch lod as
+       * float makes lp_build_sample_soa_code emit type-mismatched
+       * vector ops (icmp/and/lshr across float and int vectors),
+       * which is invalid IR and crashes the LLVM pass pipeline. */
+      LLVMTypeRef lod_ty = is_fetch
+         ? lp_build_vec_type(gallivm, lp_int_type(type))
+         : lp_build_vec_type(gallivm, type);
+      lod = LLVMBuildLoad2(gallivm->builder, lod_ty, lod_ptr, "");
    }
 
    LLVMValueRef texel_out[5] = { 0 };
