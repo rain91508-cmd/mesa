@@ -966,11 +966,17 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          }
          break;
       }
-      case 0x2F: { /* AMO (A extension): scope is by address
-                   * (ISA section 5.5), aq/rl bits are not modeled.
-                   * Lanes serialize in lane order; killed lanes
-                   * read-and-compute but do not store. LR/SC are
-                   * outside the ISA (D-ISA-2) and fault. */
+      case 0x2F: { /* AMO (A extension): the interpreter issues
+                   * each lane's AMO to the shim's atomic provider
+                   * as ONE request; the provider performs the
+                   * read-modify-write indivisibly on the memory
+                   * side (scope is by address, ISA section 5.5)
+                   * and returns the old value. aq/rl bits are not
+                   * modeled. Lanes serialize in lane order. Killed
+                   * lanes lose the side effect, like stores: they
+                   * read the current value and issue no request.
+                   * LR/SC are outside the ISA (D-ISA-2) and
+                   * fault, as does an AMO with no provider bound. */
          const unsigned amo_op = f7 >> 2;
          unsigned size;
          if (f3 == 2) size = 4;
@@ -978,49 +984,30 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          else FAULT();
          if (amo_op == 0x02 || amo_op == 0x03)  /* lr / sc */
             FAULT();
+         switch (amo_op) {
+         case 0x00: case 0x01: case 0x04: case 0x08: case 0x0C:
+         case 0x10: case 0x14: case 0x18: case 0x1C:
+            break;
+         default:
+            FAULT();
+         }
+         if (!w->atomic_op)
+            FAULT();
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
             const uint64_t addr = w->x[l][rs1];
             const uint64_t rhs = w->x[l][rs2];
-            uint64_t old = load_mem(w, addr, size, false);
-            uint64_t nv = old;
-            if (size == 4) {
-               const uint32_t o32 = (uint32_t)old, r32 = (uint32_t)rhs;
-               uint32_t n32 = o32;
-               switch (amo_op) {
-               case 0x00: n32 = o32 + r32; break;          /* add  */
-               case 0x01: n32 = r32; break;                /* swap */
-               case 0x04: n32 = o32 ^ r32; break;          /* xor  */
-               case 0x08: n32 = o32 | r32; break;          /* or   */
-               case 0x0C: n32 = o32 & r32; break;          /* and  */
-               case 0x10: n32 = (int32_t)o32 < (int32_t)r32 ? o32 : r32; break;
-               case 0x14: n32 = (int32_t)o32 > (int32_t)r32 ? o32 : r32; break;
-               case 0x18: n32 = o32 < r32 ? o32 : r32; break;
-               case 0x1C: n32 = o32 > r32 ? o32 : r32; break;
-               default: FAULT();
-               }
-               nv = n32;
-               if (!(killed & (1u << l)))
-                  store_mem(w, addr, nv, 4);
+            uint64_t old;
+            if (killed & (1u << l))
+               old = load_mem(w, addr, size, false);
+            else
+               old = w->atomic_op(w->atomic_opaque, w, addr, amo_op,
+                                  size, rhs);
+            if (size == 4)
                w->x[l][rd] = (uint64_t)(int64_t)(int32_t)(uint32_t)old;
-            } else {
-               switch (amo_op) {
-               case 0x00: nv = old + rhs; break;
-               case 0x01: nv = rhs; break;
-               case 0x04: nv = old ^ rhs; break;
-               case 0x08: nv = old | rhs; break;
-               case 0x0C: nv = old & rhs; break;
-               case 0x10: nv = (int64_t)old < (int64_t)rhs ? old : rhs; break;
-               case 0x14: nv = (int64_t)old > (int64_t)rhs ? old : rhs; break;
-               case 0x18: nv = old < rhs ? old : rhs; break;
-               case 0x1C: nv = old > rhs ? old : rhs; break;
-               default: FAULT();
-               }
-               if (!(killed & (1u << l)))
-                  store_mem(w, addr, nv, 8);
+            else
                w->x[l][rd] = old;
-            }
          }
          break;
       }

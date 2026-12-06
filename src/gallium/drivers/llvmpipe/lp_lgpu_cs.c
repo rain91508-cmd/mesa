@@ -25,10 +25,16 @@
  * with its state saved; the cooperative scheduler below releases
  * barrier generation g once every warp of the workgroup has
  * arrived at g or finished (an exited warp does not block, spec
- * section 5.5). bar.wg is arrival + .wg acqrel fence: execution
- * here is single-threaded over host memory, so every write an
- * arrived warp made is visible to all warps once the barrier
- * releases — the fence is honored by construction. A full
+ * section 5.5). bar.wg is arrival + .wg acqrel fence: within a
+ * workgroup the scheduler runs the warps cooperatively on one
+ * host thread, so every write an arrived warp made is visible to
+ * all warps once the barrier releases — the fence is honored by
+ * construction. Across workgroups there is no such shelter:
+ * llvmpipe runs a dispatch's workgroups concurrently on its
+ * thread pool, so device-scope effects may not be performed as
+ * load/store pairs — AMOs are issued to the atomic provider
+ * (lp_lgpu_host_atomic), which performs each read-modify-write
+ * indivisibly on the memory side. A full
  * scheduler pass with no slice run and no release while warps
  * remain unfinished means the barriers diverged (a bar.wg under
  * non-uniform control flow): that is reported and the workgroup
@@ -196,6 +202,8 @@ lp_lgpu_cs_func(const void *prog_,
       w->slm_size = LP_LGPU_CS_SLM_SIZE;
       w->csr_read = lp_lgpu_cs_csr_read;
       w->csr_opaque = c;
+      w->atomic_op = lp_lgpu_host_atomic;
+      w->atomic_opaque = NULL;
 
       for (uint32_t l = 0; l < lanes; l++) {
          const uint32_t idx = first + l;

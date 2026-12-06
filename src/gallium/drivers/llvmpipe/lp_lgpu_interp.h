@@ -73,6 +73,20 @@ struct lp_lgpu_trace_op {
 typedef bool (*lp_lgpu_trace_fn)(void *opaque, struct lp_lgpu_warp_state *w,
                                  const struct lp_lgpu_trace_op *op);
 
+/* Atomic provider (bus-atomic landing): the shim performs one
+ * A-extension AMO as a single indivisible read-modify-write on
+ * the memory side and returns the old value. The interpreter
+ * issues one request per active lane and never splits an AMO
+ * into a load and a store: device-scope atomicity belongs to
+ * the memory system, and llvmpipe runs a dispatch's workgroups
+ * concurrently on its thread pool, so an interpreter-side
+ * load/store pair is not indivisible across workgroups. amo_op
+ * carries the A-extension funct5[6:2] decode, unchanged. */
+typedef uint64_t (*lp_lgpu_atomic_fn)(void *opaque,
+                                      struct lp_lgpu_warp_state *w,
+                                      uint64_t addr, unsigned amo_op,
+                                      unsigned size, uint64_t operand);
+
 /* One mask/PC-stack frame: a divergent branch parks one side of
  * the split here until the reconvergence point (spec sections
  * 5.1/5.2, D-ISA-9: every nesting level's restore mask is a proper
@@ -112,6 +126,8 @@ struct lp_lgpu_warp_state {
    uint32_t tex_samp_table_bytes;
    lp_lgpu_csr_read_fn csr_read;
    void *csr_opaque;
+   lp_lgpu_atomic_fn atomic_op;
+   void *atomic_opaque;
 
    uint8_t *slm;                   /**< SLM scratch (may be NULL) */
    uint32_t slm_size;
@@ -183,6 +199,16 @@ int lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
  * lp_lgpu_warp_run_slice under the CS shim's scheduler. */
 int lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
                      const uint32_t *prog, unsigned prog_words);
+
+/* The shared host-memory atomic provider (lp_lgpu.c): every
+ * shim binds it as warp_state.atomic_op. It performs the AMO
+ * against this layer's memory side — the SLM buffer for an
+ * SLM-aperture address, the host-memory word itself otherwise —
+ * as one host-atomic read-modify-write. */
+uint64_t lp_lgpu_host_atomic(void *opaque,
+                             struct lp_lgpu_warp_state *w,
+                             uint64_t addr, unsigned amo_op,
+                             unsigned size, uint64_t operand);
 
 #endif
 

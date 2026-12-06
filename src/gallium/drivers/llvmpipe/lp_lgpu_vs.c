@@ -345,6 +345,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                           ? 0xFFFFFFFFu : ((1u << n) - 1);
       w.csr_read = lp_lgpu_vs_csr_read;
       w.csr_opaque = &csr;
+      w.atomic_op = lp_lgpu_host_atomic;
+      w.atomic_opaque = NULL;
 
       if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
          fprintf(stderr, "lp_lgpu: VS interpreter fault at pc=%u word=0x%08x\n",
