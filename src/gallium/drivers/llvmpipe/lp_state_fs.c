@@ -4009,6 +4009,7 @@ generate_variant(struct llvmpipe_context *lp,
          lp_lgpu_translate_nir(shader->base.ir.nir,
                                MESA_SHADER_FRAGMENT);
       if (prog) {
+         prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
          variant->lgpu_prog = prog;
          variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
          variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
@@ -4103,6 +4104,7 @@ generate_variant(struct llvmpipe_context *lp,
          prog = lp_lgpu_translate_nir(shader->base.ir.nir,
                                       MESA_SHADER_FRAGMENT);
       if (prog) {
+         prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
          variant->lgpu_prog = prog;
          variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
          variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;

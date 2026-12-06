@@ -70,6 +70,11 @@ struct lp_lgpu_program {
     * and no tex slots). */
    bool uses_ray_queries;
    unsigned nr_as_slots;
+   /** FS: the variant key had blend.alpha_to_one; the shim forces
+    * the RT alpha to 1.0 at commit (the native JIT overwrites the
+    * output alpha before blending). Set by the install site in
+    * lp_state_fs.c, which owns the key. */
+   bool fs_alpha_to_one;
    struct lp_lgpu_as_slot as_slots[LP_LGPU_MAX_AS_SLOTS];
 };
 

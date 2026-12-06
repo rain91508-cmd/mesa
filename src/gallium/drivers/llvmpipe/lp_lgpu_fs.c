@@ -860,7 +860,14 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       const unsigned dx = (i & 1) + ((i & 4) >> 1);
       const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
       uint8_t *dst = color[0] + (size_t)dy * stride[0] + (size_t)dx * 4;
-      util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst,
-                            w.rt_color[0][i], 1);
+      if (prog->fs_alpha_to_one) {
+         float rgba[4];
+         memcpy(rgba, w.rt_color[0][i], sizeof(rgba));
+         rgba[3] = 1.0f;
+         util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst, rgba, 1);
+      } else {
+         util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst,
+                               w.rt_color[0][i], 1);
+      }
    }
 }
