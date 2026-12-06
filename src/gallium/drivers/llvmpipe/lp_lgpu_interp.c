@@ -107,6 +107,28 @@ store_mem(struct lp_lgpu_warp_state *w, uint64_t addr, uint64_t v,
    memcpy(translate(w, addr), &v, size);
 }
 
+/* Killed-gate exemption for a lane's own stack window: a store
+ * whose target lies wholly inside the executing lane's stack
+ * window is data flow, not a side effect, and lands for every
+ * active lane exactly as loads execute ungated. The translator
+ * demotes cross-block SSA values and phis to entry-block stack
+ * slots, so gating these stores on the killed mask starves the
+ * lane's own loads of their producing stores (the Mandelbulb
+ * gate defect: born-dead helper lanes computed on stale stack
+ * slots). The geometry comes from the warp state -- whatever
+ * arena the shim provisioned -- never a hard-coded size. */
+static bool
+in_own_stack(struct lp_lgpu_warp_state *w, unsigned lane,
+             uint64_t addr, unsigned size)
+{
+   if (!w->stack_base || !w->stack_stride)
+      return false;
+   const uint64_t base = (uint64_t)(uintptr_t)w->stack_base +
+                         (uint64_t)lane * w->stack_stride;
+   const uint64_t off = addr - base;
+   return off < w->stack_stride && size <= w->stack_stride - off;
+}
+
 /* FP register helpers. f[] holds FLEN=64 values; 32-bit floats are
  * NaN-boxed (upper bits all ones) per the RISC-V spec. */
 static float
@@ -607,8 +629,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       /* Born-dead lanes (the FS shim's helper lanes outside the
        * coverage mask) have no side-effect rights, exactly like
        * lanes that execute a discard: seed the killed mask with
-       * them, or their stores/AMOs would land. They still evaluate
-       * data flow (loads, interp, tex) like killed lanes do. */
+       * them, or their side-effecting stores/AMOs would land. They
+       * still evaluate data flow (loads, interp, tex) like killed
+       * lanes do -- and their own-stack stores land too: the
+       * killed gate applies only to stores that leave the lane
+       * (see in_own_stack). */
       killed = w->initial_dead;
       pc = 0;
       pending_recon = RECON_NONE;
@@ -818,10 +843,13 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          case 3: size = 8; break;
          default: FAULT();
          }
-         for (unsigned l = 0; l < 32; l++)
-            if ((active & (1u << l)) && !(killed & (1u << l))) {
-               store_mem(w, w->x[l][rs1] + imm, w->x[l][rs2], size);
-            }
+         for (unsigned l = 0; l < 32; l++) {
+            if (!(active & (1u << l)))
+               continue;
+            const uint64_t addr = w->x[l][rs1] + imm;
+            if (!(killed & (1u << l)) || in_own_stack(w, l, addr, size))
+               store_mem(w, addr, w->x[l][rs2], size);
+         }
          break;
       }
       case 0x07: { /* FP loads: FLH / FLW / FLD */
@@ -848,13 +876,21 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       case 0x27: { /* FP stores: FSW / FSD */
          const int64_t imm = sext(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12);
          if (f3 == 2) {
-            for (unsigned l = 0; l < 32; l++)
-               if ((active & (1u << l)) && !(killed & (1u << l)))
-                  store_mem(w, w->x[l][rs1] + imm, (uint32_t)w->f[l][rs2], 4);
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               const uint64_t addr = w->x[l][rs1] + imm;
+               if (!(killed & (1u << l)) || in_own_stack(w, l, addr, 4))
+                  store_mem(w, addr, (uint32_t)w->f[l][rs2], 4);
+            }
          } else if (f3 == 3) {
-            for (unsigned l = 0; l < 32; l++)
-               if ((active & (1u << l)) && !(killed & (1u << l)))
-                  store_mem(w, w->x[l][rs1] + imm, w->f[l][rs2], 8);
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               const uint64_t addr = w->x[l][rs1] + imm;
+               if (!(killed & (1u << l)) || in_own_stack(w, l, addr, 8))
+                  store_mem(w, addr, w->f[l][rs2], 8);
+            }
          } else {
             FAULT();
          }

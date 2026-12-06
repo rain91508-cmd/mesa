@@ -214,6 +214,9 @@ lp_lgpu_cs_func(const void *prog_,
        * interpreter window-check against the aperture. */
       w->slm = slm_buf;
       w->slm_size = LP_LGPU_CS_SLM_SIZE;
+      w->stack_base = stacks + (size_t)wi * LP_LGPU_WARP_WIDTH *
+                      stack_per_lane;
+      w->stack_stride = (uint32_t)stack_per_lane;
       w->csr_read = lp_lgpu_cs_csr_read;
       w->csr_opaque = c;
       w->atomic_op = lp_lgpu_host_atomic;

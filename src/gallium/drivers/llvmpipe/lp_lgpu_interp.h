@@ -132,6 +132,19 @@ struct lp_lgpu_warp_state {
    uint8_t *slm;                   /**< SLM scratch (may be NULL) */
    uint32_t slm_size;
 
+   /* Per-lane stack window: the shim binds the base of this warp's
+    * slice of its stack arena and the per-lane stride it
+    * provisioned (frame-size dependent where the shim sizes stacks
+    * to the program). Lane l's own stack window is
+    * [stack_base + l*stack_stride, stack_base + (l+1)*stack_stride).
+    * Stores into it are the lane's private data flow (the
+    * translator demotes cross-block SSA values and phis to stack
+    * slots), not side effects, and are exempt from the killed gate
+    * in the interpreter's store cases; stores that leave the lane
+    * (global/SSBO/image) and AMOs stay gated. */
+   uint8_t *stack_base;
+   uint32_t stack_stride;
+
    /* Outputs captured from rtwrite / zwrite, indexed [rt][lane]. */
    float rt_color[LP_LGPU_MAX_OUTPUTS][LP_LGPU_WARP_WIDTH][4];
    uint32_t rt_written[LP_LGPU_MAX_OUTPUTS];  /**< per-lane bitmask */

@@ -828,6 +828,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    w.csr_opaque = &csr;
    w.atomic_op = lp_lgpu_host_atomic;
    w.atomic_opaque = NULL;
+   w.stack_base = lp_lgpu_fs_stack_base();
+   w.stack_stride = LP_LGPU_STACK_PER_LANE;
    w.interp_a0 = coef_a0;
    w.interp_dadx = coef_dadx;
    w.interp_dady = coef_dady;
