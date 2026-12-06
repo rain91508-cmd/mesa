@@ -1036,7 +1036,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                w->f[l][rd] = box_f32(canon_s(sqrtf(f32_of(fa))));
                break;
             case 0x2D:
-               if (rs2f != 1) FAULT();
+               if (rs2f != 0) FAULT();
                w->f[l][rd] = bits_f64(canon_d(sqrt(f64_of(fa))));
                break;
             case 0x10: case 0x11: { /* fsgnj.s / fsgnj.d */
@@ -1166,7 +1166,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                } else FAULT();
                break;
             case 0x71: /* fmv.x.d (f3=0) / fclass.d (f3=1) */
-               if (rs2f != 1) FAULT();
+               if (rs2f != 0) FAULT();
                if (f3 == 0) {
                   w->x[l][rd] = fa;
                } else if (f3 == 1) {
@@ -1185,7 +1185,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                w->f[l][rd] = 0xFFFFFFFF00000000ull | (uint32_t)w->x[l][rs1];
                break;
             case 0x79: /* fmv.d.x */
-               if (f3 != 0 || rs2f != 1) FAULT();
+               if (f3 != 0 || rs2f != 0) FAULT();
                w->f[l][rd] = w->x[l][rs1];
                break;
             default:
