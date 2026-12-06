@@ -547,6 +547,24 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       if (raw_mask & (1u << (dy * 4 + dx)))
          stamp_mask |= 1u << i;
    }
+   /* Pipeline statistics (FRAGMENT_SHADER_INVOCATIONS): count the
+    * invocations the way the JIT-emitted code does. In
+    * generate_fs_loop (lp_state_fs.c) the increment is emitted at
+    * shader entry, before the shader body runs: per loop iteration
+    * it adds the popcount of the execution mask -- the coverage
+    * mask as modified by the early depth/stencil test -- to
+    * thread_data->ps_invocations via lp_build_occlusion_count.
+    * Variants the sim supports have no depth/stencil test, so the
+    * mask at the equivalent point here is exactly the coverage mask
+    * the rasterizer handed in, and the per-stamp total is its
+    * popcount. The count precedes the body in the JIT too, so
+    * discards in the shader cannot subtract from it. The JIT skips
+    * the count for the null shader (num_instructions <= 1); that
+    * case cannot reach the sim, because the translator declines
+    * any FS that writes no color output (lp_lgpu_nir.c) and the
+    * shim is only installed for translated programs. */
+   thread_data->ps_invocations += __builtin_popcount(stamp_mask);
+
    if (!stamp_mask)
       return;
 
