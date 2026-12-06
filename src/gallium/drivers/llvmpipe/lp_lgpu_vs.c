@@ -52,7 +52,12 @@
 #include "lgpu_enc.h"
 
 #define LP_LGPU_VS_MAX_SLOTS 8
-#define LP_LGPU_STACK_PER_LANE 2048
+/* Fixed per-lane stack. The translator declines VS programs whose
+ * entry frame exceeds LP_LGPU_VS_FRAME_MAX (lp_lgpu_nir.h), so
+ * this always covers the frame of any program the shim is handed;
+ * before that bound existed, an oversized VS frame would have
+ * aliased the neighbouring lane's slice of this array. */
+#define LP_LGPU_STACK_PER_LANE LP_LGPU_VS_FRAME_MAX
 static _Thread_local _Alignas(16)
    uint8_t lp_lgpu_vs_stack[LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE];
 

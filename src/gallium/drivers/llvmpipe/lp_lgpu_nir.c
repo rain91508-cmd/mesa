@@ -3765,6 +3765,119 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
 }
 
 
+/* Measure the compiled entry frame: the total byte adjustment the
+ * entry prologue applies to sp. The module is a single
+ * relocation-free function with no calls and no dynamic stack
+ * objects, so the prologue's reservation is the deepest sp
+ * excursion of the whole program. RISC-V frame lowering emits it
+ * as an immediate addi (the callee-save area) plus, for large
+ * frames, a materialised constant subtracted with sub --
+ * interleaved only with callee-save stores and the constant
+ * materialisation itself (lui / addi / addiw / slli into the
+ * subtracted register). The scan accumulates exactly that
+ * vocabulary and stops at the first word outside it (and 64 words
+ * past the last adjustment regardless), so body code can never be
+ * mistaken for prologue. Returns false when the prologue writes sp
+ * in a form the scan cannot evaluate: the caller declines rather
+ * than running a program whose frame it could not measure. */
+static bool
+lp_lgpu_measure_frame(const uint32_t *words, unsigned n_words,
+                      unsigned *frame_out)
+{
+   int64_t reg[32];
+   bool reg_known[32];
+   for (unsigned i = 0; i < 32; i++) {
+      reg[i] = 0;
+      reg_known[i] = (i == 0);
+   }
+   int64_t frame = 0;
+   unsigned since_adj = 0;
+   bool saw_adj = false;
+   const unsigned limit = n_words < 512 ? n_words : 512;
+   for (unsigned i = 0; i < limit; i++) {
+      if (saw_adj && since_adj >= 64)
+         break;
+      const uint32_t w = words[i];
+      if ((w & 3) != 3)
+         break; /* compressed form: never emitted (-c) */
+      const unsigned op = w & 0x7F;
+      const unsigned rd = (w >> 7) & 0x1F;
+      const unsigned f3 = (w >> 12) & 0x7;
+      const unsigned rs1 = (w >> 15) & 0x1F;
+      const unsigned rs2 = (w >> 20) & 0x1F;
+      const unsigned f7 = (w >> 25) & 0x7F;
+      const int64_t imm_i = (int64_t)((int32_t)w >> 20);
+      bool adj = false;
+      if (op == 0x13 && f3 == 0) { /* ADDI */
+         if (rd == 2 && rs1 == 2) {
+            frame -= imm_i;
+            adj = true;
+         } else if (rd == 2) {
+            return false;
+         } else if (rs1 == 0) {
+            reg[rd] = imm_i;
+            reg_known[rd] = true;
+         } else if (rd == rs1 && reg_known[rs1]) {
+            reg[rd] += imm_i;
+         } else
+            break;
+      } else if (op == 0x1B && f3 == 0) { /* ADDIW */
+         if (rd == 2 && rs1 == 2) {
+            frame -= imm_i;
+            adj = true;
+         } else if (rd == 2) {
+            return false;
+         } else if (rs1 == 0) {
+            reg[rd] = (int32_t)imm_i;
+            reg_known[rd] = true;
+         } else if (rd == rs1 && reg_known[rs1]) {
+            reg[rd] = (int32_t)(reg[rs1] + imm_i);
+         } else
+            break;
+      } else if (op == 0x37) { /* LUI */
+         if (rd == 2)
+            return false;
+         reg[rd] = (int32_t)(w & 0xFFFFF000u);
+         reg_known[rd] = true;
+      } else if (op == 0x13 && f3 == 1 && ((w >> 26) & 0x3F) == 0) { /* SLLI */
+         if (rd == rs1 && reg_known[rs1])
+            reg[rd] <<= (w >> 20) & 0x3F;
+         else
+            break;
+      } else if (op == 0x33 && f3 == 0 && (f7 == 0x00 || f7 == 0x20)) {
+         /* ADD / SUB */
+         if (rd == 2 && rs1 == 2) {
+            if (!reg_known[rs2])
+               return false;
+            frame += (f7 == 0x20) ? reg[rs2] : -reg[rs2];
+            adj = true;
+         } else if (rd == 2) {
+            return false;
+         } else
+            break;
+      } else if (op == 0x23 && rs1 == 2) {
+         /* callee-save store to the frame: part of the prologue */
+      } else if (op == 0x03 && rs1 == 2) {
+         /* sp-relative load: does not move sp (an sp destination
+          * would be the epilogue's restore, which the scan must
+          * never reach; refuse to model it) */
+         if (rd == 2)
+            return false;
+      } else {
+         break;
+      }
+      if (adj) {
+         saw_adj = true;
+         since_adj = 0;
+      } else
+         since_adj++;
+   }
+   if (frame < 0)
+      return false;
+   *frame_out = (unsigned)frame;
+   return true;
+}
+
 /* Emit the module through the RISC-V backend and extract .text. */
 static struct lp_lgpu_program *
 codegen(struct lgpu_xlate *x)
@@ -4002,6 +4115,34 @@ codegen(struct lgpu_xlate *x)
    next_attempt:;
    } /* codegen attempt loop */
 
+   /* Frame contract (lp_lgpu_nir.h): measure the entry frame and
+    * refuse programs whose frame exceeds the per-lane stack bound
+    * of the shim that will run them. Declining here (codegen
+    * declines in the caller's accounting) keeps native fallback;
+    * running an oversized frame would silently alias the
+    * neighbouring lane's stack. */
+   if (prog) {
+      unsigned frame = 0;
+      const bool measured =
+         lp_lgpu_measure_frame(prog->words, prog->n_words, &frame);
+      const unsigned bound =
+         x->stage == MESA_SHADER_VERTEX ? LP_LGPU_VS_FRAME_MAX
+                                        : LP_LGPU_FRAME_MAX;
+      if (!measured || frame > bound) {
+         if (lp_lgpu_debug_enabled())
+            fprintf(stderr, "lp_lgpu: declining %s program: %s "
+                    "(frame %u, bound %u)\n", stage_name(x),
+                    measured ? "entry frame exceeds the per-lane "
+                               "stack bound"
+                             : "entry frame could not be measured",
+                    frame, bound);
+         free(prog->words);
+         free(prog);
+         prog = NULL;
+      } else {
+         prog->frame_size = frame;
+      }
+   }
    if (prog) {
       prog->stage = x->stage;
       prog->interp_channels = x->interp_channels;
@@ -4149,10 +4290,10 @@ out:
       }
    if (prog && lp_lgpu_debug_enabled())
       fprintf(stderr, "lp_lgpu: %s translated: %u words, %u interp "
-              "channels, in %u / out %u slots\n",
+              "channels, in %u / out %u slots, frame %u\n",
               stage_name(x), prog->n_words,
               prog->interp_channels, prog->nr_input_slots,
-              prog->nr_output_slots);
+              prog->nr_output_slots, prog->frame_size);
    if (prog && lp_lgpu_debug_enabled())
       for (unsigned s = 0; s < prog->nr_tex_slots; s++)
          fprintf(stderr, "lp_lgpu: tex slot %u: %s cbuf %u offset 0x%x\n",

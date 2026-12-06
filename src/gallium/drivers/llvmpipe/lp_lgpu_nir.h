@@ -44,10 +44,39 @@ struct lp_lgpu_as_slot {
    uint32_t offset;
 };
 
+/* Per-lane stack contract. The translator measures every compiled
+ * program's entry frame (the total sp adjustment of its entry
+ * prologue) and carries it on the program (frame_size below); each
+ * shim provisions per-lane stack from it, so a frame can never
+ * alias the neighbouring lane's stack.
+ *
+ * LP_LGPU_FRAME_MAX is the largest frame translation accepts, for
+ * any stage. Derivation: the CS launch path provisions one stack
+ * arena per workgroup, and a workgroup has at most 1024 lanes
+ * (llvmpipe's max_threads_per_block); at 256 KiB per lane the
+ * worst-case arena is 256 MiB per workgroup -- the most the launch
+ * path will provision. The FS shim's fixed per-lane allocation is
+ * also 256 KiB, so the same bound covers the FS stack by
+ * construction. A program past the cap declines at translation
+ * time (native fallback) instead of corrupting a neighbour lane.
+ *
+ * LP_LGPU_VS_FRAME_MAX is the VS shim's fixed per-lane stack
+ * (lp_lgpu_vs.c provisions exactly this); VS programs past it
+ * decline at translation time for the same reason. */
+#define LP_LGPU_FRAME_MAX (256 * 1024)
+#define LP_LGPU_VS_FRAME_MAX 2048
+
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
    unsigned stage;           /**< MESA_SHADER_VERTEX / FRAGMENT / COMPUTE */
+   /** Entry frame size in bytes: the total sp adjustment of the
+    * compiled entry prologue, measured at codegen (see
+    * lp_lgpu_nir.c). Bounded by LP_LGPU_FRAME_MAX (and, for VS, by
+    * LP_LGPU_VS_FRAME_MAX); translation declines past the bound, so
+    * a translated program's frame always fits the per-lane stack
+    * its shim provisions for it. */
+   unsigned frame_size;
    /** FS: number of flat interp channels (attr space) referenced. */
    unsigned interp_channels;
    /** VS: number of output slots (driver_location space) written. */

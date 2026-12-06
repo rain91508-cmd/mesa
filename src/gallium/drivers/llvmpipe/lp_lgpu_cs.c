@@ -60,8 +60,16 @@
  * but the BVH build kernels are far larger: lbvh_main's compiled
  * entry frame alone is 5136 B, and a frame that overruns the lane's
  * slice writes into the neighbouring lane / the heap (found at M5
- * as a free() abort in this function). Match the block SH's CS
- * stack: 64 KiB per lane. */
+ * as a free() abort in this function). The floor below matches the
+ * block SH's CS stack: 64 KiB per lane. The provisioned size is
+ * max(floor, the program's measured entry frame) -- see
+ * lp_lgpu_program.frame_size (lp_lgpu_nir.h). A fixed 64 KiB alone
+ * was not enough: the cooperative-matrix family's compiled frames
+ * are 83,936-84,816 B, and their lanes silently overwrote each
+ * other's frames (diagnosed 2026-12-06, tests/cts/runs/
+ * coop-matrix-diagnosis-2026-12-06.md in the lgpu repo). The
+ * translator declines frames past LP_LGPU_FRAME_MAX, so the arena
+ * allocated below is bounded by 1024 lanes x 256 KiB. */
 #define LP_LGPU_CS_STACK_PER_LANE (64 * 1024)
 #define LP_LGPU_CS_SLM_SIZE (64 * 1024)
 /* Per-lane stacks are allocated per workgroup (below), indexed by
@@ -154,8 +162,14 @@ lp_lgpu_cs_func(const void *prog_,
    struct lp_lgpu_warp_state *warps = calloc(n_warps, sizeof(*warps));
    struct lp_lgpu_cs_csr *csrs = calloc(n_warps, sizeof(*csrs));
    uint32_t *arrivals = calloc(n_warps, sizeof(uint32_t));
+   /* Per-lane stack sized to the program: the floor for small
+    * frames, the measured entry frame (16 B aligned) past it. */
+   const size_t stack_per_lane =
+      prog->frame_size > LP_LGPU_CS_STACK_PER_LANE
+         ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
+         : (size_t)LP_LGPU_CS_STACK_PER_LANE;
    uint8_t *stacks = malloc((size_t)n_warps * LP_LGPU_WARP_WIDTH *
-                            LP_LGPU_CS_STACK_PER_LANE);
+                            stack_per_lane);
    if (!warps || !csrs || !arrivals || !stacks) {
       fprintf(stderr, "lp_lgpu: CS shim out of memory\n");
       free(warps);
@@ -214,7 +228,7 @@ lp_lgpu_cs_func(const void *prog_,
          w->x[l][11] = wg_linear;                  /* a1 */
          w->x[l][2] = (uint64_t)(uintptr_t)(
             stacks + ((size_t)(wi * LP_LGPU_WARP_WIDTH + l) + 1) *
-                     LP_LGPU_CS_STACK_PER_LANE); /* sp */
+                     stack_per_lane); /* sp */
       }
    }
 
