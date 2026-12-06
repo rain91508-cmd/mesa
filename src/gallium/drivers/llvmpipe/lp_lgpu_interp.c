@@ -604,7 +604,12 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       active = w->initial_mask;
       exited = 0;
       dead = w->initial_dead;
-      killed = 0;
+      /* Born-dead lanes (the FS shim's helper lanes outside the
+       * coverage mask) have no side-effect rights, exactly like
+       * lanes that execute a discard: seed the killed mask with
+       * them, or their stores/AMOs would land. They still evaluate
+       * data flow (loads, interp, tex) like killed lanes do. */
+      killed = w->initial_dead;
       pc = 0;
       pending_recon = RECON_NONE;
       sp = 0;
