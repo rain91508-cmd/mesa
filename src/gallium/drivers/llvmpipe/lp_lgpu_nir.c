@@ -914,16 +914,33 @@ emit_trig_reduce(struct lgpu_xlate *x, LLVMValueRef a)
    return r;
 }
 
+/* |a| via the integer bit mask (the nir_op_fabs expansion). */
+static LLVMValueRef
+emit_fabs32(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, a, i32, "");
+   bits = LLVMBuildAnd(x->bld, bits,
+                       LLVMConstInt(i32, 0x7FFFFFFFu, false), "");
+   return LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
+}
+
 /* nir ftrunc via an i64 round trip: FPToSI lowers to fcvt.l.s with
- * rm = RTZ (truncation), SIToFP back to fcvt.s.l. Caveat (S5):
- * |x| >= 2^63 saturates at the fcvt instead of producing the exact
- * integer-valued float; shader values are far below that. */
+ * rm = RTZ (truncation), SIToFP back to fcvt.s.l.  The round trip
+ * saturates for |x| >= 2^63 (and maps NaN to 0); every float that
+ * large is already an integer, and NaN must propagate, so select
+ * the input itself outside the ordered |x| < 2^63 range.  The
+ * builtin.precision family feeds exactly those values. */
 static LLVMValueRef
 emit_ftrunc32(struct lgpu_xlate *x, LLVMValueRef a)
 {
    LLVMValueRef i = LLVMBuildFPToSI(x->bld, a,
                                     LLVMInt64TypeInContext(x->ctx), "");
-   return LLVMBuildSIToFP(x->bld, i, f32_type(x), "");
+   LLVMValueRef t = LLVMBuildSIToFP(x->bld, i, f32_type(x), "");
+   LLVMValueRef in_range = LLVMBuildFCmp(
+      x->bld, LLVMRealOLT, emit_fabs32(x, a),
+      f32_const_bits(x, 0x5F000000u), ""); /* 2^63 */
+   return LLVMBuildSelect(x->bld, in_range, t, a, "");
 }
 
 /* copysign(mag, sign_src) from integer bit ops. */
@@ -1418,6 +1435,47 @@ record_ptr(struct lgpu_xlate *x, LLVMValueRef base, LLVMValueRef stride,
 /* Intrinsics.                                                        */
 /* ------------------------------------------------------------------ */
 
+/* Evaluate a compile-time-constant unsigned value from an SSA def
+ * tree.  nir_lower_io builds io offsets as small alu trees over
+ * load_consts (iadd/ishl of the element index), so nir_src_is_const
+ * (which only accepts a bare load_const def) rejects almost every
+ * load_input in a lowered shader.  Fold the address-arithmetic ops
+ * here; anything else is genuinely dynamic. */
+static bool
+const_eval_u64(nir_def *def, unsigned depth, uint64_t *out)
+{
+   if (depth > 8 || !def)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      *out = nir_const_value_as_uint(lc->value[0], lc->def.bit_size);
+      return true;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_mov) {
+      nir_alu_src *src = &alu->src[0];
+      return const_eval_u64(src->src.ssa, depth + 1, out) &&
+             src->swizzle[0] == 0;
+   }
+   if (alu->op != nir_op_iadd && alu->op != nir_op_imul &&
+       alu->op != nir_op_ishl && alu->op != nir_op_isub)
+      return false;
+   uint64_t a, b;
+   if (!const_eval_u64(alu->src[0].src.ssa, depth + 1, &a) ||
+       !const_eval_u64(alu->src[1].src.ssa, depth + 1, &b))
+      return false;
+   switch (alu->op) {
+   case nir_op_iadd: *out = a + b; return true;
+   case nir_op_imul: *out = a * b; return true;
+   case nir_op_ishl: *out = a << (b & 63); return true;
+   case nir_op_isub: *out = a - b; return true;
+   default: return false;
+   }
+}
+
 static void
 xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
@@ -1428,27 +1486,50 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_fail(x, "load_input slot/bit_size out of subset");
       return;
    }
+   /* The io offset selects the array/matrix element in channel
+    * units (a matrix column or array element is one 4-channel
+    * slot).  It was silently ignored: the second column of a
+    * mat2 input re-read the first column's channels.  Constant
+    * offsets fold into the channel base; a dynamic offset cannot
+    * be expressed (the interp attribute and the VS record slot
+    * are immediates), so decline it like store_output does. */
+   nir_src *io_off = nir_get_io_offset_src(instr);
+   uint64_t io_off_val;
+   if (!const_eval_u64(io_off->ssa, 0, &io_off_val)) {
+      xlate_fail(x, "load_input with non-constant offset");
+      return;
+   }
+   const unsigned io_offset = (unsigned)io_off_val;
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
 
    if (x->stage == MESA_SHADER_VERTEX) {
       /* a1 = attribute record base; one vec4 slot per input slot,
        * stride 16 bytes (ISA section 9 marshaling contract). */
+      if (io_offset % 4 != 0) {
+         xlate_fail(x, "load_input offset not slot-aligned");
+         return;
+      }
+      const unsigned slot = base + io_offset / 4;
       for (unsigned i = 0; i < ncomp; i++) {
          LLVMValueRef ptr = record_ptr(
             x, x->arg[1],
             LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 16, false),
-            base, comp0 + i);
+            slot, comp0 + i);
          comps[i] = LLVMBuildLoad2(x->bld, f32_type(x), ptr, "");
          LLVMSetAlignment(comps[i], 4);
       }
-      if (base + 1 > x->nr_input_slots)
-         x->nr_input_slots = base + 1;
+      if (slot + 1 > x->nr_input_slots)
+         x->nr_input_slots = slot + 1;
       def_set(x, &instr->def, comps, ncomp, true);
       return;
    }
 
    /* Fragment: the position slot is gl_FragCoord (S5). */
    if (x->in_is_position[base]) {
+      if (io_offset != 0) {
+         xlate_fail(x, "load_input of position with offset");
+         return;
+      }
       xlate_load_fragcoord(x, instr);
       return;
    }
@@ -1459,7 +1540,7 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    for (unsigned i = 0; i < ncomp; i++) {
-      const unsigned attr = base * 4 + comp0 + i;
+      const unsigned attr = base * 4 + io_offset + comp0 + i;
       LLVMValueRef bits = emit_interp(x, attr, (unsigned)mode);
       comps[i] = LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
       if (attr + 1 > x->interp_channels)
@@ -2743,16 +2824,27 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          break;
       }
       case nir_op_fround_even: {
-         /* Round to nearest, ties to even, via the 1.5*2^23 magic
-          * add (exact identity for |x| >= 2^23, where every float
-          * is already an integer). Note: this Mesa's opcode set has
-          * no ties-away frnd op (GLSL round() reaches NIR already
-          * lowered by the SPIR-V frontend); the ties-away form, if
-          * it ever appears, is trunc(x + copysign(0.5, x)) built
-          * from emit_ftrunc32 + emit_copysign32. */
-         LLVMValueRef magic = LLVMConstReal(f32_type(x), 12582912.0);
-         r = LLVMBuildFSub(
-            x->bld, LLVMBuildFAdd(x->bld, a, magic, ""), magic, "");
+         /* Round to nearest, ties to even.  The f32 magic add
+          * (1.5*2^23) rounds at the granularity of the sum's ULP,
+          * which exceeds 1 once |a| >= 2^22, so it is only exact
+          * for small inputs.  Do the magic add in f64 instead
+          * (1.5*2^52; exact for every f32 that is not already an
+          * integer), and select the input itself for |a| >= 2^23,
+          * where every float is already an integer, and for NaN.
+          * Note: this Mesa's opcode set has no ties-away frnd op
+          * (GLSL round() reaches NIR already lowered by the
+          * SPIR-V frontend). */
+         LLVMTypeRef f64 = LLVMDoubleTypeInContext(x->ctx);
+         LLVMValueRef d = LLVMBuildFPExt(x->bld, a, f64, "");
+         LLVMValueRef magic = LLVMConstReal(f64, 6755399441055744.0);
+         LLVMValueRef t = LLVMBuildFSub(
+            x->bld, LLVMBuildFAdd(x->bld, d, magic, ""), magic, "");
+         LLVMValueRef in_range = LLVMBuildFCmp(
+            x->bld, LLVMRealOLT, emit_fabs32(x, a),
+            f32_const_bits(x, 0x4B000000u), ""); /* 2^23 */
+         r = LLVMBuildSelect(x->bld, in_range,
+                             LLVMBuildFPTrunc(x->bld, t, f32_type(x), ""),
+                             a, "");
          break;
       }
       case nir_op_fsign: {
@@ -3275,10 +3367,34 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
 }
 
 /* Phi copies for the edge pred -> target, emitted at the end of the
- * predecessor's code (before its branch). */
+ * predecessor's code (before its branch).  The copies are parallel:
+ * a phi source may be another phi whose slot this same edge also
+ * overwrites (chained loop phis, e.g. counter = phi(0, next) with
+ * next = phi(1, next + 1) -- sequential load/store pairs let the
+ * counter copy read the already-updated next slot and skip an
+ * iteration).  Load every source component into an SSA value
+ * first, then store them all. */
 static void
 emit_edge_stores(struct lgpu_xlate *x, nir_block *pred, nir_block *target)
 {
+   unsigned n = 0;
+   for (unsigned e = 0; e < x->nr_phi_edges; e++) {
+      const struct lgpu_phi_edge *edge = &x->phi_edges[e];
+      if (edge->pred == pred &&
+          x->def_block[edge->phi->index] == (int)target->index)
+         n += edge->phi->num_components;
+   }
+   if (!n)
+      return;
+   LLVMValueRef *vals = malloc(n * sizeof(*vals));
+   LLVMValueRef *slots = malloc(n * sizeof(*slots));
+   if (!vals || !slots) {
+      free(vals);
+      free(slots);
+      xlate_fail(x, "out of memory (phi edge stores)");
+      return;
+   }
+   unsigned k = 0;
    for (unsigned e = 0; e < x->nr_phi_edges; e++) {
       const struct lgpu_phi_edge *edge = &x->phi_edges[e];
       if (edge->pred != pred || x->def_block[edge->phi->index] != (int)target->index)
@@ -3286,14 +3402,20 @@ emit_edge_stores(struct lgpu_xlate *x, nir_block *pred, nir_block *target)
       for (unsigned c = 0; c < edge->phi->num_components; c++) {
          LLVMValueRef bits = def_comp_bits(x, edge->src, c);
          if (!bits) {
+            free(vals);
+            free(slots);
             xlate_fail(x, "phi edge source missing");
             return;
          }
-         LLVMBuildStore(
-            x->bld, bits,
-            x->def_slots[edge->phi->index * NIR_MAX_VEC_COMPONENTS + c]);
+         vals[k] = bits;
+         slots[k] = x->def_slots[edge->phi->index * NIR_MAX_VEC_COMPONENTS + c];
+         k++;
       }
    }
+   for (unsigned i = 0; i < k; i++)
+      LLVMBuildStore(x->bld, vals[i], slots[i]);
+   free(vals);
+   free(slots);
 }
 
 static void
