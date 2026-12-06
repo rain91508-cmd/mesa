@@ -41,13 +41,17 @@ struct lp_lgpu_tex_entry {
    unsigned samp_unit;
    lp_lgpu_sample_fn fn;
    struct gallivm_state *gallivm; /* kept alive for the JIT code */
+   uint64_t last_use;
 };
 
 static pthread_mutex_t lp_lgpu_tex_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Fixed-size sampler cache table: the cache is model data, so it
  * never grows. LP_LGPU_TEX_CACHE_SIZE is a build-time parameter
- * (override with -DLP_LGPU_TEX_CACHE_SIZE=<n>); a lookup that
- * misses with a full table returns NULL instead of allocating. */
+ * (override with -DLP_LGPU_TEX_CACHE_SIZE=<n>). A lookup that
+ * misses with a full table evicts the least-recently-used entry
+ * (destroying its JIT state) instead of failing: a long process
+ * (a dEQP chunk runs hundreds of texture configurations) must
+ * not lose sampling for every configuration past the 64th. */
 #ifndef LP_LGPU_TEX_CACHE_SIZE
 #define LP_LGPU_TEX_CACHE_SIZE 64
 #endif
@@ -55,6 +59,7 @@ static pthread_mutex_t lp_lgpu_tex_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct lp_lgpu_tex_entry
    lp_lgpu_tex_cache[LP_LGPU_TEX_CACHE_SIZE];
 static unsigned lp_lgpu_tex_cache_nr;
+static uint64_t lp_lgpu_tex_tick;
 static struct lp_context_ref lp_lgpu_tex_context;
 static bool lp_lgpu_tex_context_ready;
 
@@ -207,21 +212,27 @@ lp_lgpu_tex_get_fn(const struct lp_static_texture_state *tex_state,
           !memcmp(&e->tex_state, tex_state, sizeof(*tex_state)) &&
           !memcmp(&e->samp_state, samp_state, sizeof(*samp_state))) {
          lp_lgpu_sample_fn fn = e->fn;
+         e->last_use = ++lp_lgpu_tex_tick;
          pthread_mutex_unlock(&lp_lgpu_tex_lock);
          return fn;
       }
    }
+   struct lp_lgpu_tex_entry *slot;
    if (lp_lgpu_tex_cache_nr >= LP_LGPU_TEX_CACHE_SIZE) {
-      pthread_mutex_unlock(&lp_lgpu_tex_lock);
-      return NULL;
+      slot = &lp_lgpu_tex_cache[0];
+      for (unsigned i = 1; i < lp_lgpu_tex_cache_nr; i++)
+         if (lp_lgpu_tex_cache[i].last_use < slot->last_use)
+            slot = &lp_lgpu_tex_cache[i];
+      gallivm_destroy(slot->gallivm);
+   } else {
+      slot = &lp_lgpu_tex_cache[lp_lgpu_tex_cache_nr++];
    }
    struct gallivm_state *gallivm = NULL;
    lp_lgpu_sample_fn fn =
       lp_lgpu_tex_build(tex_state, samp_state, sample_key, tex_unit,
                         samp_unit, &gallivm);
    if (fn) {
-      struct lp_lgpu_tex_entry *e =
-         &lp_lgpu_tex_cache[lp_lgpu_tex_cache_nr++];
+      struct lp_lgpu_tex_entry *e = slot;
       e->tex_state = *tex_state;
       e->samp_state = *samp_state;
       e->sample_key = sample_key;
@@ -229,6 +240,7 @@ lp_lgpu_tex_get_fn(const struct lp_static_texture_state *tex_state,
       e->samp_unit = samp_unit;
       e->fn = fn;
       e->gallivm = gallivm;
+      e->last_use = ++lp_lgpu_tex_tick;
    }
    pthread_mutex_unlock(&lp_lgpu_tex_lock);
    return fn;
