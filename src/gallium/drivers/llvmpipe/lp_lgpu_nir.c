@@ -1225,8 +1225,8 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex op outside S3 subset");
       return;
    }
-   if (t->is_shadow || t->is_sparse) {
-      xlate_fail(x, "shadow/sparse tex outside S3 subset");
+   if (t->is_sparse) {
+      xlate_fail(x, "sparse tex outside S3 subset");
       return;
    }
    switch (t->sampler_dim) {
@@ -1251,7 +1251,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       return;
    }
    nir_src *coord_src = NULL, *lod_src = NULL, *off_src = NULL,
-           *ms_src = NULL;
+           *ms_src = NULL, *cmp_src = NULL;
    nir_def *img_def = NULL, *samp_def = NULL;
    for (unsigned i = 0; i < t->num_srcs; i++) {
       switch (t->src[i].src_type) {
@@ -1263,6 +1263,9 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          break;
       case nir_tex_src_ms_index:
          ms_src = &t->src[i].src;
+         break;
+      case nir_tex_src_comparator:
+         cmp_src = &t->src[i].src;
          break;
       case nir_tex_src_lod:
          if (funct3 != LGPU_TEX_F3_SAMPLE_LOD &&
@@ -1295,6 +1298,13 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    }
    if (!coord_src || coord_src->ssa->bit_size != 32) {
       xlate_fail(x, "tex coord outside S3 subset");
+      return;
+   }
+   if (t->is_shadow && !cmp_src) {
+      /* Old-style shadow (the comparator packed into the coord's
+       * last component) is not produced by the SPIR-V/GLSL
+       * builders; only the separate comparator src form is staged. */
+      xlate_fail(x, "shadow tex without a comparator src outside subset");
       return;
    }
    const bool is_fetch = funct3 == LGPU_TEX_F3_FETCH;
@@ -1382,17 +1392,40 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex without a sampler handle outside S3 subset");
       return;
    }
-   /* Extension slots f29..f31: the texel offsets, in order (the
-    * callback scans them and passes them to the sampler service only
-    * when some lane's are nonzero, so ops without an offset src stage
-    * zeros). The offset def carries one component per coordinate
+   /* Extension slots f29..f31 (the callback mirrors this
+    * assignment): a shadow op's comparator rides the lod slot f28
+    * when the op carries no lod/bias operand (staged there through
+    * lod_bits), else f29 with the texel offsets shifted one slot up;
+    * otherwise the offsets occupy f29..f31 in order. The callback
+    * scans the offset slots and passes them to the sampler service
+    * only when some lane's are nonzero, so ops with neither stage
+    * zeros. The offset def carries one component per coordinate
     * dimension (the array layer is not offset). */
    LLVMValueRef extra_bits[3];
    for (unsigned c = 0; c < 3; c++)
       extra_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
+   const bool lod_operand = funct3 == LGPU_TEX_F3_SAMPLE_LOD ||
+                            funct3 == LGPU_TEX_F3_SAMPLE_BIAS ||
+                            is_fetch;
+   unsigned off_base = 0;
+   if (cmp_src) {
+      LLVMValueRef cv = def_comp_as(x, cmp_src->ssa, 0, true);
+      if (!cv) {
+         xlate_fail(x, "tex comparator source missing");
+         return;
+      }
+      LLVMValueRef cbits =
+         LLVMBuildBitCast(x->bld, cv, int_type(x, 32), "");
+      if (lod_operand) {
+         extra_bits[0] = cbits;
+         off_base = 1;
+      } else {
+         lod_bits = cbits;
+      }
+   }
    if (off_src) {
       if (off_src->ssa->bit_size != 32 ||
-          off_src->ssa->num_components > 3) {
+          off_base + off_src->ssa->num_components > 3) {
          xlate_fail(x, "tex offset outside S3 subset");
          return;
       }
@@ -1402,7 +1435,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
             xlate_fail(x, "tex offset source missing");
             return;
          }
-         extra_bits[c] = v;
+         extra_bits[off_base + c] = v;
       }
    }
    LLVMValueRef out_bits[4];
