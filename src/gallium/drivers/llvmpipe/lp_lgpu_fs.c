@@ -82,6 +82,7 @@ lp_lgpu_fs_prepare(const void *prog)
 struct lp_lgpu_fs_csr {
    uint32_t pix_x[LP_LGPU_WARP_WIDTH];
    uint32_t pix_y[LP_LGPU_WARP_WIDTH];
+   uint32_t helper[LP_LGPU_WARP_WIDTH];
    uint32_t facing;
 };
 
@@ -96,7 +97,7 @@ lp_lgpu_fs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_PRIMID:    *value = 0; return true;
    case LGPU_CSR_SAMPLEID:  *value = 0; return true;
    case LGPU_CSR_FACING:    *value = c->facing; return true;
-   case LGPU_CSR_HELPER:    *value = 0; return true;
+   case LGPU_CSR_HELPER:    *value = c->helper[lane]; return true;
    case LGPU_CSR_WARPWIDTH: *value = LP_LGPU_WARP_WIDTH; return true;
    case LGPU_CSR_STAGE:     *value = 1; /* STAGE_FS */ return true;
    case LGPU_CSR_SLMSIZE:   *value = 0; return true;
@@ -804,6 +805,10 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       csr.pix_x[i] = x;
       csr.pix_y[i] = y;
    }
+   /* Helper = born dead: a stamp lane outside the coverage mask.
+    * Lanes past the stamp width never execute. */
+   for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++)
+      csr.helper[i] = (i < 16 && !(stamp_mask & (1u << i))) ? 1 : 0;
 
 
    struct lp_lgpu_warp_state w;

@@ -437,6 +437,26 @@ emit_rtwrite(struct lgpu_xlate *x, LLVMValueRef rgba_bits[4],
    LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 5, "");
 }
 
+
+/* kill (MASKCTL funct3 = KILL): the executing lanes become dead /
+ * helper lanes -- side effects stop, data flow continues. */
+static void
+emit_kill(struct lgpu_xlate *x)
+{
+   const uint32_t word = (LGPU_MASKCTL_FUNCT7 << 25) |
+                         (LGPU_KILL_FUNCT3 << 12) | LGPU_OP_CUSTOM0;
+   char asm_text[48];
+   snprintf(asm_text, sizeof(asm_text), ".word 0x%08x", word);
+   const char *constraints = "~{memory}";
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), NULL, 0, false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
+}
+
 static void
 emit_endpgm(struct lgpu_xlate *x)
 {
@@ -2237,6 +2257,45 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
                                           LLVMInt64TypeInContext(x->ctx), "")
                           : rel;
       def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_front_face:
+   case nir_intrinsic_load_helper_invocation: {
+      /* FS stage state from the shim's CSR file: FACING is the
+       * draw's front-face flag, HELPER the lane's born-dead
+       * (outside-coverage) flag; both surface as booleans. */
+      const uint32_t csr =
+         instr->intrinsic == nir_intrinsic_load_front_face
+            ? LGPU_CSR_FACING : LGPU_CSR_HELPER;
+      LLVMValueRef v = LLVMBuildTrunc(x->bld, emit_csrr(x, csr),
+                                      int_type(x, 32), "");
+      LLVMValueRef b = LLVMBuildICmp(
+         x->bld, LLVMIntNE, v, LLVMConstInt(int_type(x, 32), 0, false), "");
+      LLVMValueRef vi = LLVMBuildZExt(x->bld, b, int_type(x, 32), "");
+      def_set(x, &instr->def, &vi, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_sample_id: {
+      LLVMValueRef v = LLVMBuildTrunc(x->bld,
+                                      emit_csrr(x, LGPU_CSR_SAMPLEID),
+                                      int_type(x, 32), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_instance_id: {
+      LLVMValueRef v = LLVMBuildTrunc(x->bld,
+                                      emit_csrr(x, LGPU_CSR_INSTANCEID),
+                                      int_type(x, 32), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_demote: {
+      /* Demote = become a helper invocation; the interpreter's
+       * kill word is exactly that (side effects stop, data flow
+       * continues, the lane counts as helper for derivatives).
+       * demote_if stays declined: it needs a per-lane predicated
+       * kill, which the mask machinery does not express. */
+      emit_kill(x);
       break;
    }
    case nir_intrinsic_shuffle:
