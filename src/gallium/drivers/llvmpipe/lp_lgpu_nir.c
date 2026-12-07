@@ -1237,6 +1237,7 @@ is_bindless_image_intrinsic(nir_instr *instr)
    case nir_intrinsic_bindless_image_store:
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_bindless_image_size:
    case nir_intrinsic_bindless_image_levels:
    case nir_intrinsic_bindless_image_samples:
@@ -1298,6 +1299,26 @@ lgpu_instr_def_index(nir_instr *instr)
    }
 }
 
+/* The def an instruction defines, or NULL when it defines none. */
+static nir_def *
+lgpu_instr_def_ptr(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+      return &nir_instr_as_alu(instr)->def;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+      return ii->def.num_components ? &ii->def : NULL;
+   }
+   case nir_instr_type_load_const:
+      return &nir_instr_as_load_const(instr)->def;
+   case nir_instr_type_tex:
+      return &nir_instr_as_tex(instr)->def;
+   default:
+      return NULL;
+   }
+}
+
 /* Trace a bindless handle def back to the descriptor it points at:
  * a chain of constant iadds bottoming out at a
  * load_const_buf_base_addr_lvp intrinsic. Yields the constant-buffer
@@ -1352,6 +1373,31 @@ trace_handle_def(nir_def *def, unsigned depth,
    return false;
 }
 
+/* Clear a successfully traced handle def and every def on its
+ * trace chain (the constant iadds down to the base intrinsic)
+ * from the plumbing set, so emit_instr materialises them as
+ * ordinary values.  Mirrors trace_handle_def's walk; call only
+ * after the trace succeeded. */
+static void
+unforce_handle_chain(nir_def *def, bool *plumbing)
+{
+   for (unsigned depth = 0; def && depth <= 8; depth++) {
+      if (def->index < LGPU_MAX_DEFS)
+         plumbing[def->index] = false;
+      nir_instr *instr = nir_def_instr(def);
+      if (!instr || instr->type != nir_instr_type_alu)
+         return;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op != nir_op_iadd)
+         return;
+      const bool c0 = nir_src_is_const(alu->src[0].src);
+      const bool c1 = nir_src_is_const(alu->src[1].src);
+      if (c0 == c1)
+         return;
+      def = alu->src[c0 ? 1 : 0].src.ssa;
+   }
+}
+
 /* Dedupe a traced (cbuf, offset, kind) triple into the program's
  * slot table; returns the slot index or -1 when the table is full. */
 static int
@@ -1374,11 +1420,54 @@ tex_slot_for(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
    return (int)s;
 }
 
+/* Count, for every def, its total uses and its non-plumbing uses
+ * under the given plumbing set.  A use is plumbing when the using
+ * instruction is itself plumbing, when it is a tex handle src, or
+ * when it is the handle src (src[0]) of a bindless image
+ * intrinsic. */
+static void
+count_handle_uses(struct lgpu_xlate *x, nir_function_impl *impl,
+                  const bool *plumbing, unsigned *uses_total,
+                  unsigned *uses_nonplumbing)
+{
+   memset(uses_total, 0, LGPU_MAX_DEFS * sizeof(unsigned));
+   memset(uses_nonplumbing, 0, LGPU_MAX_DEFS * sizeof(unsigned));
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            for (unsigned i = 0; i < t->num_srcs; i++) {
+               if (t->src[i].src_type == nir_tex_src_texture_handle ||
+                   t->src[i].src_type == nir_tex_src_sampler_handle)
+                  continue; /* ok use */
+               nir_def *d = t->src[i].src.ssa;
+               if (d && d->index < LGPU_MAX_DEFS) {
+                  uses_total[d->index]++;
+                  uses_nonplumbing[d->index]++;
+               }
+            }
+            continue;
+         }
+         const int di = lgpu_instr_def_index(instr);
+         struct lgpu_handle_use_chk chk = {
+            x, uses_total, uses_nonplumbing,
+            di >= 0 && plumbing[di],
+            is_bindless_image_intrinsic(instr)
+               ? &nir_instr_as_intrinsic(instr)->src[0]
+               : NULL,
+         };
+         nir_foreach_src(instr, lgpu_handle_use_cb, &chk);
+      }
+   }
+}
+
 /* Pre-pass: compute the bindless-handle plumbing set — the SSA defs
  * of tex handle srcs, plus (transitively) every def whose uses all
  * lie inside the plumbing or in tex handle srcs. The walk skips
- * plumbing instructions entirely; a plumbing def used by real code
- * declines the variant. */
+ * plumbing instructions entirely.  A handle def that real code
+ * also reads is un-forced -- materialised as an ordinary value
+ * -- when its chain traces, and declines the variant when it
+ * does not. */
 static void
 collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
 {
@@ -1420,35 +1509,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
    unsigned *uses_total = calloc(LGPU_MAX_DEFS, sizeof(unsigned));
    unsigned *uses_nonplumbing = calloc(LGPU_MAX_DEFS, sizeof(unsigned));
    for (unsigned iter = 0; iter < 16; iter++) {
-      memset(uses_total, 0, LGPU_MAX_DEFS * sizeof(unsigned));
-      memset(uses_nonplumbing, 0, LGPU_MAX_DEFS * sizeof(unsigned));
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               nir_tex_instr *t = nir_instr_as_tex(instr);
-               for (unsigned i = 0; i < t->num_srcs; i++) {
-                  if (t->src[i].src_type == nir_tex_src_texture_handle ||
-                      t->src[i].src_type == nir_tex_src_sampler_handle)
-                     continue; /* ok use */
-                  nir_def *d = t->src[i].src.ssa;
-                  if (d && d->index < LGPU_MAX_DEFS) {
-                     uses_total[d->index]++;
-                     uses_nonplumbing[d->index]++;
-                  }
-               }
-               continue;
-            }
-            const int di = lgpu_instr_def_index(instr);
-            struct lgpu_handle_use_chk chk = {
-               x, uses_total, uses_nonplumbing,
-               di >= 0 && plumbing[di],
-               is_bindless_image_intrinsic(instr)
-                  ? &nir_instr_as_intrinsic(instr)->src[0]
-                  : NULL,
-            };
-            nir_foreach_src(instr, lgpu_handle_use_cb, &chk);
-         }
-      }
+      count_handle_uses(x, impl, plumbing, uses_total, uses_nonplumbing);
       bool changed = false;
       for (unsigned d = 0; d < LGPU_MAX_DEFS; d++) {
          if (!plumbing[d] && uses_total[d] > 0 &&
@@ -1460,10 +1521,66 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
       if (!changed)
          break;
    }
-   /* Handle defs themselves must not feed real code. */
-   for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
-      if (handle[d] && uses_nonplumbing[d] > 0)
-         xlate_fail(x, "tex handle def used outside tex");
+   count_handle_uses(x, impl, plumbing, uses_total, uses_nonplumbing);
+
+   /* A handle seed that real code also reads used to decline
+    * outright.  The handle machinery needs the seed's trace, never
+    * its erasure: resolution below re-traces every handle src
+    * independently of the plumbing set, and handle consumers read
+    * param-area slots, not the value.  So when a seed with real
+    * uses traces, un-force it and its chain and let emit_instr
+    * materialise them as the ordinary values they are -- the cbuf
+    * base address and the constant offsets on it, the same values
+    * cs_buffer_addr already materialises for buffer addressing.
+    * When the trace fails, keep declining: resolution would fail
+    * the same shader on the trace, with the more accurate reason.
+    * The un-force triggers exactly on today's rejection condition,
+    * so a program that already translates keeps the identical
+    * plumbing set and therefore identical emission. */
+   bool unforced = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = lgpu_instr_def_ptr(instr);
+         if (!def || def->index >= LGPU_MAX_DEFS)
+            continue;
+         const unsigned d = def->index;
+         if (!handle[d] || uses_nonplumbing[d] == 0)
+            continue;
+         unsigned cbuf;
+         uint64_t off;
+         if (trace_handle_def(def, 0, &cbuf, &off)) {
+            unforce_handle_chain(def, plumbing);
+            unforced = true;
+         } else {
+            xlate_fail(x, "tex handle def used outside tex");
+         }
+      }
+   }
+
+   /* Un-forcing a chain makes its instructions real, which hands
+    * a non-plumbing use to any def that only ever fed the chain
+    * (the constant addends).  Restore the erasure invariant --
+    * no def left in the plumbing set may have a non-plumbing
+    * use -- by un-forcing those too, to a fixed point, then
+    * re-check the invariant over the final set. */
+   if (unforced && !x->fail) {
+      for (;;) {
+         count_handle_uses(x, impl, plumbing, uses_total,
+                           uses_nonplumbing);
+         bool changed = false;
+         for (unsigned d = 0; d < LGPU_MAX_DEFS; d++) {
+            if (plumbing[d] && uses_nonplumbing[d] > 0) {
+               plumbing[d] = false;
+               changed = true;
+            }
+         }
+         if (!changed)
+            break;
+      }
+      for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
+         if (plumbing[d] && uses_nonplumbing[d] > 0)
+            xlate_fail(x, "tex handle plumbing invariant violated");
+   }
 
    /* Resolve every tex handle src to its slot. */
    if (!x->fail) {
