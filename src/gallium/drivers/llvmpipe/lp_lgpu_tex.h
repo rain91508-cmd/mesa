@@ -39,14 +39,20 @@ struct lp_jit_resources;
 struct lp_static_sampler_state;
 struct lp_static_texture_state;
 
-/* One sampling call: coords is SoA [4][8] (raw int bits for fetch
- * keys), lod is [8] (read only for BIAS/EXPLICIT keys, may be NULL
- * otherwise), out is SoA [4][8]. The vector length baked into the JIT
- * function is MIN2(lp_native_vector_width / 32, 16) == 8 on the
- * reference host; lp_lgpu_tex_vector_length() exposes it. */
+/* One sampling call: coords is SoA [5][8] (rows 0..3 the staged
+ * coords -- raw int bits for fetch keys -- row 4 the shadow
+ * comparator, read only under the SHADOW key), lod is [8] (read only
+ * for BIAS/EXPLICIT keys, may be NULL otherwise), offsets is SoA
+ * [3][8] texel offsets (read only under the OFFSETS key, may be NULL
+ * otherwise), ms_index is [8] (read only under the FETCH_MS key, may
+ * be NULL otherwise), out is SoA [4][8]. The vector length baked into
+ * the JIT function is MIN2(lp_native_vector_width / 32, 16) == 8 on
+ * the reference host; lp_lgpu_tex_vector_length() exposes it. */
 typedef void (*lp_lgpu_sample_fn)(const struct lp_jit_resources *res,
                                   const float *coords,
                                   const float *lod,
+                                  const int32_t *offsets,
+                                  const int32_t *ms_index,
                                   float *out);
 
 /* Process-lifetime cache, keyed by (memcmp of both static states,

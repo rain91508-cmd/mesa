@@ -122,16 +122,20 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
    lp_jit_init_cs_types(gallivm, &cs);
 
    /* Wrapper: void fn(const lp_jit_resources *res, const float *coords,
-    *                  const float *lod, float *out) */
+    *                  const float *lod, const int32_t *offsets,
+    *                  const int32_t *ms_index, float *out) */
    LLVMTypeRef ptr_ty = LLVMPointerType(LLVMInt8TypeInContext(gallivm->context), 0);
-   LLVMTypeRef param_ty[4] = { ptr_ty, ptr_ty, ptr_ty, ptr_ty };
+   LLVMTypeRef param_ty[6] = { ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty,
+                               ptr_ty };
    LLVMTypeRef fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(gallivm->context),
-                                        param_ty, 4, false);
+                                        param_ty, 6, false);
    LLVMValueRef function = LLVMAddFunction(gallivm->module, "lgpu_sample", fn_ty);
    LLVMValueRef res_ptr = LLVMGetParam(function, 0);
    LLVMValueRef coords_ptr = LLVMGetParam(function, 1);
    LLVMValueRef lod_ptr = LLVMGetParam(function, 2);
-   LLVMValueRef out_ptr = LLVMGetParam(function, 3);
+   LLVMValueRef offsets_ptr = LLVMGetParam(function, 3);
+   LLVMValueRef ms_ptr = LLVMGetParam(function, 4);
+   LLVMValueRef out_ptr = LLVMGetParam(function, 5);
 
    LLVMBuilderRef old_builder = gallivm->builder;
    LLVMBasicBlockRef block =
@@ -150,7 +154,7 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
    LLVMTypeRef elem_ty = is_fetch ? LLVMInt32TypeInContext(gallivm->context)
                                   : LLVMFloatTypeInContext(gallivm->context);
    LLVMValueRef coords[5];
-   for (unsigned c = 0; c < 4; c++) {
+   for (unsigned c = 0; c < 5; c++) {
       LLVMValueRef gep = LLVMBuildGEP2(
          gallivm->builder, elem_ty, coords_ptr,
          (LLVMValueRef[]){ LLVMConstInt(LLVMInt32TypeInContext(gallivm->context),
@@ -158,7 +162,6 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
          1, "");
       coords[c] = LLVMBuildLoad2(gallivm->builder, vec_ty, gep, "");
    }
-   coords[4] = lp_build_undef(gallivm, type);
 
    LLVMValueRef lod = NULL;
    if (lod_control == LP_SAMPLER_LOD_BIAS ||
@@ -175,17 +178,35 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
       lod = LLVMBuildLoad2(gallivm->builder, lod_ty, lod_ptr, "");
    }
 
-   LLVMValueRef texel_out[5] = { 0 };
-   /* offsets must be an array of NULLs, not NULL itself:
+   /* offsets must be an array of NULLs when unused, not NULL itself:
     * lp_build_sample_soa_code dereferences offsets[0..2]
     * unconditionally in the AoS path (native callers pass an
     * array, e.g. lp_texture_handle.c). */
-   LLVMValueRef no_offsets[3] = { NULL, NULL, NULL };
+   LLVMValueRef offsets[3] = { NULL, NULL, NULL };
+   if (sample_key & LP_SAMPLER_OFFSETS) {
+      LLVMTypeRef ivec_ty = lp_build_vec_type(gallivm, lp_int_type(type));
+      for (unsigned c = 0; c < 3; c++) {
+         LLVMValueRef gep = LLVMBuildGEP2(
+            gallivm->builder, LLVMInt32TypeInContext(gallivm->context),
+            offsets_ptr,
+            (LLVMValueRef[]){ LLVMConstInt(LLVMInt32TypeInContext(gallivm->context),
+                                           c * type.length, false) },
+            1, "");
+         offsets[c] = LLVMBuildLoad2(gallivm->builder, ivec_ty, gep, "");
+      }
+   }
+   LLVMValueRef ms_index = NULL;
+   if (sample_key & LP_SAMPLER_FETCH_MS) {
+      LLVMTypeRef ivec_ty = lp_build_vec_type(gallivm, lp_int_type(type));
+      ms_index = LLVMBuildLoad2(gallivm->builder, ivec_ty, ms_ptr, "");
+   }
+
+   LLVMValueRef texel_out[5] = { 0 };
    lp_build_sample_soa_code(gallivm, tex_state, samp_state, dynamic_state,
                             type, sample_key, tex_unit, samp_unit,
                             cs.jit_resources_type, res_ptr,
                             cs.jit_cs_thread_data_type, NULL,
-                            coords, no_offsets, NULL, lod, NULL, NULL,
+                            coords, offsets, NULL, lod, NULL, ms_index,
                             texel_out);
 
    for (unsigned c = 0; c < 4; c++) {
@@ -898,6 +919,10 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       uint32_t lanes;
       lp_lgpu_sample_fn fn;
       struct lp_jit_resources local_res;
+      bool shadow;       /* group's sampler has compare mode on */
+      bool use_offsets;  /* some lane staged a nonzero texel offset */
+      unsigned cmp_slot; /* f-slot of the shadow comparator */
+      unsigned off_slot; /* f-slot of offset component 0 */
    } groups[LP_LGPU_WARP_WIDTH];
    unsigned nr_groups = 0;
    for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
@@ -933,21 +958,63 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          groups[g].img_entry = img_entry;
          groups[g].samp_entry = samp_entry;
          groups[g].lanes = 0;
-         groups[g].fn = lp_lgpu_tex_get_fn(
-            &funcs->state.static_state,
-            is_fetch ? &zero_samp_state
-                     : &ctx->samp_entry_static[samp_entry],
-            sample_key, 0, 0);
-         if (!groups[g].fn)
-            return false;
-         memset(&groups[g].local_res, 0, sizeof(groups[g].local_res));
-         groups[g].local_res.textures[0] = ctx->img_entry_dyn[img_entry];
-         if (!is_fetch)
-            groups[g].local_res.samplers[0] =
-               ctx->samp_entry_jit[samp_entry];
          nr_groups++;
       }
       groups[g].lanes |= 1u << l;
+   }
+
+   /* Per-group key resolution. The translator stages the shadow
+    * comparator and the texel offsets in the f-group extension slots
+    * (see emit_tex): the comparator at base+4 when the op carries no
+    * lod/bias operand (the lod slot is then free) and at base+5 when
+    * it does; the offsets start right after it. Shadow-ness is a
+    * property of the group's sampler (compare mode on), the same
+    * agreement the native path relies on between the NIR is_shadow
+    * flag and the sampler state. The service function is fetched for
+    * unit 0 and invoked with a local lp_jit_resources whose
+    * textures[0]/samplers[0] carry this group's bindless state -- the
+    * classic-path wrapper indexes the resources by its compile-time
+    * units. */
+   for (unsigned g = 0; g < nr_groups; g++) {
+      const struct lp_texture_functions *funcs =
+         ctx->img_entry_funcs[groups[g].img_entry];
+      unsigned gkey = sample_key;
+      groups[g].shadow = false;
+      if (!is_fetch &&
+          ctx->samp_entry_static[groups[g].samp_entry].compare_mode !=
+             PIPE_TEX_COMPARE_NONE) {
+         groups[g].shadow = true;
+         gkey |= LP_SAMPLER_SHADOW;
+      }
+      const unsigned ext = (has_lod && groups[g].shadow) ? 1 : 0;
+      groups[g].cmp_slot = base + 4 + ext;
+      groups[g].off_slot = base + 5 + ext;
+      groups[g].use_offsets = false;
+      for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH && !groups[g].use_offsets;
+           l++) {
+         if (!(groups[g].lanes & (1u << l)))
+            continue;
+         for (unsigned c = 0; c < 3; c++)
+            if ((int32_t)(uint32_t)w->f[l][groups[g].off_slot + c] != 0) {
+               groups[g].use_offsets = true;
+               break;
+            }
+      }
+      if (groups[g].use_offsets)
+         gkey |= LP_SAMPLER_OFFSETS;
+      groups[g].fn = lp_lgpu_tex_get_fn(
+         &funcs->state.static_state,
+         is_fetch ? &zero_samp_state
+                  : &ctx->samp_entry_static[groups[g].samp_entry],
+         gkey, 0, 0);
+      if (!groups[g].fn)
+         return false;
+      memset(&groups[g].local_res, 0, sizeof(groups[g].local_res));
+      groups[g].local_res.textures[0] =
+         ctx->img_entry_dyn[groups[g].img_entry];
+      if (!is_fetch)
+         groups[g].local_res.samplers[0] =
+            ctx->samp_entry_jit[groups[g].samp_entry];
    }
 
    /* Two blocks of 8 lanes; consecutive 4 lanes are one 2x2 quad in
@@ -964,28 +1031,45 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          /* The JIT sample functions use aligned AVX loads/stores
           * (vmovaps, align 32 in the IR) on these SoA buffers —
           * they must be 32-byte aligned or the call faults (#GP). */
-         _Alignas(32) float coords[4][8];
+         _Alignas(32) float coords[5][8];
          _Alignas(32) float lod[8];
+         _Alignas(32) int32_t offsets[3][8];
          _Alignas(32) float out[4][8];
-         for (unsigned c = 0; c < 4; c++)
+         for (unsigned c = 0; c < 5; c++)
             for (unsigned i = 0; i < 8; i++) {
-               const uint32_t bits = (uint32_t)w->f[first][base + c];
+               const uint32_t bits = c < 4
+                  ? (uint32_t)w->f[first][base + c]
+                  : groups[g].shadow
+                       ? (uint32_t)w->f[first][groups[g].cmp_slot]
+                       : 0;
                memcpy(&coords[c][i], &bits, 4);
             }
-         for (unsigned i = 0; i < 8; i++)
+         for (unsigned i = 0; i < 8; i++) {
             lod[i] = lp_lgpu_f32_of(w->f[first][base + 4]);
+            for (unsigned c = 0; c < 3; c++)
+               offsets[c][i] =
+                  (int32_t)(uint32_t)w->f[first][groups[g].off_slot + c];
+         }
          for (unsigned i = 0; i < 8; i++) {
             if (!(block_lanes & (1u << i)))
                continue;
             const unsigned l = block * 8 + i;
-            for (unsigned c = 0; c < 4; c++) {
-               const uint32_t bits = (uint32_t)w->f[l][base + c];
+            for (unsigned c = 0; c < 5; c++) {
+               const uint32_t bits = c < 4
+                  ? (uint32_t)w->f[l][base + c]
+                  : groups[g].shadow
+                       ? (uint32_t)w->f[l][groups[g].cmp_slot]
+                       : 0;
                memcpy(&coords[c][i], &bits, 4);
             }
             lod[i] = lp_lgpu_f32_of(w->f[l][base + 4]);
+            for (unsigned c = 0; c < 3; c++)
+               offsets[c][i] =
+                  (int32_t)(uint32_t)w->f[l][groups[g].off_slot + c];
          }
          groups[g].fn(&groups[g].local_res, &coords[0][0], lod,
-                      &out[0][0]);
+                      groups[g].use_offsets ? &offsets[0][0] : NULL,
+                      NULL, &out[0][0]);
          for (unsigned i = 0; i < 8; i++) {
             if (!(block_lanes & (1u << i)))
                continue;

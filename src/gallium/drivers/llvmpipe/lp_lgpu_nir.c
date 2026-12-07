@@ -485,10 +485,18 @@ emit_endpgm(struct lgpu_xlate *x)
  * (fs8..fs11), lod/bias in f28 (ft8), handles in x29/x30 (t4/t5)
  * loaded from the param block (a0, qword 4 + slot), emit the tex
  * word, and move the group back out. The group registers are declared
- * as clobbers so the allocator keeps live values out of them. */
+ * as clobbers so the allocator keeps live values out of them.
+ *
+ * The extension slots f29..f31 (ft9..ft11) carry the op's texel
+ * offsets (and, for shadow ops with a lod/bias operand, the depth
+ * comparator at f29 -- see xlate_tex for the slot assignment the
+ * interpreter callback mirrors). They are staged unconditionally
+ * (zeros when the op has neither) so the callback can read them
+ * without a presence flag in the tex word. */
 static void
 emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
          LLVMValueRef coord_bits[4], LLVMValueRef lod_bits,
+         LLVMValueRef extra_bits[3],
          LLVMValueRef img_handle, LLVMValueRef samp_handle,
          LLVMValueRef out_bits[4])
 {
@@ -497,10 +505,11 @@ emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
       (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
       ((funct3 & 0x7) << 12) | (24 << 7) /* group base = f24 */ |
       LGPU_OP_CUSTOM1;
-   char asm_text[512];
+   char asm_text[640];
    snprintf(asm_text, sizeof(asm_text),
             "fmv.w.x fs8, $4\n\tfmv.w.x fs9, $5\n\tfmv.w.x fs10, $6\n\t"
-            "fmv.w.x fs11, $7\n\tfmv.w.x ft8, $8\n\tmv t4, $9\n\t"
+            "fmv.w.x fs11, $7\n\tfmv.w.x ft8, $8\n\tfmv.w.x ft9, $11\n\t"
+            "fmv.w.x ft10, $12\n\tfmv.w.x ft11, $13\n\tmv t4, $9\n\t"
             "mv t5, $10\n\t.word 0x%08x\n\tfmv.x.w $0, fs8\n\t"
             "fmv.x.w $1, fs9\n\tfmv.x.w $2, fs10\n\tfmv.x.w $3, fs11",
             word);
@@ -508,22 +517,26 @@ emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
    LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
    LLVMTypeRef out_elem[4] = { i32, i32, i32, i32 };
    LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 4, false);
-   LLVMTypeRef param_ty[7] = { i32, i32, i32, i32, i32, i64, i64 };
-   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 7, false);
+   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32, i64, i64,
+                                i32, i32, i32 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
    const char *constraints =
-      "=r,=r,=r,=r,r,r,r,r,r,r,r,"
-      "~{f24},~{f25},~{f26},~{f27},~{f28},~{x29},~{x30},~{memory}";
+      "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r,"
+      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
+      "~{x29},~{x30},~{memory}";
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
                                            LLVMInlineAsmDialectATT, false);
-   LLVMValueRef args[7];
+   LLVMValueRef args[10];
    for (unsigned i = 0; i < 4; i++)
       args[i] = coord_bits[i];
    args[4] = lod_bits;
    args[5] = img_handle;
    args[6] = samp_handle;
-   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 7, "");
+   for (unsigned i = 0; i < 3; i++)
+      args[7 + i] = extra_bits[i];
+   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
    for (unsigned i = 0; i < 4; i++)
       out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
 }
@@ -1105,12 +1118,15 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex dest outside S3 subset");
       return;
    }
-   nir_src *coord_src = NULL, *lod_src = NULL;
+   nir_src *coord_src = NULL, *lod_src = NULL, *off_src = NULL;
    nir_def *img_def = NULL, *samp_def = NULL;
    for (unsigned i = 0; i < t->num_srcs; i++) {
       switch (t->src[i].src_type) {
       case nir_tex_src_coord:
          coord_src = &t->src[i].src;
+         break;
+      case nir_tex_src_offset:
+         off_src = &t->src[i].src;
          break;
       case nir_tex_src_lod:
          if (funct3 != LGPU_TEX_F3_SAMPLE_LOD &&
@@ -1209,9 +1225,32 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex without a sampler handle outside S3 subset");
       return;
    }
+   /* Extension slots f29..f31: the texel offsets, in order (the
+    * callback scans them and passes them to the sampler service only
+    * when some lane's are nonzero, so ops without an offset src stage
+    * zeros). The offset def carries one component per coordinate
+    * dimension (the array layer is not offset). */
+   LLVMValueRef extra_bits[3];
+   for (unsigned c = 0; c < 3; c++)
+      extra_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
+   if (off_src) {
+      if (off_src->ssa->bit_size != 32 ||
+          off_src->ssa->num_components > 3) {
+         xlate_fail(x, "tex offset outside S3 subset");
+         return;
+      }
+      for (unsigned c = 0; c < off_src->ssa->num_components; c++) {
+         LLVMValueRef v = def_comp_as(x, off_src->ssa, c, false);
+         if (!v) {
+            xlate_fail(x, "tex offset source missing");
+            return;
+         }
+         extra_bits[c] = v;
+      }
+   }
    LLVMValueRef out_bits[4];
-   emit_tex(x, funct3, aux, coord_bits, lod_bits, img_handle, samp_handle,
-            out_bits);
+   emit_tex(x, funct3, aux, coord_bits, lod_bits, extra_bits, img_handle,
+            samp_handle, out_bits);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < t->def.num_components; c++)
       comps[c] = is_fetch ? out_bits[c]
@@ -2245,9 +2284,12 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
    LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
    LLVMValueRef samp_handle =
       LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+   LLVMValueRef zero_bits[3];
+   for (unsigned c = 0; c < 3; c++)
+      zero_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
    LLVMValueRef out_bits[4];
-   emit_tex(x, LGPU_TEX_F3_LOAD, 0, coord_bits, lod_bits, img_handle,
-            samp_handle, out_bits);
+   emit_tex(x, LGPU_TEX_F3_LOAD, 0, coord_bits, lod_bits, zero_bits,
+            img_handle, samp_handle, out_bits);
    const bool is_float =
       nir_alu_type_get_base_type(
          nir_intrinsic_instr_dest_type(instr)) == nir_type_float;
