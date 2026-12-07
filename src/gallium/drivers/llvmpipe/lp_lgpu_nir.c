@@ -1547,20 +1547,35 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_load_fragcoord(x, instr);
       return;
    }
-   /* Fragment: interp per component. */
-   const int mode = x->in_interp_mode[base];
-   if (mode < 0 || !x->in_is_float[base]) {
+   /* Fragment: interp per component.  The member slot (for
+    * struct/array inputs) selects the leaf's recorded mode and
+    * float-ness; plain inputs have io_offset 0 and land on base. */
+   const unsigned member_slot = base + io_offset / 4;
+   const int mode = member_slot < LGPU_MAX_SLOTS
+                       ? x->in_interp_mode[member_slot]
+                       : -1;
+   if (mode < 0) {
+      xlate_fail(x, "load_input of unknown/non-float FS input");
+      return;
+   }
+   const bool is_float = x->in_is_float[member_slot];
+   if (!is_float && !(mode & LGPU_INTERP_MODE_FLAT)) {
+      /* Integer varyings are only ever flat; a non-flat integer
+       * input has no interpolation semantics to implement. */
       xlate_fail(x, "load_input of unknown/non-float FS input");
       return;
    }
    for (unsigned i = 0; i < ncomp; i++) {
       const unsigned attr = base * 4 + io_offset + comp0 + i;
       LLVMValueRef bits = emit_interp(x, attr, (unsigned)mode);
-      comps[i] = LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
+      /* FLAT interp returns the a0 coefficient's bits untouched,
+       * so integer inputs ride the same path unconverted. */
+      comps[i] = is_float ? LLVMBuildBitCast(x->bld, bits, f32_type(x), "")
+                          : bits;
       if (attr + 1 > x->interp_channels)
          x->interp_channels = attr + 1;
    }
-   def_set(x, &instr->def, comps, ncomp, true);
+   def_set(x, &instr->def, comps, ncomp, is_float);
 }
 
 static void
@@ -2976,26 +2991,22 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
 /* Function translation + codegen.                                    */
 /* ------------------------------------------------------------------ */
 
+/* Record one leaf IO slot (a scalar/vector/matrix member of a
+ * possibly nested struct/array variable): float-ness always, and
+ * for FS inputs the interpolation mode, using the same mapping as
+ * the flat-variable path (lp_create_fs_state's: NONE on a
+ * non-integer, non-color input is PERSPECTIVE). */
 static void
-collect_io_info(struct lgpu_xlate *x)
+collect_io_leaf(struct lgpu_xlate *x, nir_variable *var,
+                unsigned slot, enum glsl_base_type bt, bool is_in)
 {
-   memset(x->in_interp_mode, -1, sizeof(x->in_interp_mode));
-   nir_foreach_shader_in_variable(var, x->nir) {
-      const unsigned slot = var->data.driver_location;
-      if (slot >= LGPU_MAX_SLOTS)
-         continue;
-      const enum glsl_base_type bt =
-         glsl_get_base_type(glsl_without_array(var->type));
+   if (slot >= LGPU_MAX_SLOTS)
+      return;
+   if (is_in) {
       x->in_is_float[slot] =
          bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16;
-      if (var->data.location == VARYING_SLOT_POS) {
-         x->in_is_position[slot] = true;
-         continue;
-      }
       if (x->stage != MESA_SHADER_FRAGMENT)
-         continue;
-      /* Mirror lp_create_fs_state's mapping (lp_state_fs.c) exactly:
-       * NONE on a non-integer, non-color input is PERSPECTIVE. */
+         return;
       unsigned mode = 0;
       switch (var->data.interpolation) {
       case INTERP_MODE_FLAT:
@@ -3019,15 +3030,59 @@ collect_io_info(struct lgpu_xlate *x)
       if (var->data.sample)
          mode |= LGPU_INTERP_MODE_AT_SAMPLE;
       x->in_interp_mode[slot] = (int8_t)mode;
+   } else {
+      x->out_is_float[slot] =
+         bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16;
+   }
+}
+
+static void
+collect_io_walk(struct lgpu_xlate *x, nir_variable *var,
+                const struct glsl_type *type, unsigned slot, bool is_in)
+{
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         const struct glsl_type *ft = glsl_get_struct_field(type, i);
+         collect_io_walk(x, var, ft, slot, is_in);
+         slot += glsl_count_attribute_slots(ft, false);
+      }
+      return;
+   }
+   if (glsl_type_is_array(type)) {
+      const struct glsl_type *et = glsl_get_array_element(type);
+      const unsigned eslots = glsl_count_attribute_slots(et, false);
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         collect_io_walk(x, var, et, slot, is_in);
+         slot += eslots;
+      }
+      return;
+   }
+   const enum glsl_base_type bt = glsl_get_base_type(type);
+   const unsigned nslots = glsl_count_attribute_slots(type, false);
+   for (unsigned i = 0; i < nslots; i++)
+      collect_io_leaf(x, var, slot + i, bt, is_in);
+}
+
+static void
+collect_io_info(struct lgpu_xlate *x)
+{
+   memset(x->in_interp_mode, -1, sizeof(x->in_interp_mode));
+   nir_foreach_shader_in_variable(var, x->nir) {
+      const unsigned slot = var->data.driver_location;
+      if (slot >= LGPU_MAX_SLOTS)
+         continue;
+      if (var->data.location == VARYING_SLOT_POS) {
+         x->in_is_float[slot] = true;
+         x->in_is_position[slot] = true;
+         continue;
+      }
+      collect_io_walk(x, var, var->type, slot, true);
    }
    nir_foreach_shader_out_variable(var, x->nir) {
       const unsigned slot = var->data.driver_location;
       if (slot >= LGPU_MAX_SLOTS)
          continue;
-      const enum glsl_base_type bt =
-         glsl_get_base_type(glsl_without_array(var->type));
-      x->out_is_float[slot] =
-         bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16;
+      collect_io_walk(x, var, var->type, slot, false);
    }
 }
 
