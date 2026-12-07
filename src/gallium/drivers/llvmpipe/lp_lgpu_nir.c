@@ -64,6 +64,12 @@ lp_lgpu_debug_enabled(void)
  * reason; kind=codegen: translation succeeded but RISC-V code
  * generation produced no program; kind=internal: the attempt never
  * reached translation, e.g. a NULL shader or a failed NIR clone.)
+ * A translated program can still fail to publish for a launch
+ * (lp_lgpu_tex_build_tables refuses a resource the resident-table
+ * model cannot represent, e.g. a sparse storage image); the shim
+ * then emits one additional line, kind=publish, and runs the
+ * launch natively — so a case is only counted retired when no
+ * declined line of any kind was emitted for it.
  * The harness runs deqp-vk with stderr merged into the console
  * stream and attributes each line to the test case that was
  * executing, giving per-case translated/declined counts.  When
@@ -97,7 +103,7 @@ lp_lgpu_acct_translated(const char *stage, unsigned words)
    fflush(stderr);
 }
 
-static void
+void
 lp_lgpu_acct_declined(const char *stage, const char *kind)
 {
    if (!lp_lgpu_acct_enabled())
@@ -1045,16 +1051,24 @@ param_qword_dyn(struct lgpu_xlate *x, LLVMValueRef qw_i64)
    return v;
 }
 
+/* The param-block qword of tex slot 0's handle, by stage: the FS
+ * handle area sits at qword 4; the CS handle area appended by the
+ * 2026-12-07 section 9 amendment sits at qword 52. Both shims
+ * publish through the shared builder (lp_lgpu_tex.c) at their
+ * stage's base. */
+static unsigned
+handle_base_qw(struct lgpu_xlate *x)
+{
+   return x->stage == MESA_SHADER_COMPUTE ? LGPU_PARAM_CS_FIRST_HANDLE_QW
+                                          : LGPU_PARAM_FIRST_HANDLE_QW;
+}
+
 static void
 xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
 {
-   if (x->stage == MESA_SHADER_COMPUTE) {
-      /* The resident-table machinery is FS-only in S4. */
-      xlate_fail(x, "tex in CS outside S4 subset");
-      return;
-   }
-   if (x->stage != MESA_SHADER_FRAGMENT) {
-      xlate_fail(x, "tex outside FS subset");
+   if (x->stage != MESA_SHADER_FRAGMENT &&
+       x->stage != MESA_SHADER_COMPUTE) {
+      xlate_fail(x, "tex outside FS/CS subset");
       return;
    }
    unsigned funct3, aux = 0;
@@ -1175,7 +1189,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    }
    const int img_slot = x->handle_slot_img[img_def->index];
    LLVMValueRef img_handle =
-      param_handle(x, LGPU_PARAM_FIRST_HANDLE_QW + img_slot);
+      param_handle(x, handle_base_qw(x) + img_slot);
    LLVMValueRef samp_handle;
    if (samp_def) {
       if (samp_def->index >= LGPU_MAX_DEFS ||
@@ -1184,7 +1198,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          return;
       }
       samp_handle = param_handle(
-         x, LGPU_PARAM_FIRST_HANDLE_QW +
+         x, handle_base_qw(x) +
                x->handle_slot_samp[samp_def->index]);
    } else if (is_fetch) {
       /* nir_texop_txf needs no sampler: pass handle 0; the FS
@@ -1206,6 +1220,32 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    x->uses_textures = true;
 }
 
+/* Bindless image intrinsics take their image handle as src[0]:
+ * for the handle prepass that src is a plumbing use, exactly like
+ * a tex instruction's handle srcs. (bindless_image_store/atomic
+ * have no def, so without this their src[0] uses counted as
+ * non-plumbing and broke the plumbing fixed point for every
+ * handle chain feeding them.) */
+static bool
+is_bindless_image_intrinsic(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_levels:
+   case nir_intrinsic_bindless_image_samples:
+   case nir_intrinsic_bindless_image_texel_address:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* Pre-pass: collect the SSA defs of tex handle srcs and verify they
  * have no uses outside tex handle srcs. */
 struct lgpu_handle_use_chk {
@@ -1213,6 +1253,8 @@ struct lgpu_handle_use_chk {
    unsigned *uses_total;
    unsigned *uses_nonplumbing;
    bool user_plumbing;
+   nir_src *plumbing_src; /* one src (an image handle) counted as
+                           * a plumbing use even in a real instr */
 };
 
 static bool
@@ -1222,7 +1264,7 @@ lgpu_handle_use_cb(nir_src *src, void *state)
    nir_def *d = src->ssa;
    if (d && d->index < LGPU_MAX_DEFS) {
       chk->uses_total[d->index]++;
-      if (!chk->user_plumbing)
+      if (!chk->user_plumbing && src != chk->plumbing_src)
          chk->uses_nonplumbing[d->index]++;
    }
    return true;
@@ -1359,6 +1401,20 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
          }
       }
    }
+   /* Image intrinsics consume handles through src[0]: seed those
+    * defs as handles too, or a shader whose only handle consumers
+    * are image ops never traces its chains. */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (!is_bindless_image_intrinsic(instr))
+            continue;
+         nir_def *d = nir_instr_as_intrinsic(instr)->src[0].ssa;
+         if (d && d->index < LGPU_MAX_DEFS) {
+            handle[d->index] = true;
+            plumbing[d->index] = true;
+         }
+      }
+   }
 
    unsigned *uses_total = calloc(LGPU_MAX_DEFS, sizeof(unsigned));
    unsigned *uses_nonplumbing = calloc(LGPU_MAX_DEFS, sizeof(unsigned));
@@ -1385,6 +1441,9 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
             struct lgpu_handle_use_chk chk = {
                x, uses_total, uses_nonplumbing,
                di >= 0 && plumbing[di],
+               is_bindless_image_intrinsic(instr)
+                  ? &nir_instr_as_intrinsic(instr)->src[0]
+                  : NULL,
             };
             nir_foreach_src(instr, lgpu_handle_use_cb, &chk);
          }
@@ -1440,6 +1499,31 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                (is_image ? x->handle_slot_img : x->handle_slot_samp)
                   [d->index] = slot;
             }
+         }
+      }
+      /* Resolve every image intrinsic's handle src the same way
+       * (always an image slot). */
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (x->fail || !is_bindless_image_intrinsic(instr))
+               continue;
+            nir_def *d = nir_instr_as_intrinsic(instr)->src[0].ssa;
+            unsigned cbuf;
+            uint64_t off;
+            if (!d || d->index >= LGPU_MAX_DEFS ||
+                !trace_handle_def(d, 0, &cbuf, &off)) {
+               xlate_fail(x, "image handle chain does not bottom out "
+                             "at a constant-buffer base");
+               break;
+            }
+            const int slot = tex_slot_for(x, cbuf, off, true);
+            if (slot < 0) {
+               xlate_fail(x, "tex handle slots exhausted or "
+                             "offset out of range");
+               break;
+            }
+            x->tex_slots[slot].is_storage = true;
+            x->handle_slot_img[d->index] = slot;
          }
       }
    }
@@ -1846,6 +1930,241 @@ cs_sysval3(struct lgpu_xlate *x, nir_intrinsic_instr *instr, uint32_t csr0)
       comps[c] = LLVMBuildTrunc(x->bld, v, int_type(x, 32), "");
    }
    def_set(x, &instr->def, comps, 3, false);
+}
+
+/* ------------------------------------------------------------------ */
+/* Bindless image ops: tex.load / tex.store.                         */
+/* ------------------------------------------------------------------ */
+
+/* tex.store staging: coords in fs8..fs11 (f24..f27), data in
+ * ft8..ft11 (f28..f31 = f[base+4..base+7]), image handle in t4;
+ * rs2 is unused by tex.store (t5 = 0). No result comes back. The
+ * group registers are declared as clobbers so the allocator keeps
+ * live values out of them, as in emit_tex. */
+static void
+emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
+               LLVMValueRef data_bits[4], LLVMValueRef img_handle)
+{
+   const uint32_t word =
+      ((LGPU_TEX_FUNCT5 & 0x7F) << 25) |
+      (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
+      ((LGPU_TEX_F3_STORE & 0x7) << 12) | (24 << 7) /* group = f24 */ |
+      LGPU_OP_CUSTOM1;
+   char asm_text[512];
+   snprintf(asm_text, sizeof(asm_text),
+            "fmv.w.x fs8, $0\n\tfmv.w.x fs9, $1\n\tfmv.w.x fs10, $2\n\t"
+            "fmv.w.x fs11, $3\n\tfmv.w.x ft8, $4\n\tfmv.w.x ft9, $5\n\t"
+            "fmv.w.x ft10, $6\n\tfmv.w.x ft11, $7\n\tmv t4, $8\n\t"
+            "mv t5, $9\n\t.word 0x%08x",
+            word);
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32,
+                                i32, i32, i32, i64, i64 };
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 10,
+                       false);
+   const char *constraints =
+      "r,r,r,r,r,r,r,r,r,r,"
+      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
+      "~{x29},~{x30},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[10];
+   for (unsigned i = 0; i < 4; i++)
+      args[i] = coord_bits[i];
+   for (unsigned i = 0; i < 4; i++)
+      args[4 + i] = data_bits[i];
+   args[8] = img_handle;
+   args[9] = LLVMConstInt(i64, 0, false);
+   LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+}
+
+/* Shared gates for the bindless image family: FS/CS only (the VS
+ * param block has no handle area), no MS/subpass images (the tex
+ * paths carry no sample index), and the handle src must have been
+ * traced to a slot by the prepass. */
+static bool
+image_op_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+                int *out_slot)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT &&
+       x->stage != MESA_SHADER_COMPUTE) {
+      xlate_fail(x, "image op outside FS/CS subset");
+      return false;
+   }
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
+   if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS ||
+       dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+      xlate_fail(x, "image op on MS/subpass image outside subset");
+      return false;
+   }
+   nir_def *hdef = instr->src[0].ssa;
+   if (!hdef || hdef->index >= LGPU_MAX_DEFS ||
+       x->handle_slot_img[hdef->index] < 0) {
+      xlate_fail(x, "image op without a traced image handle slot");
+      return false;
+   }
+   *out_slot = x->handle_slot_img[hdef->index];
+   return true;
+}
+
+/* bindless_image_load -> tex.load, riding the callback's fetch
+ * path: integer coords in the gallivm layout (as for tex.fetch,
+ * including the 1D-array layer remap), the lod staged in
+ * f[base+4], the level-0 handle in t4. */
+static void
+xlate_bindless_image_load(struct lgpu_xlate *x,
+                            nir_intrinsic_instr *instr)
+{
+   int slot;
+   if (!image_op_common(x, instr, &slot))
+      return;
+   if (instr->def.bit_size != 32 || instr->def.num_components > 4) {
+      xlate_fail(x, "image load dest outside subset");
+      return;
+   }
+   nir_def *coord_def = instr->src[1].ssa;
+   const unsigned ncoord = nir_image_intrinsic_coord_components(instr);
+   LLVMValueRef coord_bits[4];
+   for (unsigned c = 0; c < 4; c++) {
+      if (c < ncoord) {
+         LLVMValueRef v = def_comp_as(x, coord_def, c, false);
+         if (!v) {
+            xlate_fail(x, "image load coord source missing");
+            return;
+         }
+         coord_bits[c] = v;
+      } else {
+         coord_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
+      }
+   }
+   if (nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_1D &&
+       nir_intrinsic_image_array(instr)) {
+      /* As in xlate_tex: gallivm expects the layer in coord slot 2
+       * for 1D arrays; NIR puts it in slot 1. */
+      coord_bits[2] = coord_bits[1];
+      coord_bits[1] = LLVMConstInt(int_type(x, 32), 0, false);
+   }
+   LLVMValueRef lod_bits = def_comp_as(x, instr->src[3].ssa, 0, false);
+   if (!lod_bits) {
+      xlate_fail(x, "image load lod source missing");
+      return;
+   }
+   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
+   LLVMValueRef samp_handle =
+      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+   LLVMValueRef out_bits[4];
+   emit_tex(x, LGPU_TEX_F3_LOAD, 0, coord_bits, lod_bits, img_handle,
+            samp_handle, out_bits);
+   const bool is_float =
+      nir_alu_type_get_base_type(
+         nir_intrinsic_instr_dest_type(instr)) == nir_type_float;
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < instr->def.num_components; c++)
+      comps[c] = is_float ? LLVMBuildBitCast(x->bld, out_bits[c],
+                                             f32_type(x), "")
+                          : out_bits[c];
+   def_set(x, &instr->def, comps, instr->def.num_components, is_float);
+   x->uses_textures = true;
+}
+
+/* bindless_image_store -> tex.store. Coords are staged on the
+ * descriptor axes (x, y, z): z is the depth slice, the array layer
+ * or the cube face (cube arrays: layer * 6 + face). The lod must
+ * be a compile-time constant: the tex.store form carries no lod,
+ * so the translator offsets the slot handle by whole descriptor
+ * entries and the callback's entry IS the target level. */
+static void
+xlate_bindless_image_store(struct lgpu_xlate *x,
+                             nir_intrinsic_instr *instr)
+{
+   int slot;
+   if (!image_op_common(x, instr, &slot))
+      return;
+   uint64_t lod_val;
+   if (!const_eval_u64(instr->src[4].ssa, 0, &lod_val)) {
+      xlate_fail(x, "image store with non-constant lod outside subset");
+      return;
+   }
+   nir_def *coord_def = instr->src[1].ssa;
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
+   const bool array = nir_intrinsic_image_array(instr);
+   LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
+   LLVMValueRef cx = def_comp_as(x, coord_def, 0, false);
+   LLVMValueRef cy = zero, cz = zero;
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      if (array)
+         cz = def_comp_as(x, coord_def, 1, false);
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+      cy = def_comp_as(x, coord_def, 1, false);
+      if (array)
+         cz = def_comp_as(x, coord_def, 2, false);
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      cy = def_comp_as(x, coord_def, 1, false);
+      cz = def_comp_as(x, coord_def, 2, false);
+      break;
+   case GLSL_SAMPLER_DIM_CUBE:
+      cy = def_comp_as(x, coord_def, 1, false);
+      if (array) {
+         LLVMValueRef face = def_comp_as(x, coord_def, 2, false);
+         LLVMValueRef layer = def_comp_as(x, coord_def, 3, false);
+         if (face && layer) {
+            LLVMValueRef six =
+               LLVMConstInt(int_type(x, 32), 6, false);
+            cz = LLVMBuildAdd(x->bld,
+                              LLVMBuildMul(x->bld, layer, six, ""),
+                              face, "");
+         } else {
+            cz = NULL;
+         }
+      } else {
+         cz = def_comp_as(x, coord_def, 2, false);
+      }
+      break;
+   case GLSL_SAMPLER_DIM_BUF:
+      break;
+   default:
+      xlate_fail(x, "image store dim outside subset");
+      return;
+   }
+   if (!cx || !cy || !cz) {
+      xlate_fail(x, "image store coord source missing");
+      return;
+   }
+   nir_def *val_def = instr->src[3].ssa;
+   if (val_def->bit_size != 32) {
+      xlate_fail(x, "image store value outside subset");
+      return;
+   }
+   LLVMValueRef data_bits[4];
+   for (unsigned c = 0; c < 4; c++) {
+      if (c < val_def->num_components) {
+         LLVMValueRef v = def_comp_as(x, val_def, c, false);
+         if (!v) {
+            xlate_fail(x, "image store value source missing");
+            return;
+         }
+         data_bits[c] = v;
+      } else {
+         data_bits[c] = zero;
+      }
+   }
+   LLVMValueRef coord_bits[4] = { cx, cy, cz, zero };
+   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
+   if (lod_val) {
+      img_handle = LLVMBuildAdd(
+         x->bld, img_handle,
+         LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+                      lod_val * LGPU_IMG_DESC_SIZE, false), "");
+   }
+   emit_tex_store(x, coord_bits, data_bits, img_handle);
+   x->uses_textures = true;
 }
 
 static void
@@ -2568,6 +2887,23 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       break;
    }
+   case nir_intrinsic_bindless_image_load:
+      xlate_bindless_image_load(x, instr);
+      break;
+   case nir_intrinsic_bindless_image_store:
+      xlate_bindless_image_store(x, instr);
+      break;
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      /* No encoding: all 8 tex funct3 values are taken and aux is
+       * 2 bits (isa/lgpu_isa.py tex group). What carries image
+       * atomics is an open ISA question, not a lowering choice. */
+      xlate_fail(x, "image atomic outside subset (no tex encoding "
+                    "for image atomics)");
+      break;
+   case nir_intrinsic_bindless_image_size:
+      xlate_fail(x, "image size query outside subset");
+      break;
    default:
       if (lp_lgpu_debug_enabled())
          fprintf(stderr, "lp_lgpu: unhandled intrinsic %s\n",

@@ -35,6 +35,12 @@ struct lp_lgpu_tex_slot {
    uint8_t cbuf_idx;
    uint32_t offset;
    bool is_image;
+   /* The slot's handle feeds a bindless image intrinsic: the
+    * descriptor is a storage image (lp_jit_image addressing in
+    * the descriptor itself), not a sampled texture (dynamic_state
+    * addressing). Set by the prepass resolution; the table
+    * builder in lp_lgpu_tex.c reads the two kinds differently. */
+   bool is_storage;
 };
 
 #define LP_LGPU_MAX_AS_SLOTS 8
@@ -104,6 +110,9 @@ struct lp_lgpu_program {
     * output alpha before blending). Set by the install site in
     * lp_state_fs.c, which owns the key. */
    bool fs_alpha_to_one;
+   /* Set by a shim the first time it refuses to publish this
+    * program for a launch (kind=publish accounting emitted once). */
+   bool publish_declined_reported;
    struct lp_lgpu_as_slot as_slots[LP_LGPU_MAX_AS_SLOTS];
 };
 
@@ -117,6 +126,11 @@ bool lp_lgpu_debug_enabled(void);
  * the NIR passed in is never modified (translation works on a clone). */
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage);
+
+/* LGPU-ACCT accounting (see lp_lgpu_nir.c): the shims emit
+ * kind=publish through this when a translated program cannot be
+ * published for a launch and the launch falls back to native. */
+void lp_lgpu_acct_declined(const char *stage, const char *kind);
 
 /* M5: true when the shader's NIR still carries ray-query
  * intrinsics (lvp's ray-query lowering was skipped under the LGPU

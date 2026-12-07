@@ -100,7 +100,16 @@
 /* CS param-block buffer area qwords (isa/lgpu_isa.py). */
 #define LGPU_PARAM_CS_SSBO_BASE_QW 0u
 #define LGPU_PARAM_CS_CONST_BASE_QW 32u
-#define LGPU_PARAM_CS_QWORDS 48u
+#define LGPU_PARAM_CS_QWORDS 84u
+
+/* CS param-block handle area qwords (section 9 amendment,
+ * 2026-12-07: the FS-identical area appended after the CS
+ * buffer area; isa/lgpu_isa.py). */
+#define LGPU_PARAM_CS_IMG_TABLE_BASE_QW 48u
+#define LGPU_PARAM_CS_IMG_TABLE_BYTES_QW 49u
+#define LGPU_PARAM_CS_SAMP_TABLE_BASE_QW 50u
+#define LGPU_PARAM_CS_SAMP_TABLE_BYTES_QW 51u
+#define LGPU_PARAM_CS_FIRST_HANDLE_QW 52u
 
 /* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */
 #define LGPU_CSR_LANEID 0x8C0u

@@ -1484,8 +1484,9 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          }
          if ((f7 & 0x1F) == LGPU_TEX_FUNCT5) {
             /* tex group (S3): funct7 = (aux<<5)|0x03. tex.store is
-             * dispatched like the rest; the callback declines it
-             * (returns false), which faults the warp. */
+             * dispatched like the rest; the callback performs the
+             * texel write (a callback returning false faults the
+             * warp). */
             if (!w->tex_op)
                FAULT();
             struct lp_lgpu_tex_op op;

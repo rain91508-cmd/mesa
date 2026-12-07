@@ -12,14 +12,25 @@
  * LP_USE_TEXTURE_CACHE is 0 in this build (lp_tex_sample.h), so the
  * dynamic state never dereferences thread_data for a format cache;
  * thread_data is passed as NULL.
+ *
+ * The resident descriptor tables and the interpreter tex callback
+ * also live here, shared by the FS and CS shims (the CS handle area
+ * appended by the 2026-12-07 section 9 amendment has the FS area's
+ * shape, so one builder and one callback serve both stages):
+ * lp_lgpu_tex_build_tables() resolves a program's bindless tex
+ * slots into resident tables + param-block handles for one launch,
+ * and lp_lgpu_tex_op() executes the tex group (sample / fetch /
+ * image load / image store / size) against them.
  */
 
 #include "lp_lgpu_tex.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/format/u_format.h"
 #include "util/u_pointer.h"
 
 #include "gallivm/lp_bld.h"
@@ -244,4 +255,585 @@ lp_lgpu_tex_get_fn(const struct lp_static_texture_state *tex_state,
    }
    pthread_mutex_unlock(&lp_lgpu_tex_lock);
    return fn;
+}
+
+/* ------------------------------------------------------------------ */
+/* Resident descriptor tables + the interpreter tex callback.        */
+/* Moved from lp_lgpu_fs.c (where they were FS-only) when the        */
+/* section 9 amendment gave CS the same handle area; both shims      */
+/* build tables with lp_lgpu_tex_build_tables() and install          */
+/* lp_lgpu_tex_op() as the warp's tex callback.                      */
+/* ------------------------------------------------------------------ */
+
+/* Descriptor format codes (isa/lgpu_isa.py DESC_FMT_*). */
+#define LP_LGPU_DESC_FMT_NONE 0
+#define LP_LGPU_DESC_FMT_R8G8B8A8_UNORM 1
+#define LP_LGPU_DESC_FMT_R8G8B8A8_SRGB 2
+#define LP_LGPU_DESC_FMT_B8G8R8A8_UNORM 3
+#define LP_LGPU_DESC_FMT_B8G8R8A8_SRGB 4
+#define LP_LGPU_DESC_FMT_R8_UNORM 5
+#define LP_LGPU_DESC_FMT_R8G8_UNORM 6
+#define LP_LGPU_DESC_FMT_R16G16B16A16_FLOAT 7
+#define LP_LGPU_DESC_FMT_R32_FLOAT 8
+#define LP_LGPU_DESC_FMT_R32G32_FLOAT 9
+#define LP_LGPU_DESC_FMT_R32G32B32A32_FLOAT 10
+#define LP_LGPU_DESC_FMT_R8G8B8A8_SNORM 11
+#define LP_LGPU_DESC_FMT_D32_SFLOAT 12
+
+struct lp_lgpu_img_desc {
+   uint64_t base_va;
+   uint32_t row_stride;
+   uint32_t img_stride;
+   uint32_t width;
+   uint32_t height;
+   uint32_t depth;
+   uint8_t format;
+   uint8_t target;
+   uint8_t tiling;
+   uint8_t levels;
+};
+static_assert(sizeof(struct lp_lgpu_img_desc) == LGPU_IMG_DESC_SIZE,
+              "image descriptor must be 32 bytes");
+
+struct lp_lgpu_samp_desc {
+   uint8_t wrap_s, wrap_t, wrap_r;
+   uint8_t min_filter, mag_filter, mip_filter;
+   uint8_t compare_func;
+   uint8_t max_aniso;
+   float lod_bias;
+   uint8_t min_lod_x16, max_lod_x16, border_color_idx, reserved;
+};
+static_assert(sizeof(struct lp_lgpu_samp_desc) == LGPU_SAMP_DESC_SIZE,
+              "sampler descriptor must be 16 bytes");
+
+static uint8_t
+lp_lgpu_desc_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM: return LP_LGPU_DESC_FMT_R8G8B8A8_UNORM;
+   case PIPE_FORMAT_R8G8B8A8_SRGB:  return LP_LGPU_DESC_FMT_R8G8B8A8_SRGB;
+   case PIPE_FORMAT_B8G8R8A8_UNORM: return LP_LGPU_DESC_FMT_B8G8R8A8_UNORM;
+   case PIPE_FORMAT_B8G8R8A8_SRGB:  return LP_LGPU_DESC_FMT_B8G8R8A8_SRGB;
+   case PIPE_FORMAT_R8_UNORM:      return LP_LGPU_DESC_FMT_R8_UNORM;
+   case PIPE_FORMAT_R8G8_UNORM:    return LP_LGPU_DESC_FMT_R8G8_UNORM;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+      return LP_LGPU_DESC_FMT_R16G16B16A16_FLOAT;
+   case PIPE_FORMAT_R32_FLOAT:     return LP_LGPU_DESC_FMT_R32_FLOAT;
+   case PIPE_FORMAT_R32G32_FLOAT:  return LP_LGPU_DESC_FMT_R32G32_FLOAT;
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+      return LP_LGPU_DESC_FMT_R32G32B32A32_FLOAT;
+   case PIPE_FORMAT_R8G8B8A8_SNORM: return LP_LGPU_DESC_FMT_R8G8B8A8_SNORM;
+   case PIPE_FORMAT_Z32_FLOAT:     return LP_LGPU_DESC_FMT_D32_SFLOAT;
+   default:                        return LP_LGPU_DESC_FMT_NONE;
+   }
+}
+
+static uint64_t
+lp_lgpu_box_f32(float f)
+{
+   uint32_t bits;
+   memcpy(&bits, &f, 4);
+   return 0xFFFFFFFF00000000ull | bits;
+}
+
+static float
+lp_lgpu_f32_of(uint64_t v)
+{
+   const uint32_t bits = (uint32_t)v;
+   float f;
+   memcpy(&f, &bits, 4);
+   return f;
+}
+
+/* tex.store: a direct texel write through the level entry the
+ * handle names (the translator offsets the handle by the store's
+ * constant lod, so the entry IS the target level: its base_va,
+ * strides and dims are that level's). The value components sit in
+ * f[base+4..base+7] as raw bits; the pack follows the image
+ * format's class (pure uint / pure sint / float) — the same choice
+ * the native image op makes from the shader's src type, which
+ * valid shaders keep in agreement with the format. Out-of-range
+ * coordinates discard the write (image-store semantics); dead
+ * (helper/killed) and exited lanes never write — a store is a
+ * side effect, not data flow. */
+static bool
+lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
+                  struct lp_lgpu_warp_state *w,
+                  const struct lp_lgpu_tex_op *op)
+{
+   const unsigned base = op->group_base;
+   if (base + 7 > 31)
+      return false;
+   const uint32_t part = op->active & ~op->dead & ~op->exited;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      if (!(part & (1u << l)))
+         continue;
+      const uint64_t img_h = w->x[l][op->rs1];
+      if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
+          img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+         return false;
+      const uint32_t img_entry = (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);
+      if (img_entry >= ctx->nr_img_entries)
+         return false;
+      const struct lp_texture_functions *funcs =
+         ctx->img_entry_funcs[img_entry];
+      if (!funcs)
+         return false;
+      const struct lp_lgpu_img_desc *desc =
+         (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h);
+      const int32_t cx = (int32_t)(uint32_t)w->f[l][base + 0];
+      const int32_t cy = (int32_t)(uint32_t)w->f[l][base + 1];
+      const int32_t cz = (int32_t)(uint32_t)w->f[l][base + 2];
+      if (cx < 0 || cy < 0 || cz < 0 ||
+          (uint32_t)cx >= desc->width || (uint32_t)cy >= desc->height ||
+          (uint32_t)cz >= desc->depth)
+         continue;
+      const enum pipe_format format = funcs->state.static_state.format;
+      uint8_t *dst = (uint8_t *)(uintptr_t)desc->base_va +
+                     (size_t)cz * desc->img_stride +
+                     (size_t)cy * desc->row_stride +
+                     (size_t)cx * util_format_get_blocksize(format);
+
+      /* util_format_pack_rgba dispatches on the format's class
+       * (pure uint / pure sint / float) and reads the four raw
+       * component words in that class — exactly the bits staged
+       * in the f-group. */
+      uint32_t v[4];
+      for (unsigned c = 0; c < 4; c++)
+         v[c] = (uint32_t)w->f[l][base + 4 + c];
+      util_format_pack_rgba(format, dst, v, 1);
+   }
+   return true;
+}
+
+bool
+lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
+               const struct lp_lgpu_tex_op *op)
+{
+   struct lp_lgpu_tex_ctx *ctx = opaque;
+   const unsigned f3 = op->funct3;
+   if (f3 == LGPU_TEX_F3_STORE)
+      return lp_lgpu_tex_store(ctx, w, op);
+   const uint32_t part = op->active & ~op->exited;
+   if (!part)
+      return true;
+
+   if (f3 == LGPU_TEX_F3_SIZE) {
+      for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+         if (!(part & (1u << l)))
+            continue;
+         const uint64_t img_h = w->x[l][op->rs1];
+         if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
+             img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+            return false;
+         const struct lp_lgpu_img_desc *desc =
+            (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h);
+         if (op->aux == LGPU_TEX_AUX_LEVELS) {
+            w->x[l][op->rd] = desc->levels;
+         } else if (op->aux == LGPU_TEX_AUX_SIZE) {
+            const uint64_t level = w->x[l][op->rs2];
+            uint64_t result = 0;
+            if (level < desc->levels) {
+               const uint64_t off = img_h + level * LGPU_IMG_DESC_SIZE;
+               if (off + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+                  return false;
+               const struct lp_lgpu_img_desc *e =
+                  (const struct lp_lgpu_img_desc *)(w->tex_img_table + off);
+               result = (uint64_t)(e->width & 0xFFFF) |
+                        ((uint64_t)(e->height & 0xFFFF) << 16) |
+                        ((uint64_t)(e->depth & 0xFFFF) << 32) |
+                        ((uint64_t)desc->levels << 48);
+            }
+            w->x[l][op->rd] = result;
+         } else {
+            return false;
+         }
+      }
+      return true;
+   }
+
+   /* Sample-class ops (sample / sample.lod / sample.bias / gather /
+    * fetch) and tex.load, which rides the fetch path: a storage
+    * image load is a texel fetch at an explicit lod against the
+    * level-0 entry, the lod staged in f[base+4] exactly as for
+    * tex.fetch. In-place f-group at op->group_base. */
+   const unsigned base = op->group_base;
+   if (base + 3 > 31)
+      return false;
+   const bool is_fetch = f3 == LGPU_TEX_F3_FETCH ||
+                         f3 == LGPU_TEX_F3_LOAD;
+   const bool has_lod = f3 == LGPU_TEX_F3_SAMPLE_LOD ||
+                        f3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch;
+   if (has_lod && base + 4 > 31)
+      return false;
+   if (lp_lgpu_tex_vector_length() != 8)
+      return false;
+
+   unsigned sample_key;
+   switch (f3) {
+   case LGPU_TEX_F3_SAMPLE:
+      sample_key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
+                   (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
+                   (LP_SAMPLER_LOD_SCALAR << LP_SAMPLER_LOD_PROPERTY_SHIFT);
+      break;
+   case LGPU_TEX_F3_SAMPLE_LOD:
+      sample_key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
+                   (LP_SAMPLER_LOD_EXPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
+                   (LP_SAMPLER_LOD_PER_QUAD << LP_SAMPLER_LOD_PROPERTY_SHIFT);
+      break;
+   case LGPU_TEX_F3_SAMPLE_BIAS:
+      sample_key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
+                   (LP_SAMPLER_LOD_BIAS << LP_SAMPLER_LOD_CONTROL_SHIFT) |
+                   (LP_SAMPLER_LOD_PER_QUAD << LP_SAMPLER_LOD_PROPERTY_SHIFT);
+      break;
+   case LGPU_TEX_F3_GATHER:
+      sample_key = (LP_SAMPLER_OP_GATHER << LP_SAMPLER_OP_TYPE_SHIFT) |
+                   (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
+                   (LP_SAMPLER_LOD_SCALAR << LP_SAMPLER_LOD_PROPERTY_SHIFT) |
+                   ((op->aux & 3) << LP_SAMPLER_GATHER_COMP_SHIFT);
+      break;
+   case LGPU_TEX_F3_FETCH:
+   case LGPU_TEX_F3_LOAD:
+      sample_key = (LP_SAMPLER_OP_FETCH << LP_SAMPLER_OP_TYPE_SHIFT) |
+                   (LP_SAMPLER_LOD_EXPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
+                   (LP_SAMPLER_LOD_PER_ELEMENT << LP_SAMPLER_LOD_PROPERTY_SHIFT);
+      break;
+   default:
+      return false;
+   }
+
+   /* Group participating lanes by (image entry, sampler entry).
+    * The service function is fetched for unit 0 and invoked with a
+    * local lp_jit_resources whose textures[0]/samplers[0] carry
+    * this group's bindless state — the classic-path wrapper indexes
+    * the resources by its compile-time units. */
+   static const struct lp_static_sampler_state zero_samp_state;
+   struct {
+      uint32_t img_entry;
+      uint32_t samp_entry; /* unused for fetch */
+      uint32_t lanes;
+      lp_lgpu_sample_fn fn;
+      struct lp_jit_resources local_res;
+   } groups[LP_LGPU_WARP_WIDTH];
+   unsigned nr_groups = 0;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      if (!(part & (1u << l)))
+         continue;
+      const uint64_t img_h = w->x[l][op->rs1];
+      if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
+          img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+         return false;
+      const uint32_t img_entry = (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);
+      if (img_entry >= ctx->nr_img_entries)
+         return false;
+      const struct lp_texture_functions *funcs =
+         ctx->img_entry_funcs[img_entry];
+      if (!funcs)
+         return false;
+      uint32_t samp_entry = 0;
+      if (!is_fetch) {
+         const uint64_t samp_h = w->x[l][op->rs2];
+         if (samp_h % LGPU_SAMP_DESC_SIZE != 0 ||
+             samp_h + LGPU_SAMP_DESC_SIZE > w->tex_samp_table_bytes)
+            return false;
+         samp_entry = (uint32_t)(samp_h / LGPU_SAMP_DESC_SIZE);
+         if (samp_entry >= ctx->nr_samp_entries)
+            return false;
+      }
+      unsigned g;
+      for (g = 0; g < nr_groups; g++)
+         if (groups[g].img_entry == img_entry &&
+             (is_fetch || groups[g].samp_entry == samp_entry))
+            break;
+      if (g == nr_groups) {
+         groups[g].img_entry = img_entry;
+         groups[g].samp_entry = samp_entry;
+         groups[g].lanes = 0;
+         groups[g].fn = lp_lgpu_tex_get_fn(
+            &funcs->state.static_state,
+            is_fetch ? &zero_samp_state
+                     : &ctx->samp_entry_static[samp_entry],
+            sample_key, 0, 0);
+         if (!groups[g].fn)
+            return false;
+         memset(&groups[g].local_res, 0, sizeof(groups[g].local_res));
+         groups[g].local_res.textures[0] = ctx->img_entry_dyn[img_entry];
+         if (!is_fetch)
+            groups[g].local_res.samplers[0] =
+               ctx->samp_entry_jit[samp_entry];
+         nr_groups++;
+      }
+      groups[g].lanes |= 1u << l;
+   }
+
+   /* Two blocks of 8 lanes; consecutive 4 lanes are one 2x2 quad in
+    * the interpreter's lane order (see the pix-coordinate permutation
+    * in lp_lgpu_frag_func), matching gallivm's SoA packing. */
+   for (unsigned block = 0; block < LP_LGPU_WARP_WIDTH / 8; block++) {
+      for (unsigned g = 0; g < nr_groups; g++) {
+         const uint32_t block_lanes =
+            (groups[g].lanes >> (block * 8)) & 0xFF;
+         if (!block_lanes)
+            continue;
+         const unsigned first =
+            block * 8 + (unsigned)__builtin_ctz(block_lanes);
+         /* The JIT sample functions use aligned AVX loads/stores
+          * (vmovaps, align 32 in the IR) on these SoA buffers —
+          * they must be 32-byte aligned or the call faults (#GP). */
+         _Alignas(32) float coords[4][8];
+         _Alignas(32) float lod[8];
+         _Alignas(32) float out[4][8];
+         for (unsigned c = 0; c < 4; c++)
+            for (unsigned i = 0; i < 8; i++) {
+               const uint32_t bits = (uint32_t)w->f[first][base + c];
+               memcpy(&coords[c][i], &bits, 4);
+            }
+         for (unsigned i = 0; i < 8; i++)
+            lod[i] = lp_lgpu_f32_of(w->f[first][base + 4]);
+         for (unsigned i = 0; i < 8; i++) {
+            if (!(block_lanes & (1u << i)))
+               continue;
+            const unsigned l = block * 8 + i;
+            for (unsigned c = 0; c < 4; c++) {
+               const uint32_t bits = (uint32_t)w->f[l][base + c];
+               memcpy(&coords[c][i], &bits, 4);
+            }
+            lod[i] = lp_lgpu_f32_of(w->f[l][base + 4]);
+         }
+         groups[g].fn(&groups[g].local_res, &coords[0][0], lod,
+                      &out[0][0]);
+         for (unsigned i = 0; i < 8; i++) {
+            if (!(block_lanes & (1u << i)))
+               continue;
+            const unsigned l = block * 8 + i;
+            for (unsigned c = 0; c < 4; c++)
+               w->f[l][base + c] = lp_lgpu_box_f32(out[c][i]);
+         }
+      }
+   }
+   return true;
+}
+
+/* Resolve prog's tex slots against one launch's resources and
+ * publish the resident tables into the param block. The bindless
+ * descriptors ARE the state source: each slot names a descriptor
+ * inside one of this launch's constant buffers (handle value =
+ * constants[cbuf].u + offset, the same base
+ * lp_llvm_buffer_base returns for the native
+ * load_const_buf_base_addr_lvp). */
+bool
+lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
+                         const struct lp_jit_resources *res,
+                         unsigned table_base_qw, unsigned first_handle_qw,
+                         uint64_t *params, struct lp_lgpu_tex_ctx *ctx,
+                         uint8_t *img_table, uint8_t *samp_table)
+{
+   memset(img_table, 0, LP_LGPU_TEX_IMG_TABLE_BYTES);
+   memset(samp_table, 0, LP_LGPU_TEX_SAMP_TABLE_BYTES);
+   ctx->prog = prog;
+   const struct lp_sampler_matrix *samp_matrix = NULL;
+   for (unsigned s = 0; s < prog->nr_tex_slots; s++) {
+      const struct lp_lgpu_tex_slot *slot = &prog->tex_slots[s];
+      const uint8_t *cbuf_base =
+         (const uint8_t *)(uintptr_t)res->constants[slot->cbuf_idx].u;
+      if (slot->is_image) {
+         if (!cbuf_base) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                               "constants[%u] base\n",
+                       s, slot->cbuf_idx);
+            return false;
+         }
+         const struct lp_image_descriptor *desc =
+            (const struct lp_image_descriptor *)(cbuf_base +
+                                                 slot->offset);
+         if (!desc->functions) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                               "image descriptor functions\n", s);
+            return false;
+         }
+         const struct lp_texture_functions *funcs =
+            (const struct lp_texture_functions *)desc->functions;
+         if (!samp_matrix && funcs->matrix)
+            samp_matrix = (const struct lp_sampler_matrix *)
+               funcs->matrix;
+         const struct lp_static_texture_state *st =
+            &funcs->state.static_state;
+         if (slot->is_storage) {
+            /* Storage-image slot: llvmpipe_create_image_handle
+             * leaves dynamic_state zeroed — a storage descriptor
+             * carries its addressing in its own lp_jit_image (the
+             * view's single level, base already adjusted for the
+             * level and first layer by lp_jit_image_from_pipe).
+             * Publish one entry, and synthesize the fetch dyn
+             * state as a single-level texture over the same base
+             * so tex.load rides the fetch path unchanged. */
+            const struct lp_jit_image *ji = &desc->image;
+            if (ji->residency) {
+               /* Sparse storage image: llvmpipe lays sparse
+                * resources out tile-major (llvmpipe_get_texel_offset)
+                * behind a residency bitmap — neither is expressible
+                * in the 32-byte ISA descriptor, so the resident
+                * table cannot represent this slot. Refuse to
+                * publish; the shim declines the launch (kind=publish)
+                * and runs it natively. */
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: sparse "
+                                  "storage image not representable\n",
+                          s);
+               return false;
+            }
+            if (!ji->base) {
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                                  "storage image base\n", s);
+               return false;
+            }
+            struct lp_lgpu_img_desc *d = (struct lp_lgpu_img_desc *)
+               (img_table + ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
+            d->base_va = (uint64_t)(uintptr_t)ji->base;
+            d->row_stride = ji->row_stride;
+            d->img_stride = ji->img_stride;
+            d->width = ji->width;
+            d->height = ji->height ? ji->height : 1;
+            d->depth = ji->depth ? ji->depth : 1;
+            d->format = lp_lgpu_desc_format(st->format);
+            d->target = (uint8_t)st->target;
+            d->tiling = 0;
+            d->levels = 1;
+            ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+            struct lp_jit_texture *dyn =
+               &ctx->img_entry_dyn[ctx->nr_img_entries];
+            memset(dyn, 0, sizeof(*dyn));
+            dyn->base = ji->base;
+            dyn->width = ji->width;
+            dyn->height = ji->height;
+            dyn->depth = ji->depth;
+            dyn->row_stride[0] = ji->row_stride;
+            dyn->img_stride[0] = ji->img_stride;
+            dyn->first_level = 0;
+            dyn->last_level = 0;
+            params[first_handle_qw + s] =
+               (uint64_t)ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
+            ctx->nr_img_entries++;
+            continue;
+         }
+         const struct lp_jit_texture *jt =
+            &funcs->state.dynamic_state;
+         /* dynamic_state.base is NULL by construction for
+          * bindless handles; the texel base is the descriptor's
+          * own bindless base (see img_entry_dyn). */
+         const void *tex_base = desc->texture.base;
+         if (!tex_base) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                               "bindless texture base\n", s);
+            return false;
+         }
+         unsigned first = jt->first_level;
+         unsigned last = jt->last_level;
+         if (last >= PIPE_MAX_TEXTURE_LEVELS)
+            last = PIPE_MAX_TEXTURE_LEVELS - 1;
+         if (first > last)
+            continue;
+         const unsigned levels = last - first + 1;
+         const enum pipe_texture_target target = st->target;
+         const unsigned img_entry_of = ctx->nr_img_entries;
+         for (unsigned l = first; l <= last; l++) {
+            struct lp_lgpu_img_desc *d = (struct lp_lgpu_img_desc *)
+               (img_table + ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
+            d->base_va = (uint64_t)(uintptr_t)
+               ((const uint8_t *)tex_base + jt->mip_offsets[l]);
+            d->row_stride = jt->row_stride[l];
+            d->img_stride = jt->img_stride[l];
+            d->width = jt->width >> l ? jt->width >> l : 1;
+            d->height = jt->height >> l ? jt->height >> l : 1;
+            d->depth = target == PIPE_TEXTURE_3D
+                          ? (jt->depth >> l ? jt->depth >> l : 1)
+                          : jt->depth;
+            d->format = lp_lgpu_desc_format(st->format);
+            d->target = (uint8_t)target;
+            d->tiling = 0;
+            d->levels = (uint8_t)levels;
+            ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+            ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
+            ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
+            ctx->nr_img_entries++;
+         }
+         params[first_handle_qw + s] =
+            (uint64_t)img_entry_of * LGPU_IMG_DESC_SIZE;
+      } else {
+         if (!cbuf_base) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                               "constants[%u] base\n",
+                       s, slot->cbuf_idx);
+            return false;
+         }
+         const struct lp_sampler_descriptor *sdesc =
+            (const struct lp_sampler_descriptor *)(cbuf_base +
+                                                   slot->offset);
+         if (!samp_matrix) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: sampler "
+                               "slot before any image slot (no "
+                               "sampler matrix)\n", s);
+            return false;
+         }
+         if (sdesc->sampler_index >= samp_matrix->sampler_count) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: "
+                               "sampler_index %u >= matrix count "
+                               "%u\n", s, sdesc->sampler_index,
+                       samp_matrix->sampler_count);
+            return false;
+         }
+         const struct lp_static_sampler_state *ss =
+            &samp_matrix->samplers[sdesc->sampler_index];
+         const unsigned e = ctx->nr_samp_entries;
+         struct lp_lgpu_samp_desc *sd = (struct lp_lgpu_samp_desc *)
+            (samp_table + e * LGPU_SAMP_DESC_SIZE);
+         sd->wrap_s = (uint8_t)ss->wrap_s;
+         sd->wrap_t = (uint8_t)ss->wrap_t;
+         sd->wrap_r = (uint8_t)ss->wrap_r;
+         sd->min_filter = (uint8_t)ss->min_img_filter;
+         sd->mag_filter = (uint8_t)ss->mag_img_filter;
+         sd->mip_filter = (uint8_t)ss->min_mip_filter;
+         sd->compare_func =
+            ss->compare_mode ? (uint8_t)(ss->compare_func + 1) : 0;
+         sd->max_aniso = (uint8_t)ss->aniso;
+         sd->lod_bias = sdesc->jit.lod_bias;
+         const float min_lod16 = sdesc->jit.min_lod * 16.0f;
+         const float max_lod16 = sdesc->jit.max_lod * 16.0f;
+         sd->min_lod_x16 = (uint8_t)(min_lod16 < 0 ? 0 :
+                                     min_lod16 > 255 ? 255 : min_lod16);
+         sd->max_lod_x16 = (uint8_t)(max_lod16 < 0 ? 0 :
+                                     max_lod16 > 255 ? 255 : max_lod16);
+         sd->border_color_idx = 0;
+         ctx->samp_entry_static[e] = *ss;
+         ctx->samp_entry_jit[e] = sdesc->jit;
+         ctx->nr_samp_entries++;
+         params[first_handle_qw + s] =
+            (uint64_t)e * LGPU_SAMP_DESC_SIZE;
+      }
+   }
+   params[table_base_qw + LGPU_PARAM_IMG_TABLE_BASE_QW] =
+      (uint64_t)(uintptr_t)img_table;
+   params[table_base_qw + LGPU_PARAM_IMG_TABLE_BYTES_QW] =
+      (uint64_t)ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
+   params[table_base_qw + LGPU_PARAM_SAMP_TABLE_BASE_QW] =
+      (uint64_t)(uintptr_t)samp_table;
+   params[table_base_qw + LGPU_PARAM_SAMP_TABLE_BYTES_QW] =
+      (uint64_t)ctx->nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+   if (lp_lgpu_debug_enabled()) {
+      static bool tex_once;
+      if (!tex_once) {
+         tex_once = true;
+         fprintf(stderr, "lp_lgpu: tex tables: %u img entries, "
+                         "%u samp entries\n",
+                 ctx->nr_img_entries, ctx->nr_samp_entries);
+      }
+   }
+   return true;
 }

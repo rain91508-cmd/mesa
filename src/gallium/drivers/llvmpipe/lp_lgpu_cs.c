@@ -10,6 +10,12 @@
  *     qwords [0,32) hold the SSBO base VAs by binding and qwords
  *     [32,48) the constant-buffer base VAs by binding, published
  *     verbatim from lp_jit_resources (identity VA = host pointer);
+ *     qwords [48,84) are the handle area appended by the 2026-12-07
+ *     section 9 amendment — resident descriptor tables at [48,52)
+ *     and tex-slot handles at [52,84) — published by the builder
+ *     shared with the FS shim (lp_lgpu_tex_build_tables) whenever
+ *     the program uses textures, with lp_lgpu_tex_op as the warps'
+ *     tex callback;
  *   - a1 = the workgroup's linear ID within the grid;
  *   - sp = per-lane stack top (thread-local stacks, as in the FS
  *     shim);
@@ -53,6 +59,7 @@
 #include "lp_lgpu.h"
 #include "lp_lgpu_interp.h"
 #include "lp_lgpu_nir.h"
+#include "lp_lgpu_tex.h"
 #include "lgpu_enc.h"
 
 /* Per-lane stack for translated code (spills / demoted SSA slots). */
@@ -119,7 +126,7 @@ lp_lgpu_cs_csr_read(void *opaque, unsigned lane, uint32_t csr,
    return true;
 }
 
-void
+bool
 lp_lgpu_cs_func(const void *prog_,
                 const struct lp_jit_cs_context *context,
                 const struct lp_jit_resources *resources,
@@ -146,6 +153,39 @@ lp_lgpu_cs_func(const void *prog_,
       params[LGPU_PARAM_CS_CONST_BASE_QW + i] =
          (uint64_t)(uintptr_t)resources->constants[i].u;
 
+   /* Handle area (section 9 amendment, 2026-12-07): when the
+    * program uses textures, publish the resident tables + handles
+    * at qwords [48,84) with the FS shim's builder, shared through
+    * lp_lgpu_tex.c — one builder, both stages. */
+   uint8_t *img_table = NULL;
+   uint8_t *samp_table = NULL;
+   struct lp_lgpu_tex_ctx tex_ctx;
+   memset(&tex_ctx, 0, sizeof(tex_ctx));
+   if (prog->uses_textures) {
+      img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
+      samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
+      if (!img_table || !samp_table ||
+          !lp_lgpu_tex_build_tables(prog, resources,
+                                     LGPU_PARAM_CS_IMG_TABLE_BASE_QW,
+                                     LGPU_PARAM_CS_FIRST_HANDLE_QW,
+                                     params, &tex_ctx,
+                                     img_table, samp_table)) {
+         fprintf(stderr, "lp_lgpu: CS tex table build failed\n");
+         /* Refuse the launch: the caller runs this workgroup
+          * through the native JIT function instead. The publish
+          * decline is accounted once per program (the refusal is
+          * a property of the program's slots, not of the launch). */
+         if (!prog->publish_declined_reported) {
+            ((struct lp_lgpu_program *)prog)->publish_declined_reported =
+               true;
+            lp_lgpu_acct_declined("CS", "publish");
+         }
+         free(img_table);
+         free(samp_table);
+         return false;
+      }
+   }
+
    const uint32_t n_inv = bx * by * bz;
    const uint32_t n_warps =
       (n_inv + LP_LGPU_WARP_WIDTH - 1) / LP_LGPU_WARP_WIDTH;
@@ -156,7 +196,7 @@ lp_lgpu_cs_func(const void *prog_,
    uint8_t *slm_buf = calloc(1, LP_LGPU_CS_SLM_SIZE);
    if (!slm_buf) {
       fprintf(stderr, "lp_lgpu: CS shim SLM alloc failed\n");
-      return;
+      return false;
    }
 
    struct lp_lgpu_warp_state *warps = calloc(n_warps, sizeof(*warps));
@@ -176,7 +216,7 @@ lp_lgpu_cs_func(const void *prog_,
       free(csrs);
       free(arrivals);
       free(stacks);
-      return;
+      return false;
    }
 
    for (uint32_t wi = 0; wi < n_warps; wi++) {
@@ -221,6 +261,16 @@ lp_lgpu_cs_func(const void *prog_,
       w->csr_opaque = c;
       w->atomic_op = lp_lgpu_host_atomic;
       w->atomic_opaque = NULL;
+      if (prog->uses_textures) {
+         w->tex_op = lp_lgpu_tex_op;
+         w->tex_opaque = &tex_ctx;
+         w->tex_img_table = img_table;
+         w->tex_img_table_bytes =
+            tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
+         w->tex_samp_table = samp_table;
+         w->tex_samp_table_bytes =
+            tex_ctx.nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+      }
 
       for (uint32_t l = 0; l < lanes; l++) {
          const uint32_t idx = first + l;
@@ -289,4 +339,7 @@ lp_lgpu_cs_func(const void *prog_,
    free(arrivals);
    free(stacks);
    free(slm_buf);
+   free(img_table);
+   free(samp_table);
+   return true;
 }

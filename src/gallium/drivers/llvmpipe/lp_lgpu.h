@@ -76,8 +76,12 @@ bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
 /* Compute side (lp_lgpu_cs.c, S4). Called from cs_exec_fn instead
  * of the variant's JIT function when the variant carries a
  * translated program; the argument list mirrors lp_jit_cs_func
- * with the program prepended. */
-void lp_lgpu_cs_func(const void *prog,
+ * with the program prepended. Returns false when the launch is
+ * refused (the program's tex tables cannot be published for these
+ * resources, or the shim could not allocate its state): the
+ * caller then runs the workgroup through the native JIT
+ * function. */
+bool lp_lgpu_cs_func(const void *prog,
                      const struct lp_jit_cs_context *context,
                      const struct lp_jit_resources *resources,
                      uint32_t x, uint32_t y, uint32_t z,

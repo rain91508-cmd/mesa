@@ -1736,16 +1736,19 @@ cs_exec_fn(void *init_data, int iter_idx, struct lp_cs_local_mem *lmem)
       thread_data.payload = (char *)thread_data.payload + payload_offset;
    }
    if (variant->lgpu_prog) {
-      lp_lgpu_cs_func(variant->lgpu_prog,
-                      &job_info->current->jit_context,
-                      &job_info->current->jit_resources,
-                      job_info->block_size[0], job_info->block_size[1], job_info->block_size[2],
-                      grid_x, grid_y, grid_z,
-                      job_info->grid_size[0], job_info->grid_size[1], job_info->grid_size[2],
-                      job_info->work_dim, job_info->draw_id,
-                      io_ptr,
-                      &thread_data);
-      return;
+      if (lp_lgpu_cs_func(variant->lgpu_prog,
+                          &job_info->current->jit_context,
+                          &job_info->current->jit_resources,
+                          job_info->block_size[0], job_info->block_size[1], job_info->block_size[2],
+                          grid_x, grid_y, grid_z,
+                          job_info->grid_size[0], job_info->grid_size[1], job_info->grid_size[2],
+                          job_info->work_dim, job_info->draw_id,
+                          io_ptr,
+                          &thread_data))
+         return;
+      /* The LGPU shim refused this launch (its tex tables cannot
+       * be published for these resources): fall through to the
+       * native JIT function for this workgroup. */
    }
    variant->jit_function(&job_info->current->jit_context,
                          &job_info->current->jit_resources,

@@ -3,13 +3,37 @@
  *
  * JIT-compiles small wrapper functions around gallivm's classic
  * resources-path sampling codegen (lp_build_sample_soa_code) so the
- * scalar Xlgpu interpreter's FS shim can sample textures through
+ * scalar Xlgpu interpreter's shims can sample textures through
  * exactly the code the native llvmpipe JIT uses, driven by the
  * per-draw lp_jit_resources and the variant's static states.
+ *
+ * The resident-table machinery also lives here (shared by the FS
+ * and CS shims): lp_lgpu_tex_build_tables() resolves a translated
+ * program's bindless tex slots against one launch's
+ * lp_jit_resources, builds the LGPU resident descriptor tables and
+ * publishes the table bases and per-slot handles into the launch's
+ * param block at the caller's (stage-dependent) qwords, and
+ * lp_lgpu_tex_op() is the interpreter tex callback both shims
+ * install. The FS handle area (qwords 0..3 / 4..35) and the CS
+ * handle area appended by the 2026-12-07 section 9 amendment
+ * (qwords 48..51 / 52..83) have identical shape; only the bases
+ * differ.
  */
 
 #ifndef LP_LGPU_TEX_H
 #define LP_LGPU_TEX_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "pipe/p_defines.h"
+
+#include "lp_jit.h"
+#include "lp_texture_handle.h"
+
+#include "lgpu_enc.h"
+#include "lp_lgpu_interp.h"
+#include "lp_lgpu_nir.h"
 
 struct lp_jit_resources;
 struct lp_static_sampler_state;
@@ -37,5 +61,67 @@ lp_lgpu_tex_get_fn(const struct lp_static_texture_state *tex_state,
                    unsigned tex_unit, unsigned samp_unit);
 
 unsigned lp_lgpu_tex_vector_length(void);
+
+/* ------------------------------------------------------------------ */
+/* Resident descriptor tables (S3; shared FS/CS since the section 9  */
+/* CS handle-area amendment, 2026-12-07).                            */
+/* ------------------------------------------------------------------ */
+
+/* Per LGPU image entry: the lp_texture_functions of the bindless
+ * descriptor the slot resolved to (its state holds the complete
+ * classic texture state). Per LGPU sampler entry: the static
+ * sampler state (from the screen's sampler matrix) and the dynamic
+ * lp_jit_sampler (from the bindless sampler descriptor), both
+ * copied. One image entry per mip level of a slot's texture. */
+#define LP_LGPU_MAX_IMG_ENTRIES \
+   (LP_LGPU_MAX_TEX_SLOTS * PIPE_MAX_TEXTURE_LEVELS)
+#define LP_LGPU_MAX_SAMP_ENTRIES LP_LGPU_MAX_TEX_SLOTS
+
+#define LP_LGPU_TEX_IMG_TABLE_BYTES \
+   (LP_LGPU_MAX_IMG_ENTRIES * LGPU_IMG_DESC_SIZE)
+#define LP_LGPU_TEX_SAMP_TABLE_BYTES \
+   (LP_LGPU_MAX_SAMP_ENTRIES * LGPU_SAMP_DESC_SIZE)
+
+struct lp_lgpu_tex_ctx {
+   const struct lp_lgpu_program *prog;
+   unsigned nr_img_entries;
+   unsigned nr_samp_entries;
+   const struct lp_texture_functions *
+      img_entry_funcs[LP_LGPU_MAX_IMG_ENTRIES];
+   /* Per-entry dynamic texture state: the descriptor's
+    * functions->state.dynamic_state with base patched in from the
+    * bindless descriptor itself (llvmpipe_create_texture_handle
+    * deliberately NULLs dynamic_state.base; the native JIT sample
+    * code loads LP_JIT_TEXTURE_BASE from the descriptor instead —
+    * lp_bld_jit_types.c). */
+   struct lp_jit_texture img_entry_dyn[LP_LGPU_MAX_IMG_ENTRIES];
+   struct lp_static_sampler_state
+      samp_entry_static[LP_LGPU_MAX_SAMP_ENTRIES];
+   struct lp_jit_sampler samp_entry_jit[LP_LGPU_MAX_SAMP_ENTRIES];
+};
+
+/* Resolve prog's tex slots against res (the launch's
+ * lp_jit_resources): build the resident tables into img_table /
+ * samp_table (LP_LGPU_TEX_IMG_TABLE_BYTES /
+ * LP_LGPU_TEX_SAMP_TABLE_BYTES bytes each, zeroed by the callee),
+ * fill ctx, and publish into the param block at params[]: the
+ * table base/size qwords at table_base_qw..+3 and each slot's
+ * handle at first_handle_qw + slot. Returns false on the defensive
+ * failures the FS shim has always treated as launch-fatal (a slot's
+ * constant buffer is unbound, a descriptor has no functions or no
+ * texel base, a sampler slot precedes any image slot, a sampler
+ * index is out of the matrix). */
+bool
+lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
+                         const struct lp_jit_resources *res,
+                         unsigned table_base_qw, unsigned first_handle_qw,
+                         uint64_t *params, struct lp_lgpu_tex_ctx *ctx,
+                         uint8_t *img_table, uint8_t *samp_table);
+
+/* The interpreter tex callback (tex.sample / .lod / .bias /
+ * .gather / .fetch / .load / .store / .size / .levels), installed
+ * by both shims with a struct lp_lgpu_tex_ctx as the opaque. */
+bool lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
+                    const struct lp_lgpu_tex_op *op);
 
 #endif
