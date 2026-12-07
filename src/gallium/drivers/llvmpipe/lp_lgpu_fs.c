@@ -84,6 +84,7 @@ struct lp_lgpu_fs_csr {
    uint32_t pix_y[LP_LGPU_WARP_WIDTH];
    uint32_t helper[LP_LGPU_WARP_WIDTH];
    uint32_t facing;
+   uint32_t view_index;
 };
 
 static bool
@@ -98,6 +99,7 @@ lp_lgpu_fs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_SAMPLEID:  *value = 0; return true;
    case LGPU_CSR_FACING:    *value = c->facing; return true;
    case LGPU_CSR_HELPER:    *value = c->helper[lane]; return true;
+   case LGPU_CSR_VIEWINDEX: *value = c->view_index; return true;
    case LGPU_CSR_WARPWIDTH: *value = LP_LGPU_WARP_WIDTH; return true;
    case LGPU_CSR_STAGE:     *value = 1; /* STAGE_FS */ return true;
    case LGPU_CSR_SLMSIZE:   *value = 0; return true;
@@ -355,6 +357,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
 
    struct lp_lgpu_fs_csr csr;
    csr.facing = facing;
+   csr.view_index = thread_data->raster_state.view_index;
    for (unsigned i = 0; i < 16; i++) {
       const unsigned dx = (i & 1) + ((i & 4) >> 1);
       const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);

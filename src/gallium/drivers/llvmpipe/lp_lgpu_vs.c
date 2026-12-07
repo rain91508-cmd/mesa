@@ -84,6 +84,8 @@ static _Thread_local struct lp_lgpu_vs_layout lp_lgpu_vs_layout;
 struct lp_lgpu_vs_csr {
    uint32_t vertex_id[LP_LGPU_WARP_WIDTH];
    uint32_t instance_id;
+   uint32_t base_instance;
+   uint32_t view_index;
 };
 
 static bool
@@ -94,6 +96,8 @@ lp_lgpu_vs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_LANEID:     *value = lane; return true;
    case LGPU_CSR_VERTEXID:   *value = c->vertex_id[lane]; return true;
    case LGPU_CSR_INSTANCEID: *value = c->instance_id; return true;
+   case LGPU_CSR_BASEINSTANCE: *value = c->base_instance; return true;
+   case LGPU_CSR_VIEWINDEX: *value = c->view_index; return true;
    case LGPU_CSR_WARPWIDTH:  *value = LP_LGPU_WARP_WIDTH; return true;
    case LGPU_CSR_STAGE:      *value = 0; /* STAGE_VS */ return true;
    case LGPU_CSR_SLMSIZE:    *value = 0; return true;
@@ -317,6 +321,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       memset(outs, 0, sizeof(outs));
       memset(&w, 0, sizeof(w));
       csr.instance_id = instance_id;
+      csr.base_instance = start_instance;
+      csr.view_index = view_id;
       for (unsigned i = 0; i < n; i++) {
          const unsigned vi = fetch_elts ? fetch_elts[base + i]
                                         : start + base + i;

@@ -2817,6 +2817,20 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
+   case nir_intrinsic_load_base_instance: {
+      LLVMValueRef v = LLVMBuildTrunc(x->bld,
+                                      emit_csrr(x, LGPU_CSR_BASEINSTANCE),
+                                      int_type(x, 32), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_view_index: {
+      LLVMValueRef v = LLVMBuildTrunc(x->bld,
+                                      emit_csrr(x, LGPU_CSR_VIEWINDEX),
+                                      int_type(x, 32), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
    case nir_intrinsic_demote: {
       /* Demote = become a helper invocation; the interpreter's
        * kill word is exactly that (side effects stop, data flow
