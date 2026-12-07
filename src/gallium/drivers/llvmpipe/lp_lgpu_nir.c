@@ -1989,12 +1989,22 @@ emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
  * image handle in t4; rs2 is unused by the iatom group (t5 = 0).
  * The old texel value comes back in fs8, like tex.load's group
  * result. The group registers are declared as clobbers so the
- * allocator keeps live values out of them, as in emit_tex. */
+ * allocator keeps live values out of them, as in emit_tex.
+ *
+ * The instruction word carries no width (ruling (a),
+ * 2026-12-07: the RMW width is the image descriptor's format,
+ * decided by the tex service at execution). Staging is not
+ * width-free: 64-bit operands move with fmv.d.x and the 64-bit
+ * old value returns with fmv.x.d, so the full pattern reaches
+ * f[base+4] / f[base+5] and comes back from f[base]; 32-bit
+ * operands keep the fmv.w.x staging (the service NaN-boxes its
+ * 32-bit result, which is what makes fmv.x.w's sign extension
+ * read it correctly). */
 static void
 emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
                 LLVMValueRef coord_bits[4], LLVMValueRef value_bits,
                 LLVMValueRef compare_bits, LLVMValueRef img_handle,
-                LLVMValueRef out_bits[1])
+                bool is64, LLVMValueRef out_bits[1])
 {
    const uint32_t word =
       ((((aux << 5) | LGPU_IATOM_FUNCT5) & 0x7F) << 25) |
@@ -2004,15 +2014,17 @@ emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
    char asm_text[512];
    snprintf(asm_text, sizeof(asm_text),
             "fmv.w.x fs8, $1\n\tfmv.w.x fs9, $2\n\tfmv.w.x fs10, $3\n\t"
-            "fmv.w.x fs11, $4\n\tfmv.w.x ft8, $5\n\tfmv.w.x ft9, $6\n\t"
+            "fmv.w.x fs11, $4\n\t%s ft8, $5\n\t%s ft9, $6\n\t"
             "fmv.w.x ft10, $7\n\tfmv.w.x ft11, $8\n\tmv t4, $9\n\t"
-            "mv t5, $10\n\t.word 0x%08x\n\tfmv.x.w $0, fs8",
-            word);
+            "mv t5, $10\n\t.word 0x%08x\n\t%s $0, fs8",
+            is64 ? "fmv.d.x" : "fmv.w.x", is64 ? "fmv.d.x" : "fmv.w.x",
+            word, is64 ? "fmv.x.d" : "fmv.x.w");
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32,
-                                i32, i32, i32, i64, i64 };
-   LLVMTypeRef asm_ty = LLVMFunctionType(i32, param_ty, 10, false);
+   LLVMTypeRef op_ty = is64 ? i64 : i32;
+   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, op_ty,
+                                op_ty, i32, i32, i64, i64 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(op_ty, param_ty, 10, false);
    const char *constraints =
       "=r,r,r,r,r,r,r,r,r,r,r,"
       "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
@@ -2225,11 +2237,12 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
  * descriptor axes exactly as for tex.store (the handle names the
  * level; there is no lod operand); the value operand rides in
  * f[base+4], the compare operand (swap forms) in f[base+5], and
- * the old texel value comes back as the def. Two named subsets:
- * the intrinsic's format must have a 32-bit first channel (the
- * atomic applies to the texel's first component and the iatom
- * group is a 32-bit form), and the value must be 32-bit -- the
- * int64-extension forms stay declined, by name. */
+ * the old texel value comes back as the def. The RMW width is
+ * the format's first channel -- 32 or 64 (ruling (a), 2026-12-07:
+ * width implied by the descriptor's format; the encoding carries
+ * no width) -- and the operand width must match it. Float forms
+ * exist only at 32 bits in the source language; a 64-bit float
+ * atomic declines by name. */
 static void
 xlate_bindless_image_atomic(struct lgpu_xlate *x,
                             nir_intrinsic_instr *instr, bool is_swap)
@@ -2285,19 +2298,27 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
          return;
       }
    }
-   if (instr->def.bit_size != 32 ||
-       nir_src_bit_size(instr->src[3]) != 32 ||
-       (is_swap && nir_src_bit_size(instr->src[4]) != 32)) {
-      xlate_fail(x, "image atomic 64-bit outside subset");
+   const unsigned value_width = instr->def.bit_size;
+   if ((value_width != 32 && value_width != 64) ||
+       nir_src_bit_size(instr->src[3]) != value_width ||
+       (is_swap && nir_src_bit_size(instr->src[4]) != value_width)) {
+      xlate_fail(x, "image atomic operand width outside subset");
+      return;
+   }
+   if (value_width == 64 &&
+       nir_alu_type_get_base_type(
+          nir_intrinsic_instr_dest_type(instr)) == nir_type_float) {
+      xlate_fail(x, "image atomic 64-bit float outside subset");
       return;
    }
    const struct util_format_description *fdesc =
       util_format_description(nir_intrinsic_format(instr));
-   if (!fdesc || fdesc->channel[0].size != 32 ||
+   if (!fdesc || fdesc->channel[0].size != value_width ||
        fdesc->channel[0].shift % 8 != 0) {
       xlate_fail(x, "image atomic format outside subset");
       return;
    }
+   const bool is64 = value_width == 64;
    nir_def *coord_def = instr->src[1].ssa;
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
    const bool array = nir_intrinsic_image_array(instr);
@@ -2365,7 +2386,7 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
    LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
    LLVMValueRef out_bits[1];
    emit_tex_atomic(x, funct3, aux, coord_bits, value_bits, compare_bits,
-                   img_handle, out_bits);
+                   img_handle, is64, out_bits);
    const bool is_float =
       nir_alu_type_get_base_type(
          nir_intrinsic_instr_dest_type(instr)) == nir_type_float;

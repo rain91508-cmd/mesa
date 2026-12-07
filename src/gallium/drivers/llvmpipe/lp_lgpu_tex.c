@@ -528,6 +528,118 @@ lp_lgpu_iatom_rmw(uint32_t *word, unsigned funct3, unsigned aux,
    return 0; /* unreachable: the caller validated the form */
 }
 
+/* The 64-bit forms (ruling (a), 2026-12-07): the same indivisible
+ * discipline on the 64-bit texel word -- __atomic fetch-ops where
+ * they exist, a compare-exchange loop for the computed forms, a
+ * single CAS for compare-exchange. Integer forms only: the float
+ * aux forms have no 64-bit counterpart in the source language
+ * (the translator declines them by name); one arriving here is a
+ * fault, reported by the false return. */
+typedef uint64_t (*lp_lgpu_iatom_form64_fn)(uint64_t old,
+                                            uint64_t operand);
+
+static uint64_t
+lp_lgpu_iatom_cas_loop64(uint64_t *word, lp_lgpu_iatom_form64_fn form,
+                         uint64_t operand)
+{
+   uint64_t old = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+   for (;;) {
+      uint64_t expected = old;
+      if (__atomic_compare_exchange_n(word, &expected,
+                                      form(old, operand), false,
+                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+         return old;
+      old = expected;
+   }
+}
+
+static uint64_t lp_lgpu_form_imin64(uint64_t o, uint64_t v)
+{ return (int64_t)o < (int64_t)v ? o : v; }
+static uint64_t lp_lgpu_form_umin64(uint64_t o, uint64_t v)
+{ return o < v ? o : v; }
+static uint64_t lp_lgpu_form_imax64(uint64_t o, uint64_t v)
+{ return (int64_t)o > (int64_t)v ? o : v; }
+static uint64_t lp_lgpu_form_umax64(uint64_t o, uint64_t v)
+{ return o > v ? o : v; }
+static uint64_t lp_lgpu_form_inc_wrap64(uint64_t o, uint64_t v)
+{ return o == v ? 0 : o + 1; }
+static uint64_t lp_lgpu_form_dec_wrap64(uint64_t o, uint64_t v)
+{ return o == 0 ? v : o - 1; }
+
+static bool
+lp_lgpu_iatom_rmw64(uint64_t *word, unsigned funct3, unsigned aux,
+                    uint64_t value, uint64_t compare, uint64_t *out)
+{
+   switch (funct3) {
+   case LGPU_IATOM_F3_ADD:
+      switch (aux) {
+      case LGPU_IATOM_AUX_ADD_IADD:
+         *out = __atomic_fetch_add(word, value, __ATOMIC_SEQ_CST);
+         return true;
+      case LGPU_IATOM_AUX_ADD_INC_WRAP:
+         *out = lp_lgpu_iatom_cas_loop64(word, lp_lgpu_form_inc_wrap64,
+                                         value);
+         return true;
+      case LGPU_IATOM_AUX_ADD_DEC_WRAP:
+         *out = lp_lgpu_iatom_cas_loop64(word, lp_lgpu_form_dec_wrap64,
+                                         value);
+         return true;
+      }
+      return false; /* FADD: no 64-bit float form */
+   case LGPU_IATOM_F3_SUB:
+      *out = __atomic_fetch_sub(word, value, __ATOMIC_SEQ_CST);
+      return true;
+   case LGPU_IATOM_F3_MIN:
+      if (aux == LGPU_IATOM_AUX_MIN_IMIN) {
+         *out = lp_lgpu_iatom_cas_loop64(word, lp_lgpu_form_imin64,
+                                         value);
+         return true;
+      }
+      if (aux == LGPU_IATOM_AUX_MIN_UMIN) {
+         *out = lp_lgpu_iatom_cas_loop64(word, lp_lgpu_form_umin64,
+                                         value);
+         return true;
+      }
+      return false; /* FMIN: no 64-bit float form */
+   case LGPU_IATOM_F3_MAX:
+      if (aux == LGPU_IATOM_AUX_MAX_IMAX) {
+         *out = lp_lgpu_iatom_cas_loop64(word, lp_lgpu_form_imax64,
+                                         value);
+         return true;
+      }
+      if (aux == LGPU_IATOM_AUX_MAX_UMAX) {
+         *out = lp_lgpu_iatom_cas_loop64(word, lp_lgpu_form_umax64,
+                                         value);
+         return true;
+      }
+      return false; /* FMAX: no 64-bit float form */
+   case LGPU_IATOM_F3_AND:
+      *out = __atomic_fetch_and(word, value, __ATOMIC_SEQ_CST);
+      return true;
+   case LGPU_IATOM_F3_OR:
+      *out = __atomic_fetch_or(word, value, __ATOMIC_SEQ_CST);
+      return true;
+   case LGPU_IATOM_F3_XOR:
+      *out = __atomic_fetch_xor(word, value, __ATOMIC_SEQ_CST);
+      return true;
+   case LGPU_IATOM_F3_XCHG: {
+      if (aux == LGPU_IATOM_AUX_XCHG_XCHG) {
+         *out = __atomic_exchange_n(word, value, __ATOMIC_SEQ_CST);
+         return true;
+      }
+      if (aux == LGPU_IATOM_AUX_XCHG_CMPXCHG) {
+         uint64_t expected = compare;
+         __atomic_compare_exchange_n(word, &expected, value, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+         *out = expected;
+         return true;
+      }
+      return false; /* FCMPXCHG: no 64-bit float form */
+   }
+   }
+   return false; /* unreachable: the caller validated the form */
+}
+
 /* iatom group: image atomic RMW, executed here in the tex service.
  * The RMW must be genuinely indivisible: llvmpipe runs a launch's
  * warps concurrently on its thread pool and the native JIT path
@@ -542,15 +654,21 @@ lp_lgpu_iatom_rmw(uint32_t *word, unsigned funct3, unsigned aux,
  * coords are the descriptor axes in f[base..base+2], the value
  * operand is in f[base+4] and the compare operand in f[base+5];
  * out-of-range lanes drop the RMW and read back 0. The atomic
- * applies to the FIRST component of the texel; the translator
- * gates the format to a 32-bit first channel, so anything else
- * here is a fault, as for a bad handle. Side effects are gated
- * like a store's (dead and exited lanes never write); a dead
- * lane's result is 0 -- data flow continues for dead lanes, but a
- * helper lane's atomic result is unobservable by construction.
- * The old value is written to f[base] NaN-boxed, like tex.load's
- * group result (constructed directly from the bits: the value is
- * not a float and must not round-trip through one). */
+ * applies to the FIRST component of the texel. The RMW width is
+ * the descriptor format's first channel -- 32 or 64 bits (ruling
+ * (a), 2026-12-07: width implied by the descriptor's format; the
+ * encoding carries no width); the translator gates the operand
+ * width to match, so anything else here is a fault, as for a bad
+ * handle. Side effects are gated like a store's (dead and exited
+ * lanes never write); a dead lane's result is 0 -- data flow
+ * continues for dead lanes, but a helper lane's atomic result is
+ * unobservable by construction. The 32-bit old value is written
+ * to f[base] NaN-boxed, like tex.load's group result
+ * (constructed directly from the bits: the value is not a float
+ * and must not round-trip through one); the 64-bit old value is
+ * the full register pattern and is written raw. A writer lane
+ * whose coords are out of range drops the RMW and reads back 0
+ * in its width's form; a dead lane keeps the NaN-boxed 0. */
 static bool
 lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
                   struct lp_lgpu_warp_state *w,
@@ -594,7 +712,8 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
    for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
       if (!(part & (1u << l)))
          continue;
-      uint32_t old = 0;
+      uint64_t old_bits = 0;
+      bool old_is64 = false;
       if (writers & (1u << l)) {
          const uint64_t img_h = w->x[l][op->rs1];
          if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
@@ -610,6 +729,15 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
             return false;
          const struct lp_lgpu_img_desc *desc =
             (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h);
+         const enum pipe_format format =
+            funcs->state.static_state.format;
+         const struct util_format_description *fdesc =
+            util_format_description(format);
+         if ((fdesc->channel[0].size != 32 &&
+              fdesc->channel[0].size != 64) ||
+             fdesc->channel[0].shift % 8 != 0)
+            return false;
+         old_is64 = fdesc->channel[0].size == 64;
          const int32_t cx = (int32_t)(uint32_t)w->f[l][base + 0];
          const int32_t cy = (int32_t)(uint32_t)w->f[l][base + 1];
          const int32_t cz = (int32_t)(uint32_t)w->f[l][base + 2];
@@ -617,26 +745,30 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
              (uint32_t)cx < desc->width &&
              (uint32_t)cy < desc->height &&
              (uint32_t)cz < desc->depth) {
-            const enum pipe_format format =
-               funcs->state.static_state.format;
-            const struct util_format_description *fdesc =
-               util_format_description(format);
-            if (fdesc->channel[0].size != 32 ||
-                fdesc->channel[0].shift % 8 != 0)
-               return false;
-            uint32_t *word = (uint32_t *)(void *)(
-               (uint8_t *)(uintptr_t)desc->base_va +
+            uint8_t *texel = (uint8_t *)(uintptr_t)desc->base_va +
                (size_t)cz * desc->img_stride +
                (size_t)cy * desc->row_stride +
                (size_t)cx * util_format_get_blocksize(format) +
-               fdesc->channel[0].shift / 8);
-            const uint32_t value = (uint32_t)w->f[l][base + 4];
-            const uint32_t compare = (uint32_t)w->f[l][base + 5];
-            old = lp_lgpu_iatom_rmw(word, op->funct3, op->aux,
-                                    value, compare);
+               fdesc->channel[0].shift / 8;
+            if (old_is64) {
+               uint64_t old64;
+               if (!lp_lgpu_iatom_rmw64((uint64_t *)(void *)texel,
+                                        op->funct3, op->aux,
+                                        w->f[l][base + 4],
+                                        w->f[l][base + 5], &old64))
+                  return false;
+               old_bits = old64;
+            } else {
+               old_bits = lp_lgpu_iatom_rmw(
+                  (uint32_t *)(void *)texel, op->funct3, op->aux,
+                  (uint32_t)w->f[l][base + 4],
+                  (uint32_t)w->f[l][base + 5]);
+            }
          }
       }
-      w->f[l][base] = 0xFFFFFFFF00000000ull | old;
+      w->f[l][base] = old_is64 ? old_bits
+                               : (0xFFFFFFFF00000000ull |
+                                  (uint32_t)old_bits);
    }
    return true;
 }
