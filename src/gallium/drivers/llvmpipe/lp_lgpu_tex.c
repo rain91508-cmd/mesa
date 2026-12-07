@@ -1208,7 +1208,30 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
          const unsigned levels = last - first + 1;
          const enum pipe_texture_target target = st->target;
          const unsigned img_entry_of = ctx->nr_img_entries;
-         for (unsigned l = first; l <= last; l++) {
+         if (st->level_zero_only && jt->last_level >= 2) {
+            /* MS texture: llvmpipe encodes nr_samples in the dynamic
+             * state's last_level (lp_jit_texture_from_pipe); the
+             * resource has exactly one level. Publish a single
+             * level-0 entry (levels = 1); the dyn-state copy keeps
+             * the MS encoding the fetch service reads. */
+            struct lp_lgpu_img_desc *d = (struct lp_lgpu_img_desc *)
+               (img_table + ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
+            d->base_va = (uint64_t)(uintptr_t)
+               ((const uint8_t *)tex_base + jt->mip_offsets[0]);
+            d->row_stride = jt->row_stride[0];
+            d->img_stride = jt->img_stride[0];
+            d->width = jt->width ? jt->width : 1;
+            d->height = jt->height ? jt->height : 1;
+            d->depth = jt->depth;
+            d->format = lp_lgpu_desc_format(st->format);
+            d->target = (uint8_t)target;
+            d->tiling = 0;
+            d->levels = 1;
+            ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+            ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
+            ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
+            ctx->nr_img_entries++;
+         } else for (unsigned l = first; l <= last; l++) {
             struct lp_lgpu_img_desc *d = (struct lp_lgpu_img_desc *)
                (img_table + ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
             d->base_va = (uint64_t)(uintptr_t)

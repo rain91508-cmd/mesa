@@ -543,6 +543,52 @@ emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 
 static LLVMValueRef param_handle(struct lgpu_xlate *x, unsigned qword);
 
+/* Tex size/levels (S3): the x-register-result form of the tex group
+ * (pinned: tex.size / tex.levels, funct3 = LGPU_TEX_F3_SIZE). Stage
+ * the image handle in x29 (t4) and the integer lod in x28 (t3), emit
+ * the word with rd = x31 (t6), and move the result out: for
+ * tex.size the packed qword (width | height<<16 | depth<<32 |
+ * levels<<48), for tex.levels the level count. The interpreter
+ * forwards rs1/rs2/rd to the tex callback's SIZE arm unchanged. */
+static LLVMValueRef
+emit_tex_size(struct lgpu_xlate *x, unsigned aux, LLVMValueRef lod_val,
+              LLVMValueRef img_handle)
+{
+   const uint32_t word =
+      ((((aux << 5) | LGPU_TEX_FUNCT5) & 0x7F) << 25) |
+      (28 << 20) /* rs2 = t3 (x28): the lod register */ |
+      (29 << 15) /* rs1 = t4 (x29) */ |
+      ((LGPU_TEX_F3_SIZE & 0x7) << 12) |
+      (31 << 7) /* rd = t6 (x31) */ |
+      LGPU_OP_CUSTOM1;
+   char asm_text[256];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t4, $1\n\tmv t3, $2\n\t.word 0x%08x\n\tmv $0, t6",
+            word);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef param_ty[2] = { i64, i64 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(i64, param_ty, 2, false);
+   const char *constraints = "=r,r,r,~{x28},~{x29},~{x31},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[2] = { img_handle, lod_val };
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
+}
+
+/* One 16-bit field of the packed tex.size result. */
+static LLVMValueRef
+tex_size_comp(struct lgpu_xlate *x, LLVMValueRef packed, unsigned c)
+{
+   LLVMValueRef v = LLVMBuildLShr(
+      x->bld, packed,
+      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 16 * c, false), "");
+   v = LLVMBuildTrunc(x->bld, v, int_type(x, 32), "");
+   return LLVMBuildAnd(x->bld, v,
+                       LLVMConstInt(int_type(x, 32), 0xFFFF, false), "");
+}
+
 /* ------------------------------------------------------------------ */
 /* Ray queries (M5, E-M5-1). rq_initialize records its operands    */
 /* (traced like tex handles); the first rq_proceed of a query      */
@@ -1077,12 +1123,91 @@ handle_base_qw(struct lgpu_xlate *x)
                                           : LGPU_PARAM_FIRST_HANDLE_QW;
 }
 
+/* nir_texop_txs / nir_texop_query_levels -> tex.size / tex.levels.
+ * The packed result's depth field is the descriptor's depth: for
+ * array textures that is the layer count, except cube arrays, whose
+ * depth counts faces (6 per array slice) and is divided back here --
+ * the same convention the native size query applies. */
+static void
+xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
+{
+   const bool levels_only = t->op == nir_texop_query_levels;
+   if (t->def.bit_size != 32 || t->def.num_components > 4) {
+      xlate_fail(x, "tex size dest outside subset");
+      return;
+   }
+   nir_src *lod_src = NULL;
+   nir_def *img_def = NULL;
+   for (unsigned i = 0; i < t->num_srcs; i++) {
+      switch (t->src[i].src_type) {
+      case nir_tex_src_lod:
+         lod_src = &t->src[i].src;
+         break;
+      case nir_tex_src_texture_handle:
+         img_def = t->src[i].src.ssa;
+         break;
+      case nir_tex_src_sampler_handle:
+         break; /* the query does not consume the sampler */
+      default:
+         xlate_fail(x, "tex size src outside subset");
+         return;
+      }
+   }
+   if (!img_def || img_def->index >= LGPU_MAX_DEFS ||
+       x->handle_slot_img[img_def->index] < 0) {
+      xlate_fail(x, "tex size without a traced image handle slot");
+      return;
+   }
+   LLVMValueRef lod64 =
+      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+   if (!levels_only) {
+      if (!lod_src) {
+         xlate_fail(x, "tex size lod src missing");
+         return;
+      }
+      LLVMValueRef v = def_comp_as(x, lod_src->ssa, 0, false);
+      if (!v) {
+         xlate_fail(x, "tex size lod source missing");
+         return;
+      }
+      lod64 = LLVMBuildZExt(x->bld, v,
+                            LLVMInt64TypeInContext(x->ctx), "");
+   }
+   LLVMValueRef img_handle =
+      param_handle(x, handle_base_qw(x) +
+                          x->handle_slot_img[img_def->index]);
+   LLVMValueRef packed =
+      emit_tex_size(x, levels_only ? LGPU_TEX_AUX_LEVELS
+                                   : LGPU_TEX_AUX_SIZE,
+                    lod64, img_handle);
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   if (levels_only) {
+      comps[0] = LLVMBuildTrunc(x->bld, packed, int_type(x, 32), "");
+   } else {
+      for (unsigned c = 0; c < t->def.num_components; c++) {
+         LLVMValueRef v = tex_size_comp(x, packed, c);
+         if (c == 2 && t->is_array &&
+             t->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+            v = LLVMBuildUDiv(x->bld, v,
+                              LLVMConstInt(int_type(x, 32), 6, false),
+                              "");
+         comps[c] = v;
+      }
+   }
+   def_set(x, &t->def, comps, t->def.num_components, false);
+   x->uses_textures = true;
+}
+
 static void
 xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
 {
    if (x->stage != MESA_SHADER_FRAGMENT &&
        x->stage != MESA_SHADER_COMPUTE) {
       xlate_fail(x, "tex outside FS/CS subset");
+      return;
+   }
+   if (t->op == nir_texop_txs || t->op == nir_texop_query_levels) {
+      xlate_tex_size(x, t);
       return;
    }
    unsigned funct3, aux = 0;
@@ -2239,6 +2364,86 @@ image_op_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
    return true;
 }
 
+/* Gates for the bindless image size family: like image_op_common,
+ * but a size query carries no sample index, so MS images are in
+ * scope (their resident entry is the single level-0 entry); subpass
+ * images stay gated with the framebuffer-fetch family. */
+static bool
+image_size_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+                  int *out_slot)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT &&
+       x->stage != MESA_SHADER_COMPUTE) {
+      xlate_fail(x, "image op outside FS/CS subset");
+      return false;
+   }
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
+   if (dim == GLSL_SAMPLER_DIM_SUBPASS ||
+       dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+      xlate_fail(x, "image size query on subpass image outside subset");
+      return false;
+   }
+   nir_def *hdef = instr->src[0].ssa;
+   if (!hdef || hdef->index >= LGPU_MAX_DEFS ||
+       x->handle_slot_img[hdef->index] < 0) {
+      xlate_fail(x, "image op without a traced image handle slot");
+      return false;
+   }
+   *out_slot = x->handle_slot_img[hdef->index];
+   return true;
+}
+
+/* bindless_image_size / bindless_image_levels -> tex.size /
+ * tex.levels against the image slot's resident entry (the packed
+ * result convention is xlate_tex_size's). */
+static void
+xlate_bindless_image_size(struct lgpu_xlate *x,
+                          nir_intrinsic_instr *instr)
+{
+   const bool levels_only =
+      instr->intrinsic == nir_intrinsic_bindless_image_levels;
+   int slot;
+   if (!image_size_common(x, instr, &slot))
+      return;
+   if (instr->def.bit_size != 32 || instr->def.num_components > 4) {
+      xlate_fail(x, "image size dest outside subset");
+      return;
+   }
+   LLVMValueRef lod64 =
+      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+   if (!levels_only) {
+      LLVMValueRef v = def_comp_as(x, instr->src[1].ssa, 0, false);
+      if (!v) {
+         xlate_fail(x, "image size lod source missing");
+         return;
+      }
+      lod64 = LLVMBuildZExt(x->bld, v,
+                            LLVMInt64TypeInContext(x->ctx), "");
+   }
+   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
+   LLVMValueRef packed =
+      emit_tex_size(x, levels_only ? LGPU_TEX_AUX_LEVELS
+                                   : LGPU_TEX_AUX_SIZE,
+                    lod64, img_handle);
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   if (levels_only) {
+      comps[0] = LLVMBuildTrunc(x->bld, packed, int_type(x, 32), "");
+   } else {
+      const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
+      for (unsigned c = 0; c < instr->def.num_components; c++) {
+         LLVMValueRef v = tex_size_comp(x, packed, c);
+         if (c == 2 && nir_intrinsic_image_array(instr) &&
+             dim == GLSL_SAMPLER_DIM_CUBE)
+            v = LLVMBuildUDiv(x->bld, v,
+                              LLVMConstInt(int_type(x, 32), 6, false),
+                              "");
+         comps[c] = v;
+      }
+   }
+   def_set(x, &instr->def, comps, instr->def.num_components, false);
+   x->uses_textures = true;
+}
+
 /* bindless_image_load -> tex.load, riding the callback's fetch
  * path: integer coords in the gallivm layout (as for tex.fetch,
  * including the 1D-array layer remap), the lod staged in
@@ -3328,7 +3533,8 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_bindless_image_atomic(x, instr, true);
       break;
    case nir_intrinsic_bindless_image_size:
-      xlate_fail(x, "image size query outside subset");
+   case nir_intrinsic_bindless_image_levels:
+      xlate_bindless_image_size(x, instr);
       break;
    default:
       if (lp_lgpu_debug_enabled())
