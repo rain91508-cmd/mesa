@@ -1185,7 +1185,15 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
       comps[0] = LLVMBuildTrunc(x->bld, packed, int_type(x, 32), "");
    } else {
       for (unsigned c = 0; c < t->def.num_components; c++) {
-         LLVMValueRef v = tex_size_comp(x, packed, c);
+         /* A 1D array's def is (width, layers), and the JIT fills
+          * store the layer count in the depth field for every array
+          * target: component 1 reads field 2, not height. */
+         LLVMValueRef v = tex_size_comp(
+            x, packed,
+            c == 1 && t->is_array &&
+                   t->sampler_dim == GLSL_SAMPLER_DIM_1D
+               ? 2
+               : c);
          if (c == 2 && t->is_array &&
              t->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
             v = LLVMBuildUDiv(x->bld, v,
@@ -2419,8 +2427,13 @@ image_op_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       xlate_fail(x, "image op on subpass image outside subset");
       return false;
    }
-   if (dim == GLSL_SAMPLER_DIM_MS &&
-       instr->intrinsic != nir_intrinsic_bindless_image_load) {
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      /* Per-sample image ops are parked: the load/store execution
+       * addresses texels from the 32-byte descriptor, which carries
+       * no sample stride (llvmpipe keeps it in the JIT image state's
+       * sample_stride, unpublished), so a translated load would
+       * read sample 0's plane for every index.  txf_ms is the
+       * landed MS form; it rides the tex fetch path instead. */
       xlate_fail(x, "image op on MS image outside subset");
       return false;
    }
@@ -2501,7 +2514,14 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
    } else {
       const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
       for (unsigned c = 0; c < instr->def.num_components; c++) {
-         LLVMValueRef v = tex_size_comp(x, packed, c);
+         /* 1D array: (width, layers), layers in the depth field --
+          * see xlate_tex_size. */
+         LLVMValueRef v = tex_size_comp(
+            x, packed,
+            c == 1 && nir_intrinsic_image_array(instr) &&
+                   dim == GLSL_SAMPLER_DIM_1D
+               ? 2
+               : c);
          if (c == 2 && nir_intrinsic_image_array(instr) &&
              dim == GLSL_SAMPLER_DIM_CUBE)
             v = LLVMBuildUDiv(x->bld, v,
@@ -2551,25 +2571,10 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
       coord_bits[2] = coord_bits[1];
       coord_bits[1] = LLVMConstInt(int_type(x, 32), 0, false);
    }
-   const bool is_ms =
-      nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_MS;
-   if (is_ms) {
-      /* The sample index rides coord slot 3, as for txf_ms. */
-      LLVMValueRef v = def_comp_as(x, instr->src[2].ssa, 0, false);
-      if (!v) {
-         xlate_fail(x, "image load sample source missing");
-         return;
-      }
-      coord_bits[3] = v;
-   }
    LLVMValueRef lod_bits = def_comp_as(x, instr->src[3].ssa, 0, false);
    if (!lod_bits) {
-      if (!is_ms) {
-         xlate_fail(x, "image load lod source missing");
-         return;
-      }
-      /* An MS load's lod src may be a dummy; the single level is 0. */
-      lod_bits = LLVMConstInt(int_type(x, 32), 0, false);
+      xlate_fail(x, "image load lod source missing");
+      return;
    }
    LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
    LLVMValueRef samp_handle =
