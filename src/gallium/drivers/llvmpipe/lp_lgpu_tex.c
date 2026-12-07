@@ -920,6 +920,7 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       lp_lgpu_sample_fn fn;
       struct lp_jit_resources local_res;
       bool shadow;       /* group's sampler has compare mode on */
+      bool ms;           /* group's texture is multisample */
       bool use_offsets;  /* some lane staged a nonzero texel offset */
       unsigned cmp_slot; /* f-slot of the shadow comparator */
       unsigned off_slot; /* f-slot of offset component 0 */
@@ -986,6 +987,16 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          groups[g].shadow = true;
          gkey |= LP_SAMPLER_SHADOW;
       }
+      groups[g].ms = false;
+      if (is_fetch && funcs->state.static_state.level_zero_only &&
+          ctx->img_entry_dyn[groups[g].img_entry].last_level >= 2) {
+         /* MS texture: llvmpipe encodes nr_samples in the dynamic
+          * state's last_level (a level-zero-only view whose
+          * last_level is not 0 can only be that encoding); fetch
+          * per-sample, the index staged in f[base+3]. */
+         groups[g].ms = true;
+         gkey |= LP_SAMPLER_FETCH_MS;
+      }
       const unsigned ext = (has_lod && groups[g].shadow) ? 1 : 0;
       groups[g].cmp_slot = base + 4 + ext;
       groups[g].off_slot = base + 5 + ext;
@@ -1034,6 +1045,7 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          _Alignas(32) float coords[5][8];
          _Alignas(32) float lod[8];
          _Alignas(32) int32_t offsets[3][8];
+         _Alignas(32) int32_t ms_index[8];
          _Alignas(32) float out[4][8];
          for (unsigned c = 0; c < 5; c++)
             for (unsigned i = 0; i < 8; i++) {
@@ -1046,6 +1058,7 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
             }
          for (unsigned i = 0; i < 8; i++) {
             lod[i] = lp_lgpu_f32_of(w->f[first][base + 4]);
+            ms_index[i] = (int32_t)(uint32_t)w->f[first][base + 3];
             for (unsigned c = 0; c < 3; c++)
                offsets[c][i] =
                   (int32_t)(uint32_t)w->f[first][groups[g].off_slot + c];
@@ -1063,13 +1076,14 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                memcpy(&coords[c][i], &bits, 4);
             }
             lod[i] = lp_lgpu_f32_of(w->f[l][base + 4]);
+            ms_index[i] = (int32_t)(uint32_t)w->f[l][base + 3];
             for (unsigned c = 0; c < 3; c++)
                offsets[c][i] =
                   (int32_t)(uint32_t)w->f[l][groups[g].off_slot + c];
          }
          groups[g].fn(&groups[g].local_res, &coords[0][0], lod,
                       groups[g].use_offsets ? &offsets[0][0] : NULL,
-                      NULL, &out[0][0]);
+                      groups[g].ms ? ms_index : NULL, &out[0][0]);
          for (unsigned i = 0; i < 8; i++) {
             if (!(block_lanes & (1u << i)))
                continue;

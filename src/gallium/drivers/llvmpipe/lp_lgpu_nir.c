@@ -1220,6 +1220,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       aux = t->component;
       break;
    case nir_texop_txf: funct3 = LGPU_TEX_F3_FETCH; break;
+   case nir_texop_txf_ms: funct3 = LGPU_TEX_F3_FETCH; break;
    default:
       xlate_fail(x, "tex op outside S3 subset");
       return;
@@ -1235,6 +1236,12 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    case GLSL_SAMPLER_DIM_CUBE:
    case GLSL_SAMPLER_DIM_BUF:
       break;
+   case GLSL_SAMPLER_DIM_MS:
+      if (t->op != nir_texop_txf_ms) {
+         xlate_fail(x, "non-2D tex outside S3 subset");
+         return;
+      }
+      break;
    default:
       xlate_fail(x, "non-2D tex outside S3 subset");
       return;
@@ -1243,7 +1250,8 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex dest outside S3 subset");
       return;
    }
-   nir_src *coord_src = NULL, *lod_src = NULL, *off_src = NULL;
+   nir_src *coord_src = NULL, *lod_src = NULL, *off_src = NULL,
+           *ms_src = NULL;
    nir_def *img_def = NULL, *samp_def = NULL;
    for (unsigned i = 0; i < t->num_srcs; i++) {
       switch (t->src[i].src_type) {
@@ -1252,6 +1260,9 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          break;
       case nir_tex_src_offset:
          off_src = &t->src[i].src;
+         break;
+      case nir_tex_src_ms_index:
+         ms_src = &t->src[i].src;
          break;
       case nir_tex_src_lod:
          if (funct3 != LGPU_TEX_F3_SAMPLE_LOD &&
@@ -1309,20 +1320,41 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       coord_bits[2] = coord_bits[1];
       coord_bits[1] = LLVMConstInt(int_type(x, 32), 0, false);
    }
+   if (t->op == nir_texop_txf_ms) {
+      /* The sample index rides coord slot 3 (past every MS coord
+       * form: x, y[, layer]); the callback reads it back from
+       * f[base+3] for groups whose texture is MS. */
+      if (!ms_src) {
+         xlate_fail(x, "tex ms index src missing");
+         return;
+      }
+      LLVMValueRef v = def_comp_as(x, ms_src->ssa, 0, false);
+      if (!v) {
+         xlate_fail(x, "tex ms index source missing");
+         return;
+      }
+      coord_bits[3] = v;
+   }
    LLVMValueRef lod_bits = LLVMConstInt(int_type(x, 32), 0, false);
    if (funct3 == LGPU_TEX_F3_SAMPLE_LOD ||
        funct3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch) {
       if (!lod_src) {
-         xlate_fail(x, "tex lod/bias src missing");
-         return;
+         /* txf_ms may carry no lod src; an MS texture has a single
+          * level, so the zero already staged is the level. */
+         if (t->op != nir_texop_txf_ms) {
+            xlate_fail(x, "tex lod/bias src missing");
+            return;
+         }
+      } else {
+         LLVMValueRef v = def_comp_as(x, lod_src->ssa, 0, !is_fetch);
+         if (!v) {
+            xlate_fail(x, "tex lod source missing");
+            return;
+         }
+         lod_bits = is_fetch ? v
+                             : LLVMBuildBitCast(x->bld, v,
+                                                int_type(x, 32), "");
       }
-      LLVMValueRef v = def_comp_as(x, lod_src->ssa, 0, !is_fetch);
-      if (!v) {
-         xlate_fail(x, "tex lod source missing");
-         return;
-      }
-      lod_bits = is_fetch ? v
-                          : LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
    }
    if (!img_def || img_def->index >= LGPU_MAX_DEFS ||
        x->handle_slot_img[img_def->index] < 0) {
@@ -2349,9 +2381,14 @@ image_op_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       return false;
    }
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
-   if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS ||
+   if (dim == GLSL_SAMPLER_DIM_SUBPASS ||
        dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
-      xlate_fail(x, "image op on MS/subpass image outside subset");
+      xlate_fail(x, "image op on subpass image outside subset");
+      return false;
+   }
+   if (dim == GLSL_SAMPLER_DIM_MS &&
+       instr->intrinsic != nir_intrinsic_bindless_image_load) {
+      xlate_fail(x, "image op on MS image outside subset");
       return false;
    }
    nir_def *hdef = instr->src[0].ssa;
@@ -2481,10 +2518,25 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
       coord_bits[2] = coord_bits[1];
       coord_bits[1] = LLVMConstInt(int_type(x, 32), 0, false);
    }
+   const bool is_ms =
+      nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_MS;
+   if (is_ms) {
+      /* The sample index rides coord slot 3, as for txf_ms. */
+      LLVMValueRef v = def_comp_as(x, instr->src[2].ssa, 0, false);
+      if (!v) {
+         xlate_fail(x, "image load sample source missing");
+         return;
+      }
+      coord_bits[3] = v;
+   }
    LLVMValueRef lod_bits = def_comp_as(x, instr->src[3].ssa, 0, false);
    if (!lod_bits) {
-      xlate_fail(x, "image load lod source missing");
-      return;
+      if (!is_ms) {
+         xlate_fail(x, "image load lod source missing");
+         return;
+      }
+      /* An MS load's lod src may be a dummy; the single level is 0. */
+      lod_bits = LLVMConstInt(int_type(x, 32), 0, false);
    }
    LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
    LLVMValueRef samp_handle =
