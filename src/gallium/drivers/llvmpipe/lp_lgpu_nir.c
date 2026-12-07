@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "pipe/p_defines.h"
+#include "util/format/u_format.h"
 #include "nir/nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/shader_enums.h"
@@ -1933,7 +1934,7 @@ cs_sysval3(struct lgpu_xlate *x, nir_intrinsic_instr *instr, uint32_t csr0)
 }
 
 /* ------------------------------------------------------------------ */
-/* Bindless image ops: tex.load / tex.store.                         */
+/* Bindless image ops: tex.load / tex.store / iatom.                 */
 /* ------------------------------------------------------------------ */
 
 /* tex.store staging: coords in fs8..fs11 (f24..f27), data in
@@ -1980,6 +1981,57 @@ emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
    args[8] = img_handle;
    args[9] = LLVMConstInt(i64, 0, false);
    LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+}
+
+/* iatom staging (pinned 2026-12-07, ruling (a')): coords in
+ * fs8..fs11 (f24..f27), the value operand in ft8 (f28 =
+ * f[base+4]) and the compare operand in ft9 (f29 = f[base+5]),
+ * image handle in t4; rs2 is unused by the iatom group (t5 = 0).
+ * The old texel value comes back in fs8, like tex.load's group
+ * result. The group registers are declared as clobbers so the
+ * allocator keeps live values out of them, as in emit_tex. */
+static void
+emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
+                LLVMValueRef coord_bits[4], LLVMValueRef value_bits,
+                LLVMValueRef compare_bits, LLVMValueRef img_handle,
+                LLVMValueRef out_bits[1])
+{
+   const uint32_t word =
+      ((((aux << 5) | LGPU_IATOM_FUNCT5) & 0x7F) << 25) |
+      (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
+      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = f24 */ |
+      LGPU_OP_CUSTOM1;
+   char asm_text[512];
+   snprintf(asm_text, sizeof(asm_text),
+            "fmv.w.x fs8, $1\n\tfmv.w.x fs9, $2\n\tfmv.w.x fs10, $3\n\t"
+            "fmv.w.x fs11, $4\n\tfmv.w.x ft8, $5\n\tfmv.w.x ft9, $6\n\t"
+            "fmv.w.x ft10, $7\n\tfmv.w.x ft11, $8\n\tmv t4, $9\n\t"
+            "mv t5, $10\n\t.word 0x%08x\n\tfmv.x.w $0, fs8",
+            word);
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32,
+                                i32, i32, i32, i64, i64 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(i32, param_ty, 10, false);
+   const char *constraints =
+      "=r,r,r,r,r,r,r,r,r,r,r,"
+      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
+      "~{x29},~{x30},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
+   LLVMValueRef args[10];
+   for (unsigned i = 0; i < 4; i++)
+      args[i] = coord_bits[i];
+   args[4] = value_bits;
+   args[5] = compare_bits;
+   args[6] = zero;
+   args[7] = zero;
+   args[8] = img_handle;
+   args[9] = LLVMConstInt(i64, 0, false);
+   out_bits[0] = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
 }
 
 /* Shared gates for the bindless image family: FS/CS only (the VS
@@ -2164,6 +2216,163 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
                       lod_val * LGPU_IMG_DESC_SIZE, false), "");
    }
    emit_tex_store(x, coord_bits, data_bits, img_handle);
+   x->uses_textures = true;
+}
+
+
+/* bindless_image_atomic / bindless_image_atomic_swap -> the iatom
+ * group (pinned 2026-12-07, ruling (a')). Coords are staged on the
+ * descriptor axes exactly as for tex.store (the handle names the
+ * level; there is no lod operand); the value operand rides in
+ * f[base+4], the compare operand (swap forms) in f[base+5], and
+ * the old texel value comes back as the def. Two named subsets:
+ * the intrinsic's format must have a 32-bit first channel (the
+ * atomic applies to the texel's first component and the iatom
+ * group is a 32-bit form), and the value must be 32-bit -- the
+ * int64-extension forms stay declined, by name. */
+static void
+xlate_bindless_image_atomic(struct lgpu_xlate *x,
+                            nir_intrinsic_instr *instr, bool is_swap)
+{
+   int slot;
+   if (!image_op_common(x, instr, &slot))
+      return;
+   unsigned funct3, aux;
+   if (is_swap) {
+      funct3 = LGPU_IATOM_F3_XCHG;
+      aux = nir_alu_type_get_base_type(
+               nir_intrinsic_instr_dest_type(instr)) == nir_type_float
+               ? LGPU_IATOM_AUX_XCHG_FCMPXCHG
+               : LGPU_IATOM_AUX_XCHG_CMPXCHG;
+   } else {
+      switch (nir_intrinsic_atomic_op(instr)) {
+      case nir_atomic_op_iadd:
+         funct3 = LGPU_IATOM_F3_ADD; aux = LGPU_IATOM_AUX_ADD_IADD; break;
+      case nir_atomic_op_fadd:
+         funct3 = LGPU_IATOM_F3_ADD; aux = LGPU_IATOM_AUX_ADD_FADD; break;
+      case nir_atomic_op_inc_wrap:
+         funct3 = LGPU_IATOM_F3_ADD; aux = LGPU_IATOM_AUX_ADD_INC_WRAP; break;
+      case nir_atomic_op_dec_wrap:
+         funct3 = LGPU_IATOM_F3_ADD; aux = LGPU_IATOM_AUX_ADD_DEC_WRAP; break;
+      case nir_atomic_op_isub:
+         funct3 = LGPU_IATOM_F3_SUB; aux = LGPU_IATOM_AUX_SUB_ISUB; break;
+      case nir_atomic_op_imin:
+         funct3 = LGPU_IATOM_F3_MIN; aux = LGPU_IATOM_AUX_MIN_IMIN; break;
+      case nir_atomic_op_umin:
+         funct3 = LGPU_IATOM_F3_MIN; aux = LGPU_IATOM_AUX_MIN_UMIN; break;
+      case nir_atomic_op_fmin:
+         funct3 = LGPU_IATOM_F3_MIN; aux = LGPU_IATOM_AUX_MIN_FMIN; break;
+      case nir_atomic_op_imax:
+         funct3 = LGPU_IATOM_F3_MAX; aux = LGPU_IATOM_AUX_MAX_IMAX; break;
+      case nir_atomic_op_umax:
+         funct3 = LGPU_IATOM_F3_MAX; aux = LGPU_IATOM_AUX_MAX_UMAX; break;
+      case nir_atomic_op_fmax:
+         funct3 = LGPU_IATOM_F3_MAX; aux = LGPU_IATOM_AUX_MAX_FMAX; break;
+      case nir_atomic_op_iand:
+         funct3 = LGPU_IATOM_F3_AND; aux = LGPU_IATOM_AUX_BITOP; break;
+      case nir_atomic_op_ior:
+         funct3 = LGPU_IATOM_F3_OR; aux = LGPU_IATOM_AUX_BITOP; break;
+      case nir_atomic_op_ixor:
+         funct3 = LGPU_IATOM_F3_XOR; aux = LGPU_IATOM_AUX_BITOP; break;
+      case nir_atomic_op_xchg:
+         funct3 = LGPU_IATOM_F3_XCHG; aux = LGPU_IATOM_AUX_XCHG_XCHG; break;
+      case nir_atomic_op_cmpxchg:
+         funct3 = LGPU_IATOM_F3_XCHG; aux = LGPU_IATOM_AUX_XCHG_CMPXCHG; break;
+      case nir_atomic_op_fcmpxchg:
+         funct3 = LGPU_IATOM_F3_XCHG; aux = LGPU_IATOM_AUX_XCHG_FCMPXCHG; break;
+      default:
+         xlate_fail(x, "image atomic op outside subset");
+         return;
+      }
+   }
+   if (instr->def.bit_size != 32 ||
+       nir_src_bit_size(instr->src[3]) != 32 ||
+       (is_swap && nir_src_bit_size(instr->src[4]) != 32)) {
+      xlate_fail(x, "image atomic 64-bit outside subset");
+      return;
+   }
+   const struct util_format_description *fdesc =
+      util_format_description(nir_intrinsic_format(instr));
+   if (!fdesc || fdesc->channel[0].size != 32 ||
+       fdesc->channel[0].shift % 8 != 0) {
+      xlate_fail(x, "image atomic format outside subset");
+      return;
+   }
+   nir_def *coord_def = instr->src[1].ssa;
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
+   const bool array = nir_intrinsic_image_array(instr);
+   LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
+   LLVMValueRef cx = def_comp_as(x, coord_def, 0, false);
+   LLVMValueRef cy = zero, cz = zero;
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      if (array)
+         cz = def_comp_as(x, coord_def, 1, false);
+      break;
+   case GLSL_SAMPLER_DIM_2D:
+      cy = def_comp_as(x, coord_def, 1, false);
+      if (array)
+         cz = def_comp_as(x, coord_def, 2, false);
+      break;
+   case GLSL_SAMPLER_DIM_3D:
+      cy = def_comp_as(x, coord_def, 1, false);
+      cz = def_comp_as(x, coord_def, 2, false);
+      break;
+   case GLSL_SAMPLER_DIM_CUBE:
+      cy = def_comp_as(x, coord_def, 1, false);
+      if (array) {
+         LLVMValueRef face = def_comp_as(x, coord_def, 2, false);
+         LLVMValueRef layer = def_comp_as(x, coord_def, 3, false);
+         if (face && layer) {
+            LLVMValueRef six =
+               LLVMConstInt(int_type(x, 32), 6, false);
+            cz = LLVMBuildAdd(x->bld,
+                              LLVMBuildMul(x->bld, layer, six, ""),
+                              face, "");
+         } else {
+            cz = NULL;
+         }
+      } else {
+         cz = def_comp_as(x, coord_def, 2, false);
+      }
+      break;
+   case GLSL_SAMPLER_DIM_BUF:
+      break;
+   default:
+      xlate_fail(x, "image atomic dim outside subset");
+      return;
+   }
+   if (!cx || !cy || !cz) {
+      xlate_fail(x, "image atomic coord source missing");
+      return;
+   }
+   LLVMValueRef coord_bits[4] = { cx, cy, cz, zero };
+   /* The swap intrinsic's operand order is the SPIR-V
+    * OpAtomicCompareExchange order: src[3] is the COMPARATOR and
+    * src[4] is the value (gallivm passes src[3] as the cmpxchg
+    * comparand and src[4] as the new value). The plain atomic's
+    * src[3] is its value. */
+   LLVMValueRef value_bits = def_comp_as(x, instr->src[3].ssa, 0, false);
+   LLVMValueRef compare_bits = zero;
+   if (is_swap) {
+      compare_bits = value_bits;
+      value_bits = def_comp_as(x, instr->src[4].ssa, 0, false);
+   }
+   if (!value_bits || !compare_bits) {
+      xlate_fail(x, "image atomic operand source missing");
+      return;
+   }
+   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
+   LLVMValueRef out_bits[1];
+   emit_tex_atomic(x, funct3, aux, coord_bits, value_bits, compare_bits,
+                   img_handle, out_bits);
+   const bool is_float =
+      nir_alu_type_get_base_type(
+         nir_intrinsic_instr_dest_type(instr)) == nir_type_float;
+   LLVMValueRef v = is_float ? LLVMBuildBitCast(x->bld, out_bits[0],
+                                                f32_type(x), "")
+                             : out_bits[0];
+   def_set(x, &instr->def, &v, 1, is_float);
    x->uses_textures = true;
 }
 
@@ -2894,12 +3103,10 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_bindless_image_store(x, instr);
       break;
    case nir_intrinsic_bindless_image_atomic:
+      xlate_bindless_image_atomic(x, instr, false);
+      break;
    case nir_intrinsic_bindless_image_atomic_swap:
-      /* No encoding: all 8 tex funct3 values are taken and aux is
-       * 2 bits (isa/lgpu_isa.py tex group). What carries image
-       * atomics is an open ISA question, not a lowering choice. */
-      xlate_fail(x, "image atomic outside subset (no tex encoding "
-                    "for image atomics)");
+      xlate_bindless_image_atomic(x, instr, true);
       break;
    case nir_intrinsic_bindless_image_size:
       xlate_fail(x, "image size query outside subset");

@@ -25,6 +25,7 @@
 
 #include "lp_lgpu_tex.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -406,11 +407,247 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
    return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* iatom group: image atomic read-modify-write (pinned 2026-12-07,  */
+/* ruling (a')).                                                     */
+/* ------------------------------------------------------------------ */
+
+static float
+lp_lgpu_f32_from_bits(uint32_t bits)
+{
+   float f;
+   memcpy(&f, &bits, 4);
+   return f;
+}
+
+static uint32_t
+lp_lgpu_bits_from_f32(float f)
+{
+   uint32_t bits;
+   memcpy(&bits, &f, 4);
+   return bits;
+}
+
+/* The computed forms (min/max, the float ops, wrap inc/dec) have no
+ * single __atomic_fetch_* builtin; they run as a compare-exchange
+ * loop on the texel word, which is still one indivisible RMW from
+ * every other accessor's point of view. */
+typedef uint32_t (*lp_lgpu_iatom_form_fn)(uint32_t old, uint32_t operand);
+
+static uint32_t
+lp_lgpu_iatom_cas_loop(uint32_t *word, lp_lgpu_iatom_form_fn form,
+                       uint32_t operand)
+{
+   uint32_t old = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+   for (;;) {
+      uint32_t expected = old;
+      if (__atomic_compare_exchange_n(word, &expected,
+                                      form(old, operand), false,
+                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+         return old;
+      old = expected;
+   }
+}
+
+static uint32_t lp_lgpu_form_imin(uint32_t o, uint32_t v)
+{ return (int32_t)o < (int32_t)v ? o : v; }
+static uint32_t lp_lgpu_form_umin(uint32_t o, uint32_t v)
+{ return o < v ? o : v; }
+static uint32_t lp_lgpu_form_imax(uint32_t o, uint32_t v)
+{ return (int32_t)o > (int32_t)v ? o : v; }
+static uint32_t lp_lgpu_form_umax(uint32_t o, uint32_t v)
+{ return o > v ? o : v; }
+static uint32_t lp_lgpu_form_fadd(uint32_t o, uint32_t v)
+{ return lp_lgpu_bits_from_f32(lp_lgpu_f32_from_bits(o) +
+                               lp_lgpu_f32_from_bits(v)); }
+static uint32_t lp_lgpu_form_fmin(uint32_t o, uint32_t v)
+{ return lp_lgpu_bits_from_f32(fminf(lp_lgpu_f32_from_bits(o),
+                                     lp_lgpu_f32_from_bits(v))); }
+static uint32_t lp_lgpu_form_fmax(uint32_t o, uint32_t v)
+{ return lp_lgpu_bits_from_f32(fmaxf(lp_lgpu_f32_from_bits(o),
+                                     lp_lgpu_f32_from_bits(v))); }
+static uint32_t lp_lgpu_form_inc_wrap(uint32_t o, uint32_t v)
+{ return o == v ? 0 : o + 1; }
+static uint32_t lp_lgpu_form_dec_wrap(uint32_t o, uint32_t v)
+{ return o == 0 ? v : o - 1; }
+
+/* One indivisible RMW on one texel word; returns the old value.
+ * The (funct3, aux) form was validated by the caller. The direct
+ * forms use the matching __atomic_fetch_* builtin; compare-exchange
+ * (integer and float -- the comparison is bitwise, as in the LLVM
+ * cmpxchg the native path emits) is a single compare_exchange_n:
+ * the returned old value is the pre-operation word either way. */
+static uint32_t
+lp_lgpu_iatom_rmw(uint32_t *word, unsigned funct3, unsigned aux,
+                  uint32_t value, uint32_t compare)
+{
+   switch (funct3) {
+   case LGPU_IATOM_F3_ADD:
+      switch (aux) {
+      case LGPU_IATOM_AUX_ADD_IADD:
+         return __atomic_fetch_add(word, value, __ATOMIC_SEQ_CST);
+      case LGPU_IATOM_AUX_ADD_FADD:
+         return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_fadd, value);
+      case LGPU_IATOM_AUX_ADD_INC_WRAP:
+         return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_inc_wrap,
+                                       value);
+      case LGPU_IATOM_AUX_ADD_DEC_WRAP:
+         return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_dec_wrap,
+                                       value);
+      }
+      break;
+   case LGPU_IATOM_F3_SUB:
+      return __atomic_fetch_sub(word, value, __ATOMIC_SEQ_CST);
+   case LGPU_IATOM_F3_MIN:
+      if (aux == LGPU_IATOM_AUX_MIN_IMIN)
+         return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_imin, value);
+      if (aux == LGPU_IATOM_AUX_MIN_UMIN)
+         return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_umin, value);
+      return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_fmin, value);
+   case LGPU_IATOM_F3_MAX:
+      if (aux == LGPU_IATOM_AUX_MAX_IMAX)
+         return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_imax, value);
+      if (aux == LGPU_IATOM_AUX_MAX_UMAX)
+         return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_umax, value);
+      return lp_lgpu_iatom_cas_loop(word, lp_lgpu_form_fmax, value);
+   case LGPU_IATOM_F3_AND:
+      return __atomic_fetch_and(word, value, __ATOMIC_SEQ_CST);
+   case LGPU_IATOM_F3_OR:
+      return __atomic_fetch_or(word, value, __ATOMIC_SEQ_CST);
+   case LGPU_IATOM_F3_XOR:
+      return __atomic_fetch_xor(word, value, __ATOMIC_SEQ_CST);
+   case LGPU_IATOM_F3_XCHG: {
+      if (aux == LGPU_IATOM_AUX_XCHG_XCHG)
+         return __atomic_exchange_n(word, value, __ATOMIC_SEQ_CST);
+      uint32_t expected = compare;
+      __atomic_compare_exchange_n(word, &expected, value, false,
+                                  __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      return expected;
+   }
+   }
+   return 0; /* unreachable: the caller validated the form */
+}
+
+/* iatom group: image atomic RMW, executed here in the tex service.
+ * The RMW must be genuinely indivisible: llvmpipe runs a launch's
+ * warps concurrently on its thread pool and the native JIT path
+ * performs these atomics with real atomicrmw on the same texel
+ * storage, so an unsynchronized load/compute/store here would race
+ * both -- the defect shape the bus-atomic landing removed from the
+ * interpreter's global AMOs. lp_lgpu_iatom_rmw() therefore works
+ * directly on the texel word with __atomic builtins.
+ *
+ * Addressing and lane discipline mirror tex.store: the handle
+ * names the level entry itself (there is no lod operand), the
+ * coords are the descriptor axes in f[base..base+2], the value
+ * operand is in f[base+4] and the compare operand in f[base+5];
+ * out-of-range lanes drop the RMW and read back 0. The atomic
+ * applies to the FIRST component of the texel; the translator
+ * gates the format to a 32-bit first channel, so anything else
+ * here is a fault, as for a bad handle. Side effects are gated
+ * like a store's (dead and exited lanes never write); a dead
+ * lane's result is 0 -- data flow continues for dead lanes, but a
+ * helper lane's atomic result is unobservable by construction.
+ * The old value is written to f[base] NaN-boxed, like tex.load's
+ * group result (constructed directly from the bits: the value is
+ * not a float and must not round-trip through one). */
+static bool
+lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
+                  struct lp_lgpu_warp_state *w,
+                  const struct lp_lgpu_tex_op *op)
+{
+   const unsigned base = op->group_base;
+   if (base + 5 > 31)
+      return false;
+   switch (op->funct3) {
+   case LGPU_IATOM_F3_ADD:
+      if (op->aux > LGPU_IATOM_AUX_ADD_DEC_WRAP)
+         return false;
+      break;
+   case LGPU_IATOM_F3_SUB:
+      if (op->aux != LGPU_IATOM_AUX_SUB_ISUB)
+         return false;
+      break;
+   case LGPU_IATOM_F3_MIN:
+      if (op->aux > LGPU_IATOM_AUX_MIN_FMIN)
+         return false;
+      break;
+   case LGPU_IATOM_F3_MAX:
+      if (op->aux > LGPU_IATOM_AUX_MAX_FMAX)
+         return false;
+      break;
+   case LGPU_IATOM_F3_AND:
+   case LGPU_IATOM_F3_OR:
+   case LGPU_IATOM_F3_XOR:
+      if (op->aux != LGPU_IATOM_AUX_BITOP)
+         return false;
+      break;
+   case LGPU_IATOM_F3_XCHG:
+      if (op->aux > LGPU_IATOM_AUX_XCHG_FCMPXCHG)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   const uint32_t part = op->active & ~op->exited;
+   const uint32_t writers = part & ~op->dead;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      if (!(part & (1u << l)))
+         continue;
+      uint32_t old = 0;
+      if (writers & (1u << l)) {
+         const uint64_t img_h = w->x[l][op->rs1];
+         if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
+             img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+            return false;
+         const uint32_t img_entry =
+            (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);
+         if (img_entry >= ctx->nr_img_entries)
+            return false;
+         const struct lp_texture_functions *funcs =
+            ctx->img_entry_funcs[img_entry];
+         if (!funcs)
+            return false;
+         const struct lp_lgpu_img_desc *desc =
+            (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h);
+         const int32_t cx = (int32_t)(uint32_t)w->f[l][base + 0];
+         const int32_t cy = (int32_t)(uint32_t)w->f[l][base + 1];
+         const int32_t cz = (int32_t)(uint32_t)w->f[l][base + 2];
+         if (cx >= 0 && cy >= 0 && cz >= 0 &&
+             (uint32_t)cx < desc->width &&
+             (uint32_t)cy < desc->height &&
+             (uint32_t)cz < desc->depth) {
+            const enum pipe_format format =
+               funcs->state.static_state.format;
+            const struct util_format_description *fdesc =
+               util_format_description(format);
+            if (fdesc->channel[0].size != 32 ||
+                fdesc->channel[0].shift % 8 != 0)
+               return false;
+            uint32_t *word = (uint32_t *)(void *)(
+               (uint8_t *)(uintptr_t)desc->base_va +
+               (size_t)cz * desc->img_stride +
+               (size_t)cy * desc->row_stride +
+               (size_t)cx * util_format_get_blocksize(format) +
+               fdesc->channel[0].shift / 8);
+            const uint32_t value = (uint32_t)w->f[l][base + 4];
+            const uint32_t compare = (uint32_t)w->f[l][base + 5];
+            old = lp_lgpu_iatom_rmw(word, op->funct3, op->aux,
+                                    value, compare);
+         }
+      }
+      w->f[l][base] = 0xFFFFFFFF00000000ull | old;
+   }
+   return true;
+}
+
 bool
 lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                const struct lp_lgpu_tex_op *op)
 {
    struct lp_lgpu_tex_ctx *ctx = opaque;
+   if (op->group == LGPU_IATOM_FUNCT5)
+      return lp_lgpu_tex_iatom(ctx, w, op);
    const unsigned f3 = op->funct3;
    if (f3 == LGPU_TEX_F3_STORE)
       return lp_lgpu_tex_store(ctx, w, op);

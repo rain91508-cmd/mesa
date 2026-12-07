@@ -54,6 +54,34 @@
 #define LGPU_TEX_AUX_SIZE 0u
 #define LGPU_TEX_AUX_LEVELS 1u
 
+/* iatom group (custom-1, funct7 = (aux<<5)|LGPU_IATOM_FUNCT5;
+ * funct3 = op family, aux = form within the family;
+ * pinned 2026-12-07, user ruling (a')). */
+#define LGPU_IATOM_FUNCT5 0x04u
+#define LGPU_IATOM_F3_ADD 0u
+#define LGPU_IATOM_F3_SUB 1u
+#define LGPU_IATOM_F3_MIN 2u
+#define LGPU_IATOM_F3_MAX 3u
+#define LGPU_IATOM_F3_AND 4u
+#define LGPU_IATOM_F3_OR 5u
+#define LGPU_IATOM_F3_XOR 6u
+#define LGPU_IATOM_F3_XCHG 7u
+#define LGPU_IATOM_AUX_ADD_IADD 0u
+#define LGPU_IATOM_AUX_ADD_FADD 1u
+#define LGPU_IATOM_AUX_ADD_INC_WRAP 2u
+#define LGPU_IATOM_AUX_ADD_DEC_WRAP 3u
+#define LGPU_IATOM_AUX_SUB_ISUB 0u
+#define LGPU_IATOM_AUX_MIN_IMIN 0u
+#define LGPU_IATOM_AUX_MIN_UMIN 1u
+#define LGPU_IATOM_AUX_MIN_FMIN 2u
+#define LGPU_IATOM_AUX_MAX_IMAX 0u
+#define LGPU_IATOM_AUX_MAX_UMAX 1u
+#define LGPU_IATOM_AUX_MAX_FMAX 2u
+#define LGPU_IATOM_AUX_BITOP 0u
+#define LGPU_IATOM_AUX_XCHG_XCHG 0u
+#define LGPU_IATOM_AUX_XCHG_CMPXCHG 1u
+#define LGPU_IATOM_AUX_XCHG_FCMPXCHG 2u
+
 /* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;
  * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query
  * word (ray flags [15:0], cull mask [23:16]); rd = f-group

@@ -119,8 +119,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          uint8_t *img_table, uint8_t *samp_table);
 
 /* The interpreter tex callback (tex.sample / .lod / .bias /
- * .gather / .fetch / .load / .store / .size / .levels), installed
- * by both shims with a struct lp_lgpu_tex_ctx as the opaque. */
+ * .gather / .fetch / .load / .store / .size / .levels, and the
+ * iatom group's image atomic RMWs, dispatched on op->group),
+ * installed by both shims with a struct lp_lgpu_tex_ctx as the
+ * opaque. */
 bool lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                     const struct lp_lgpu_tex_op *op);
 
