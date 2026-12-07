@@ -395,14 +395,29 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
                      (size_t)cy * desc->row_stride +
                      (size_t)cx * util_format_get_blocksize(format);
 
-      /* util_format_pack_rgba dispatches on the format's class
-       * (pure uint / pure sint / float) and reads the four raw
-       * component words in that class — exactly the bits staged
-       * in the f-group. */
-      uint32_t v[4];
-      for (unsigned c = 0; c < 4; c++)
-         v[c] = (uint32_t)w->f[l][base + 4 + c];
-      util_format_pack_rgba(format, dst, v, 1);
+      const struct util_format_description *fdesc =
+         util_format_description(format);
+      if (fdesc->channel[0].size == 64) {
+         /* 64-bit single-channel texel (ruling (a), 2026-12-07,
+          * applied to the store): the width is the format's, the
+          * value sits whole in f[base+4], and the pack path
+          * cannot carry it — its component words are 32-bit and
+          * the generated R64 pack zero-extends src[0]. Write the
+          * texel word directly, as the iatom path does. */
+         if (fdesc->channel[0].shift % 8 != 0)
+            return false;
+         const uint64_t v = w->f[l][base + 4];
+         memcpy(dst + fdesc->channel[0].shift / 8, &v, sizeof(v));
+      } else {
+         /* util_format_pack_rgba dispatches on the format's class
+          * (pure uint / pure sint / float) and reads the four raw
+          * component words in that class — exactly the bits staged
+          * in the f-group. */
+         uint32_t v[4];
+         for (unsigned c = 0; c < 4; c++)
+            v[c] = (uint32_t)w->f[l][base + 4 + c];
+         util_format_pack_rgba(format, dst, v, 1);
+      }
    }
    return true;
 }

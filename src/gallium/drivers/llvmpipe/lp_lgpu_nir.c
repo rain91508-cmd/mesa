@@ -1941,10 +1941,18 @@ cs_sysval3(struct lgpu_xlate *x, nir_intrinsic_instr *instr, uint32_t csr0)
  * ft8..ft11 (f28..f31 = f[base+4..base+7]), image handle in t4;
  * rs2 is unused by tex.store (t5 = 0). No result comes back. The
  * group registers are declared as clobbers so the allocator keeps
- * live values out of them, as in emit_tex. */
+ * live values out of them, as in emit_tex.
+ *
+ * The instruction word carries no width (ruling (a), 2026-12-07,
+ * applied to the store: the texel width is the image descriptor's
+ * format, decided by the tex service at execution). Staging is
+ * not width-free: a 64-bit single-channel value sits whole in
+ * f[base+4], so it moves with fmv.d.x; the remaining data slots
+ * are zero. 32-bit values keep the fmv.w.x staging. */
 static void
 emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
-               LLVMValueRef data_bits[4], LLVMValueRef img_handle)
+               LLVMValueRef data_bits[4], LLVMValueRef img_handle,
+               bool is64)
 {
    const uint32_t word =
       ((LGPU_TEX_FUNCT5 & 0x7F) << 25) |
@@ -1954,13 +1962,13 @@ emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
    char asm_text[512];
    snprintf(asm_text, sizeof(asm_text),
             "fmv.w.x fs8, $0\n\tfmv.w.x fs9, $1\n\tfmv.w.x fs10, $2\n\t"
-            "fmv.w.x fs11, $3\n\tfmv.w.x ft8, $4\n\tfmv.w.x ft9, $5\n\t"
+            "fmv.w.x fs11, $3\n\t%s ft8, $4\n\tfmv.w.x ft9, $5\n\t"
             "fmv.w.x ft10, $6\n\tfmv.w.x ft11, $7\n\tmv t4, $8\n\t"
             "mv t5, $9\n\t.word 0x%08x",
-            word);
+            is64 ? "fmv.d.x" : "fmv.w.x", word);
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32,
+   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, is64 ? i64 : i32,
                                 i32, i32, i32, i64, i64 };
    LLVMTypeRef asm_ty =
       LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 10,
@@ -2202,13 +2210,30 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
       return;
    }
    nir_def *val_def = instr->src[3].ssa;
-   if (val_def->bit_size != 32) {
+   if (val_def->bit_size != 32 && val_def->bit_size != 64) {
       xlate_fail(x, "image store value outside subset");
       return;
    }
+   const bool is64 = val_def->bit_size == 64;
+   if (is64) {
+      /* A 64-bit value is in shape only as the single channel of
+       * a 64-bit format: the texel width is the descriptor
+       * format's first channel (ruling (a), 2026-12-07, applied
+       * to the store -- the same consultation the iatom gate
+       * makes). Only component 0 names a texel channel; the
+       * remaining data slots are staged zero. */
+      const struct util_format_description *fdesc =
+         util_format_description(nir_intrinsic_format(instr));
+      if (!fdesc || fdesc->channel[0].size != 64 ||
+          fdesc->channel[0].shift % 8 != 0) {
+         xlate_fail(x, "image store format outside subset");
+         return;
+      }
+   }
    LLVMValueRef data_bits[4];
+   const unsigned nval = is64 ? 1 : val_def->num_components;
    for (unsigned c = 0; c < 4; c++) {
-      if (c < val_def->num_components) {
+      if (c < nval) {
          LLVMValueRef v = def_comp_as(x, val_def, c, false);
          if (!v) {
             xlate_fail(x, "image store value source missing");
@@ -2227,7 +2252,7 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
          LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
                       lod_val * LGPU_IMG_DESC_SIZE, false), "");
    }
-   emit_tex_store(x, coord_bits, data_bits, img_handle);
+   emit_tex_store(x, coord_bits, data_bits, img_handle, is64);
    x->uses_textures = true;
 }
 
