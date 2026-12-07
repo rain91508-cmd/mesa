@@ -1055,7 +1055,14 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "shadow/sparse tex outside S3 subset");
       return;
    }
-   if (t->sampler_dim != GLSL_SAMPLER_DIM_2D || t->is_array) {
+   switch (t->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_3D:
+   case GLSL_SAMPLER_DIM_CUBE:
+   case GLSL_SAMPLER_DIM_BUF:
+      break;
+   default:
       xlate_fail(x, "non-2D tex outside S3 subset");
       return;
    }
@@ -1118,6 +1125,13 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       } else {
          coord_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
       }
+   }
+   if (t->sampler_dim == GLSL_SAMPLER_DIM_1D && t->is_array) {
+      /* gallivm expects the layer in coord slot 2 for 1D arrays
+       * (the native NIR path does the same move); NIR puts it in
+       * slot 1. */
+      coord_bits[2] = coord_bits[1];
+      coord_bits[1] = LLVMConstInt(int_type(x, 32), 0, false);
    }
    LLVMValueRef lod_bits = LLVMConstInt(int_type(x, 32), 0, false);
    if (funct3 == LGPU_TEX_F3_SAMPLE_LOD ||
