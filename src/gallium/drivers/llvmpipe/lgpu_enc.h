@@ -53,6 +53,7 @@
 #define LGPU_TEX_F3_SIZE 7u
 #define LGPU_TEX_AUX_SIZE 0u
 #define LGPU_TEX_AUX_LEVELS 1u
+#define LGPU_TEX_AUX_SAMPLES 2u
 
 /* iatom group (custom-1, funct7 = (aux<<5)|LGPU_IATOM_FUNCT5;
  * funct3 = op family, aux = form within the family;

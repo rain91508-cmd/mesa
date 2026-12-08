@@ -103,6 +103,13 @@ struct lp_lgpu_tex_ctx {
     * code loads LP_JIT_TEXTURE_BASE from the descriptor instead —
     * lp_bld_jit_types.c). */
    struct lp_jit_texture img_entry_dyn[LP_LGPU_MAX_IMG_ENTRIES];
+   /* Per-entry sample count for tex.samples (SIZE aux = SAMPLES):
+    * captured at publish time -- for storage entries from the
+    * lp_jit_image num_samples field the 32-byte descriptor does
+    * not carry, for texture entries from the MS encoding of the
+    * dynamic state (last_level under a level-zero-only view),
+    * else 1. */
+   uint32_t img_entry_samples[LP_LGPU_MAX_IMG_ENTRIES];
    struct lp_static_sampler_state
       samp_entry_static[LP_LGPU_MAX_SAMP_ENTRIES];
    struct lp_jit_sampler samp_entry_jit[LP_LGPU_MAX_SAMP_ENTRIES];

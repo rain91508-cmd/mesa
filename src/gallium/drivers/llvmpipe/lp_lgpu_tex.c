@@ -939,6 +939,12 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                         ((uint64_t)desc->levels << 48);
             }
             w->x[l][op->rd] = result;
+         } else if (op->aux == LGPU_TEX_AUX_SAMPLES) {
+            const uint32_t img_entry =
+               (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);
+            if (img_entry >= ctx->nr_img_entries)
+               return false;
+            w->x[l][op->rd] = ctx->img_entry_samples[img_entry];
          } else {
             return false;
          }
@@ -1318,6 +1324,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             d->tiling = 0;
             d->levels = 1;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+            ctx->img_entry_samples[ctx->nr_img_entries] =
+               ji->num_samples;
             struct lp_jit_texture *dyn =
                &ctx->img_entry_dyn[ctx->nr_img_entries];
             memset(dyn, 0, sizeof(*dyn));
@@ -1375,6 +1383,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             d->tiling = 0;
             d->levels = 1;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+            ctx->img_entry_samples[ctx->nr_img_entries] =
+               (uint32_t)jt->last_level;
             ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
             ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
             if (desc->texture.residency)
@@ -1403,6 +1413,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             d->tiling = 0;
             d->levels = (uint8_t)levels;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+            ctx->img_entry_samples[ctx->nr_img_entries] = 1;
             ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
             ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
             if (desc->texture.residency)
