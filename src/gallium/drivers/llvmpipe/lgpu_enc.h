@@ -82,6 +82,20 @@
 #define LGPU_IATOM_AUX_XCHG_CMPXCHG 1u
 #define LGPU_IATOM_AUX_XCHG_FCMPXCHG 2u
 
+/* stex group (custom-1, funct7 = (aux<<5)|LGPU_STEX_FUNCT5;
+ * funct3 mirrors tex for the forms that have sparse
+ * variants (no store/size); aux mirrors tex per funct3;
+ * every form writes the residency code to f[base+4];
+ * pinned 2026-12-07, user rulings: residency at f[base+4]
+ * on the sparse forms only, sibling group tag. */
+#define LGPU_STEX_FUNCT5 0x05u
+#define LGPU_STEX_F3_SAMPLE 0u
+#define LGPU_STEX_F3_SAMPLE_LOD 1u
+#define LGPU_STEX_F3_SAMPLE_BIAS 2u
+#define LGPU_STEX_F3_GATHER 3u
+#define LGPU_STEX_F3_FETCH 4u
+#define LGPU_STEX_F3_LOAD 5u
+
 /* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;
  * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query
  * word (ray flags [15:0], cull mask [23:16]); rd = f-group

@@ -541,6 +541,63 @@ emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
       out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
 }
 
+/* Sparse tex (stex group, pinned 2026-12-07): exactly emit_tex's
+ * staging, but the word carries the LGPU_STEX_FUNCT5 group tag and
+ * the residency code is read back out of f28 (ft8) -- f[base+4],
+ * the slot that carried the lod/bias/comparator input -- into a
+ * fifth result. funct3/aux values are the tex-mirrored ones the
+ * caller selected (the two groups' funct3 spaces agree on the
+ * forms that have sparse variants). */
+static void
+emit_tex_sparse(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
+                LLVMValueRef coord_bits[4], LLVMValueRef lod_bits,
+                LLVMValueRef extra_bits[3],
+                LLVMValueRef img_handle, LLVMValueRef samp_handle,
+                LLVMValueRef out_bits[4], LLVMValueRef *residency_bits)
+{
+   const uint32_t word =
+      ((((aux << 5) | LGPU_STEX_FUNCT5) & 0x7F) << 25) |
+      (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
+      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = f24 */ |
+      LGPU_OP_CUSTOM1;
+   char asm_text[768];
+   snprintf(asm_text, sizeof(asm_text),
+            "fmv.w.x fs8, $5\n\tfmv.w.x fs9, $6\n\tfmv.w.x fs10, $7\n\t"
+            "fmv.w.x fs11, $8\n\tfmv.w.x ft8, $9\n\tfmv.w.x ft9, $12\n\t"
+            "fmv.w.x ft10, $13\n\tfmv.w.x ft11, $14\n\tmv t4, $10\n\t"
+            "mv t5, $11\n\t.word 0x%08x\n\tfmv.x.w $0, fs8\n\t"
+            "fmv.x.w $1, fs9\n\tfmv.x.w $2, fs10\n\tfmv.x.w $3, fs11\n\t"
+            "fmv.x.w $4, ft8",
+            word);
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef out_elem[5] = { i32, i32, i32, i32, i32 };
+   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 5, false);
+   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32, i64, i64,
+                                i32, i32, i32 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
+   const char *constraints =
+      "=r,=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r,"
+      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
+      "~{x29},~{x30},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[10];
+   for (unsigned i = 0; i < 4; i++)
+      args[i] = coord_bits[i];
+   args[4] = lod_bits;
+   args[5] = img_handle;
+   args[6] = samp_handle;
+   for (unsigned i = 0; i < 3; i++)
+      args[7 + i] = extra_bits[i];
+   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+   for (unsigned i = 0; i < 4; i++)
+      out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
+   *residency_bits = LLVMBuildExtractValue(x->bld, call, 4, "");
+}
+
 static LLVMValueRef param_handle(struct lgpu_xlate *x, unsigned qword);
 
 /* Tex size/levels (S3): the x-register-result form of the tex group
@@ -1233,10 +1290,11 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex op outside S3 subset");
       return;
    }
-   if (t->is_sparse) {
-      xlate_fail(x, "sparse tex outside S3 subset");
-      return;
-   }
+   /* Sparse forms emit in the stex group (pinned 2026-12-07):
+    * the funct3/aux selection above is the tex-mirrored one, and
+    * the residency code comes back at f[base+4] as the def's
+    * last component. */
+   const bool sparse = t->is_sparse;
    switch (t->sampler_dim) {
    case GLSL_SAMPLER_DIM_1D:
    case GLSL_SAMPLER_DIM_2D:
@@ -1254,10 +1312,12 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "non-2D tex outside S3 subset");
       return;
    }
-   if (t->def.bit_size != 32 || t->def.num_components > 4) {
+   if (t->def.bit_size != 32 ||
+       t->def.num_components > 4 + (sparse ? 1 : 0)) {
       xlate_fail(x, "tex dest outside S3 subset");
       return;
    }
+   const unsigned ntexel = t->def.num_components - (sparse ? 1 : 0);
    nir_src *coord_src = NULL, *lod_src = NULL, *off_src = NULL,
            *ms_src = NULL, *cmp_src = NULL;
    nir_def *img_def = NULL, *samp_def = NULL;
@@ -1447,13 +1507,23 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       }
    }
    LLVMValueRef out_bits[4];
-   emit_tex(x, funct3, aux, coord_bits, lod_bits, extra_bits, img_handle,
-            samp_handle, out_bits);
+   LLVMValueRef residency_bits = NULL;
+   if (sparse)
+      emit_tex_sparse(x, funct3, aux, coord_bits, lod_bits, extra_bits,
+                      img_handle, samp_handle, out_bits, &residency_bits);
+   else
+      emit_tex(x, funct3, aux, coord_bits, lod_bits, extra_bits,
+               img_handle, samp_handle, out_bits);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
-   for (unsigned c = 0; c < t->def.num_components; c++)
+   for (unsigned c = 0; c < ntexel; c++)
       comps[c] = is_fetch ? out_bits[c]
                           : LLVMBuildBitCast(x->bld, out_bits[c],
                                              f32_type(x), "");
+   if (sparse)
+      /* The residency code is the def's last component (the NIR
+       * sparse layout): an integer value, delivered as the raw
+       * bits read back from f[base+4]. */
+      comps[ntexel] = residency_bits;
    def_set(x, &t->def, comps, t->def.num_components, !is_fetch);
    x->uses_textures = true;
 }
@@ -2537,18 +2607,23 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
 /* bindless_image_load -> tex.load, riding the callback's fetch
  * path: integer coords in the gallivm layout (as for tex.fetch,
  * including the 1D-array layer remap), the lod staged in
- * f[base+4], the level-0 handle in t4. */
+ * f[base+4], the level-0 handle in t4. The sparse variant
+ * (bindless_image_sparse_load) emits stex.load instead: its def
+ * carries the residency code as a fifth component, which comes
+ * back at f[base+4]. */
 static void
 xlate_bindless_image_load(struct lgpu_xlate *x,
-                            nir_intrinsic_instr *instr)
+                            nir_intrinsic_instr *instr, bool sparse)
 {
    int slot;
    if (!image_op_common(x, instr, &slot))
       return;
-   if (instr->def.bit_size != 32 || instr->def.num_components > 4) {
+   if (instr->def.bit_size != 32 ||
+       instr->def.num_components > 4 + (sparse ? 1 : 0)) {
       xlate_fail(x, "image load dest outside subset");
       return;
    }
+   const unsigned ntexel = instr->def.num_components - (sparse ? 1 : 0);
    nir_def *coord_def = instr->src[1].ssa;
    const unsigned ncoord = nir_image_intrinsic_coord_components(instr);
    LLVMValueRef coord_bits[4];
@@ -2583,16 +2658,24 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
    for (unsigned c = 0; c < 3; c++)
       zero_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
    LLVMValueRef out_bits[4];
-   emit_tex(x, LGPU_TEX_F3_LOAD, 0, coord_bits, lod_bits, zero_bits,
-            img_handle, samp_handle, out_bits);
+   LLVMValueRef residency_bits = NULL;
+   if (sparse)
+      emit_tex_sparse(x, LGPU_STEX_F3_LOAD, 0, coord_bits, lod_bits,
+                      zero_bits, img_handle, samp_handle, out_bits,
+                      &residency_bits);
+   else
+      emit_tex(x, LGPU_TEX_F3_LOAD, 0, coord_bits, lod_bits, zero_bits,
+               img_handle, samp_handle, out_bits);
    const bool is_float =
       nir_alu_type_get_base_type(
          nir_intrinsic_instr_dest_type(instr)) == nir_type_float;
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
-   for (unsigned c = 0; c < instr->def.num_components; c++)
+   for (unsigned c = 0; c < ntexel; c++)
       comps[c] = is_float ? LLVMBuildBitCast(x->bld, out_bits[c],
                                              f32_type(x), "")
                           : out_bits[c];
+   if (sparse)
+      comps[ntexel] = residency_bits;
    def_set(x, &instr->def, comps, instr->def.num_components, is_float);
    x->uses_textures = true;
 }
@@ -3611,7 +3694,10 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_bindless_image_load:
-      xlate_bindless_image_load(x, instr);
+      xlate_bindless_image_load(x, instr, false);
+      break;
+   case nir_intrinsic_bindless_image_sparse_load:
+      xlate_bindless_image_load(x, instr, true);
       break;
    case nir_intrinsic_bindless_image_store:
       xlate_bindless_image_store(x, instr);

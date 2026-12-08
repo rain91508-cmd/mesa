@@ -81,6 +81,65 @@ lp_lgpu_tex_vector_length(void)
    return MIN2(lp_native_vector_width / 32, 16);
 }
 
+/* Residency accessor for the wrapper's dynamic state. The stock
+ * lp_build_llvm_texture_residency loads the bitmap pointer
+ * through gallivm->texture_descriptor -- an argument only the
+ * bindless handle functions have; this wrapper samples through
+ * the classic lp_jit_resources struct instead, whose
+ * lp_jit_texture carries the same pointer in its residency field
+ * (the union slot over the stride arrays, populated for sparse
+ * textures by the resident-table builder from the descriptor).
+ * Load it by byte offset, the descriptor accessor's own
+ * technique. Only called under LP_SAMPLER_RESIDENCY (stex). */
+static LLVMValueRef
+lp_lgpu_tex_residency(struct gallivm_state *gallivm,
+                      LLVMTypeRef resources_type,
+                      LLVMValueRef resources_ptr,
+                      unsigned texture_unit,
+                      LLVMValueRef texture_unit_offset)
+{
+   (void)resources_type;
+   (void)texture_unit_offset;
+   LLVMBuilderRef builder = gallivm->builder;
+   const uint64_t off =
+      offsetof(struct lp_jit_resources, textures) +
+      (uint64_t)texture_unit * sizeof(struct lp_jit_texture) +
+      offsetof(struct lp_jit_texture, residency);
+   LLVMValueRef addr =
+      LLVMBuildPtrToInt(builder, resources_ptr,
+                        LLVMInt64TypeInContext(gallivm->context), "");
+   addr = LLVMBuildAdd(builder, addr,
+                       lp_build_const_int64(gallivm, off), "");
+   LLVMTypeRef residency_type =
+      LLVMPointerType(LLVMInt8TypeInContext(gallivm->context), 0);
+   LLVMValueRef ptr =
+      LLVMBuildIntToPtr(builder, addr,
+                        LLVMPointerType(residency_type, 0), "");
+   return LLVMBuildLoad2(builder, residency_type, ptr, "");
+}
+
+/* Base-offset accessor for the wrapper's dynamic state. The
+ * stock lp_build_llvm_texture_base_offset also reads through
+ * gallivm->texture_descriptor. Through this wrapper's resources
+ * path the sampled entry's base is already the view base, and a
+ * texture descriptor's base_offset is 0 (it is nonzero only for
+ * buffer-backed views, which never take the residency path), so
+ * the offset is 0. Only called under LP_SAMPLER_RESIDENCY. */
+static LLVMValueRef
+lp_lgpu_tex_base_offset(struct gallivm_state *gallivm,
+                        LLVMTypeRef resources_type,
+                        LLVMValueRef resources_ptr,
+                        unsigned texture_unit,
+                        LLVMValueRef texture_unit_offset)
+{
+   (void)resources_type;
+   (void)resources_ptr;
+   (void)texture_unit;
+   (void)texture_unit_offset;
+   return LLVMConstInt(LLVMInt32TypeInContext(gallivm->context), 0,
+                       false);
+}
+
 static lp_lgpu_sample_fn
 lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
                   const struct lp_static_sampler_state *samp_state,
@@ -109,6 +168,11 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
       lp_llvm_sampler_soa_create(&combined, 1);
    struct lp_sampler_dynamic_state *dynamic_state =
       lp_build_sampler_soa_dynamic_state(sampler_soa);
+   /* The stock residency/base_offset accessors read through
+    * gallivm->texture_descriptor (see lp_lgpu_tex_residency);
+    * substitute the resources-path forms above. */
+   dynamic_state->residency = lp_lgpu_tex_residency;
+   dynamic_state->base_offset = lp_lgpu_tex_base_offset;
 
    struct lp_type type;
    memset(&type, 0, sizeof(type));
@@ -216,6 +280,30 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
                                         c * type.length, false) },
          1, "");
       LLVMBuildStore(gallivm->builder, texel_out[c], gep);
+   }
+   if (sample_key & LP_SAMPLER_RESIDENCY) {
+      /* Row 4: the per-lane residency code (the stex group).
+       * gallivm produces it as an i1 vector (the AND of the
+       * per-texel resident bits in lp_build_gather_resident;
+       * nonzero = resident, the lavapipe NIR convention). The
+       * AoS sampling path never assigns texel_out[4]; the native
+       * handle path substitutes all-resident in that case
+       * (lp_texture_handle.c), and this wrapper does the same.
+       * Stored widened to i32 0/1. */
+      LLVMValueRef res32;
+      if (texel_out[4]) {
+         res32 = LLVMBuildZExt(gallivm->builder, texel_out[4],
+                               lp_build_int_vec_type(gallivm, type), "");
+      } else {
+         res32 = lp_build_const_int_vec(gallivm, lp_int_type(type), 1);
+      }
+      LLVMValueRef gep = LLVMBuildGEP2(
+         gallivm->builder, LLVMInt32TypeInContext(gallivm->context),
+         out_ptr,
+         (LLVMValueRef[]){ LLVMConstInt(LLVMInt32TypeInContext(gallivm->context),
+                                        4 * type.length, false) },
+         1, "");
+      LLVMBuildStore(gallivm->builder, res32, gep);
    }
    LLVMBuildRetVoid(gallivm->builder);
 
@@ -817,13 +905,14 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
    if (op->group == LGPU_IATOM_FUNCT5)
       return lp_lgpu_tex_iatom(ctx, w, op);
    const unsigned f3 = op->funct3;
-   if (f3 == LGPU_TEX_F3_STORE)
+   const bool sparse = op->group == LGPU_STEX_FUNCT5;
+   if (!sparse && f3 == LGPU_TEX_F3_STORE)
       return lp_lgpu_tex_store(ctx, w, op);
    const uint32_t part = op->active & ~op->exited;
    if (!part)
       return true;
 
-   if (f3 == LGPU_TEX_F3_SIZE) {
+   if (!sparse && f3 == LGPU_TEX_F3_SIZE) {
       for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
          if (!(part & (1u << l)))
             continue;
@@ -869,7 +958,7 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                          f3 == LGPU_TEX_F3_LOAD;
    const bool has_lod = f3 == LGPU_TEX_F3_SAMPLE_LOD ||
                         f3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch;
-   if (has_lod && base + 4 > 31)
+   if ((has_lod || sparse) && base + 4 > 31)
       return false;
    if (lp_lgpu_tex_vector_length() != 8)
       return false;
@@ -922,6 +1011,7 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       bool shadow;       /* group's sampler has compare mode on */
       bool ms;           /* group's texture is multisample */
       bool use_offsets;  /* some lane staged a nonzero texel offset */
+      bool fill_resident; /* stex on an entry with no residency bitmap */
       unsigned cmp_slot; /* f-slot of the shadow comparator */
       unsigned off_slot; /* f-slot of offset component 0 */
    } groups[LP_LGPU_WARP_WIDTH];
@@ -980,6 +1070,30 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       const struct lp_texture_functions *funcs =
          ctx->img_entry_funcs[groups[g].img_entry];
       unsigned gkey = sample_key;
+      /* Residency is a per-entry property. In lp_jit_texture the
+       * residency bitmap pointer shares a union with the row/img
+       * stride arrays: it is a pointer only when the entry's
+       * resource is sparse -- the condition gallivm itself tests
+       * (static_texture_state.tiled, set from
+       * PIPE_RESOURCE_FLAG_SPARSE) before gathering from it in
+       * the image path. For a plain resource the union holds
+       * row_stride[0] (0x100 for a 64-wide r32ui face), and
+       * gallivm's gather would dereference it as an address.
+       * A sparse op on a plain resource has no bitmap to gather
+       * from and every texel is resident by definition; mirror
+       * the native convention (lp_texture_handle.c substitutes
+       * all-resident when no residency value is produced): ask
+       * the service for the bitmap gather only for sparse
+       * entries, and fill the resident code in the writeback
+       * otherwise. (Sparse storage entries never reach here:
+       * the table builder refuses to publish them.) */
+      groups[g].fill_resident = false;
+      if (sparse) {
+         if (funcs->state.static_state.tiled)
+            gkey |= LP_SAMPLER_RESIDENCY;
+         else
+            groups[g].fill_resident = true;
+      }
       groups[g].shadow = false;
       if (!is_fetch &&
           ctx->samp_entry_static[groups[g].samp_entry].compare_mode !=
@@ -1046,7 +1160,7 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          _Alignas(32) float lod[8];
          _Alignas(32) int32_t offsets[3][8];
          _Alignas(32) int32_t ms_index[8];
-         _Alignas(32) float out[4][8];
+         _Alignas(32) float out[5][8];
          for (unsigned c = 0; c < 5; c++)
             for (unsigned i = 0; i < 8; i++) {
                const uint32_t bits = c < 4
@@ -1090,6 +1204,25 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
             const unsigned l = block * 8 + i;
             for (unsigned c = 0; c < 4; c++)
                w->f[l][base + c] = lp_lgpu_box_f32(out[c][i]);
+            if (sparse) {
+               /* The residency code lands at f[base+4], after
+                * the op's inputs (the lod/bias/level scalar, or
+                * the shadow comparator staged in that slot) have
+                * been consumed above. Row 4 of the out buffer
+                * holds the code as i32 bits; box_f32 moves the
+                * bits unchanged. When the group's entry has no
+                * residency bitmap the service function was fetched
+                * without LP_SAMPLER_RESIDENCY and never wrote
+                * row 4: the code is the resident constant 1. */
+               if (groups[g].fill_resident) {
+                  const uint32_t one = 1;
+                  float bits;
+                  memcpy(&bits, &one, 4);
+                  w->f[l][base + 4] = lp_lgpu_box_f32(bits);
+               } else {
+                  w->f[l][base + 4] = lp_lgpu_box_f32(out[4][i]);
+               }
+            }
          }
       }
    }
@@ -1244,6 +1377,14 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
             ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
+            if (desc->texture.residency)
+               /* Sparse texture: the descriptor carries the
+                * residency bitmap pointer (the dynamic state's
+                * copy is NULLed for tiled textures); the dyn
+                * state's residency field is the union slot over
+                * the strides, unused for tiled addressing. */
+               ctx->img_entry_dyn[ctx->nr_img_entries].residency =
+                  desc->texture.residency;
             ctx->nr_img_entries++;
          } else for (unsigned l = first; l <= last; l++) {
             struct lp_lgpu_img_desc *d = (struct lp_lgpu_img_desc *)
@@ -1264,6 +1405,9 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
             ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
+            if (desc->texture.residency)
+               ctx->img_entry_dyn[ctx->nr_img_entries].residency =
+                  desc->texture.residency;
             ctx->nr_img_entries++;
          }
          params[first_handle_qw + s] =

@@ -40,7 +40,8 @@ struct lp_lgpu_warp_state;
  * (tex.size/tex.levels, funct3 == LGPU_TEX_F3_SIZE). group is the
  * funct7 low-5 group tag: LGPU_TEX_FUNCT5 for the tex group,
  * LGPU_IATOM_FUNCT5 for the iatom group (image atomics; pinned
- * 2026-12-07, ruling (a')). */
+ * 2026-12-07, ruling (a')), LGPU_STEX_FUNCT5 for the stex group
+ * (sparse tex/image forms; pinned 2026-12-07). */
 struct lp_lgpu_tex_op {
    unsigned group;
    unsigned funct3;

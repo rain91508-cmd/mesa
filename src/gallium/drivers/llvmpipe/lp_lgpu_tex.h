@@ -45,7 +45,9 @@ struct lp_static_texture_state;
  * for BIAS/EXPLICIT keys, may be NULL otherwise), offsets is SoA
  * [3][8] texel offsets (read only under the OFFSETS key, may be NULL
  * otherwise), ms_index is [8] (read only under the FETCH_MS key, may
- * be NULL otherwise), out is SoA [4][8]. The vector length baked into
+ * be NULL otherwise), out is SoA [5][8]: rows 0..3 the texel,
+ * row 4 the residency code as i32 0/1 (written only under the
+ * LP_SAMPLER_RESIDENCY key, for the stex group). The vector length baked into
  * the JIT function is MIN2(lp_native_vector_width / 32, 16) == 8 on
  * the reference host; lp_lgpu_tex_vector_length() exposes it. */
 typedef void (*lp_lgpu_sample_fn)(const struct lp_jit_resources *res,
@@ -125,8 +127,9 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          uint8_t *img_table, uint8_t *samp_table);
 
 /* The interpreter tex callback (tex.sample / .lod / .bias /
- * .gather / .fetch / .load / .store / .size / .levels, and the
- * iatom group's image atomic RMWs, dispatched on op->group),
+ * .gather / .fetch / .load / .store / .size / .levels, the stex
+ * group's sparse forms, and the iatom group's image atomic RMWs,
+ * dispatched on op->group),
  * installed by both shims with a struct lp_lgpu_tex_ctx as the
  * opaque. */
 bool lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
