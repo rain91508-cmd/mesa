@@ -97,6 +97,33 @@
 #define LGPU_STEX_F3_FETCH 4u
 #define LGPU_STEX_F3_LOAD 5u
 
+/* spr transfer group (custom-1, funct7 = (aux<<5)|LGPU_SPRX_FUNCT5;
+ * aux = form (bit0 direction: 0 = spr.st GPR->SPR, 1 = spr.ld
+ * SPR->GPR; bit1 = sync form); the 8-bit slot mask rides in
+ * rs2 (mask[4:0]) and funct3 (mask[7:5]); rs1 = bank, rd = GPR
+ * base; popcount(mask) <= 4 required, mask = 0 legal (a pure
+ * wait in the sync form); pinned 2026-12-08 ahead of Landing 2
+ * of the SPR redesign (docs/LGPU_SPR_RV32_Design.md), execution
+ * reserved. */
+#define LGPU_SPRX_FUNCT5 0x06u
+#define LGPU_SPRX_AUX_ST 0u
+#define LGPU_SPRX_AUX_LD 1u
+#define LGPU_SPRX_AUX_ST_SYNC 2u
+#define LGPU_SPRX_AUX_LD_SYNC 3u
+#define LGPU_SPR_BANKS 32u
+#define LGPU_SPR_BANK_SLOTS 8u
+
+/* spr push/pop group (custom-1, funct7 = (aux<<5)|LGPU_SPRPP_FUNCT5;
+ * funct3 selects push/pop, aux = banks - 1 (0 = one bank, 1 = two
+ * consecutive banks; aux 2/3 reserved); rs1 = first bank,
+ * rs2/rd = 0; pinned 2026-12-08 with the transfer group,
+ * execution reserved. */
+#define LGPU_SPRPP_FUNCT5 0x07u
+#define LGPU_SPRPP_F3_PUSH 0u
+#define LGPU_SPRPP_F3_POP 1u
+#define LGPU_SPRPP_AUX_ONE_BANK 0u
+#define LGPU_SPRPP_AUX_TWO_BANKS 1u
+
 /* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;
  * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query
  * word (ray flags [15:0], cull mask [23:16]); rd = f-group
