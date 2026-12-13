@@ -2,9 +2,11 @@
  * lp_lgpu_interp.c — LGPU Xlgpu warp interpreter (Mesa LGPU sim,
  * S1 + S2). See lp_lgpu_interp.h for the execution model. Encodings
  * of the Xlgpu custom instructions match isa/lgpu_isa.py in the LGPU
- * repo exactly (via the generated lgpu_enc.h). S2 adds the full F/D
- * arithmetic set (OP-FP + the fmadd family) and the interp
- * instruction, covering what the NIR translator's RISC-V output uses.
+ * repo exactly (via the generated lgpu_enc.h). The base is RV32GC
+ * with the Zfinx/Zdinx/Zhinx/Zhinxmin FP family on the x register
+ * file (Landing 1 pivot) and memory goes through the section-6
+ * region table; the OP-FP + fmadd set and the interp instruction
+ * cover what the NIR translator's RISC-V output uses.
  */
 
 #include "lp_lgpu_interp.h"
@@ -60,6 +62,8 @@
  * legitimate stamps. 32M steps is still a hard stop for a truly
  * stuck warp. */
 #define MAX_WARP_STEPS 32000000u
+
+
 /* The mask/PC-stack frame type lives in the header: warp_state
  * embeds the saved stack for bar.wg suspension (S4). Depth equals
  * the warp width (D-ISA-9): every nesting level's restore mask is
@@ -74,37 +78,114 @@ sext(uint64_t v, unsigned bits)
    return (int64_t)((v ^ sign) - sign);
 }
 
-static uint8_t *
-translate(struct lp_lgpu_warp_state *w, uint64_t addr)
+/* GPU address -> host backing (spec section 6): the SLM aperture
+ * maps to the shim's scratch buffer; any other address must fall
+ * inside one registered region. Returns NULL for an unmapped
+ * address (the caller records the clean fault). */
+static const uint8_t *
+translate(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size)
 {
-   if (addr >= LP_LGPU_SLM_APERTURE_BASE &&
-       addr < LP_LGPU_SLM_APERTURE_BASE + w->slm_size && w->slm)
-      return w->slm + (addr - LP_LGPU_SLM_APERTURE_BASE);
-   return (uint8_t *)(uintptr_t)addr;
+   if (addr >= LP_LGPU_SLM_APERTURE_BASE && w->slm) {
+      const uint32_t off = addr - LP_LGPU_SLM_APERTURE_BASE;
+      if (off < w->slm_size && size <= w->slm_size - off)
+         return w->slm + off;
+      return NULL;
+   }
+   if (w->region_cache >= 0 && (unsigned)w->region_cache < w->nr_regions) {
+      const struct lp_lgpu_region *r = &w->regions[w->region_cache];
+      const uint32_t off = addr - r->base;
+      if (off < r->size && size <= r->size - off)
+         return r->host + off;
+   }
+   /* The table is sorted by base (the registry appends in
+    * bump-allocation order): binary-search for the last region
+    * whose base is <= addr, then verify containment. */
+   unsigned lo = 0, hi = w->nr_regions;
+   while (lo < hi) {
+      const unsigned mid = lo + (hi - lo) / 2;
+      if (w->regions[mid].base <= addr)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   if (lo > 0) {
+      const struct lp_lgpu_region *r = &w->regions[lo - 1];
+      const uint32_t off = addr - r->base;
+      if (off < r->size && size <= r->size - off) {
+         w->region_cache = (int)(lo - 1);
+         return r->host + off;
+      }
+   }
+   /* Regions may overlap (the registry assigns a fresh entry to
+    * a range an older entry only partially overlaps -- the
+    * shims' stack temporaries), in which case the sorted-order
+    * candidate is not necessarily the containing region: fall
+    * back to a full scan before faulting. */
+   for (unsigned i = 0; i < w->nr_regions; i++) {
+      const struct lp_lgpu_region *r = &w->regions[i];
+      const uint32_t off = addr - r->base;
+      if (off < r->size && size <= r->size - off) {
+         w->region_cache = (int)i;
+         return r->host + off;
+      }
+   }
+   return NULL;
 }
 
-static uint64_t
-load_mem(struct lp_lgpu_warp_state *w, uint64_t addr, unsigned size,
-         bool sign_extend)
+uint8_t *
+lp_lgpu_host_ptr(struct lp_lgpu_warp_state *w, uint32_t addr,
+                 uint32_t size)
 {
-   uint64_t v = 0;
-   memcpy(&v, translate(w, addr), size);
+   return (uint8_t *)translate(w, addr, size);
+}
+
+/* Validate one memory access: on failure record the clean fault
+ * (faulting GPU address + access kind) and return false. */
+static bool
+mem_check(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
+          unsigned access)
+{
+   if (translate(w, addr, size))
+      return true;
+   w->fault_addr = addr;
+   w->fault_access = access;
+   return false;
+}
+
+static bool
+load_mem(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
+         bool sign_extend, uint32_t *out)
+{
+   const uint8_t *p = translate(w, addr, size);
+   if (!p) {
+      w->fault_addr = addr;
+      w->fault_access = LP_LGPU_FAULT_LOAD;
+      return false;
+   }
+   uint32_t v = 0;
+   memcpy(&v, p, size);
    if (sign_extend) {
       if (size == 1)
-         v = (uint64_t)(int64_t)(int8_t)v;
+         v = (uint32_t)(int32_t)(int8_t)v;
       else if (size == 2)
-         v = (uint64_t)(int64_t)(int16_t)v;
-      else if (size == 4)
-         v = (uint64_t)(int64_t)(int32_t)v;
+         v = (uint32_t)(int32_t)(int16_t)v;
    }
-   return v;
+   *out = v;
+   return true;
 }
 
-static void
-store_mem(struct lp_lgpu_warp_state *w, uint64_t addr, uint64_t v,
+static bool
+store_mem(struct lp_lgpu_warp_state *w, uint32_t addr, uint32_t v,
           unsigned size)
 {
-   memcpy(translate(w, addr), &v, size);
+   const uint8_t *p = translate(w, addr, size);
+   if (!p) {
+      w->fault_addr = addr;
+      w->fault_access = LP_LGPU_FAULT_STORE;
+      return false;
+   }
+   memcpy((uint8_t *)p, &v, size);
+   return true;
 }
 
 /* Killed-gate exemption for a lane's own stack window: a store
@@ -119,42 +200,43 @@ store_mem(struct lp_lgpu_warp_state *w, uint64_t addr, uint64_t v,
  * arena the shim provisioned -- never a hard-coded size. */
 static bool
 in_own_stack(struct lp_lgpu_warp_state *w, unsigned lane,
-             uint64_t addr, unsigned size)
+             uint32_t addr, unsigned size)
 {
-   if (!w->stack_base || !w->stack_stride)
+   if (!w->stack_stride)
       return false;
-   const uint64_t base = (uint64_t)(uintptr_t)w->stack_base +
-                         (uint64_t)lane * w->stack_stride;
-   const uint64_t off = addr - base;
+   const uint32_t base = w->stack_gpu_base + lane * w->stack_stride;
+   const uint32_t off = addr - base;
    return off < w->stack_stride && size <= w->stack_stride - off;
 }
 
-/* FP register helpers. f[] holds FLEN=64 values; 32-bit floats are
- * NaN-boxed (upper bits all ones) per the RISC-V spec. */
+/* FP helpers (Zfinx family): FP values are bit patterns in the x
+ * registers. A float is the register itself; a double is an
+ * even-odd register pair (low word in the even register); a half
+ * is the low 16 bits of a register, NaN-boxed (upper bits all
+ * ones) per the Zhinx spec. */
 static float
-f32_of(uint64_t v)
+f32_of(uint32_t bits)
 {
-   const uint32_t bits = (uint32_t)v;
    float f;
    memcpy(&f, &bits, 4);
    return f;
 }
 
-static uint64_t
-box_f32(float f)
+static uint32_t
+bits_f32(float f)
 {
    uint32_t bits;
    memcpy(&bits, &f, 4);
-   return 0xFFFFFFFF00000000ull | bits;
+   return bits;
 }
 
 /* Exact IEEE half -> float conversion: every half value is exactly
  * representable as a float. NaN payloads are shifted up; canon_s at
  * the use site canonicalizes them like every other FP op here. */
 static float
-f32_of_f16(uint64_t v)
+f32_of_f16(uint32_t v)
 {
-   const uint32_t h = (uint32_t)v & 0xFFFFu;
+   const uint32_t h = v & 0xFFFFu;
    const uint32_t sign = (h & 0x8000u) << 16;
    const unsigned exp = (h >> 10) & 0x1Fu;
    uint32_t frac = h & 0x3FFu;
@@ -177,6 +259,54 @@ f32_of_f16(uint64_t v)
       bits = sign | ((exp + 112u) << 23) | (frac << 13);
    }
    return f32_of(bits);
+}
+
+/* Exact float -> half conversion, round-to-nearest-even (the
+ * interpreter's arithmetic mode throughout; subnormal outputs and
+ * overflow-to-inf included). Returns the raw 16-bit pattern. */
+static uint16_t
+f16_of_f32(float f)
+{
+   const uint32_t x = bits_f32(f);
+   const uint32_t sign = (x >> 16) & 0x8000u;
+   const int exp = (int)((x >> 23) & 0xFFu) - 112; /* half-biased */
+   uint32_t frac = x & 0x7FFFFFu;
+   if (exp >= 31)
+      return (uint16_t)(sign | 0x7C00u |
+                        (frac ? (0x200u | (frac >> 13)) : 0u));
+   if (exp <= 0) {
+      if (exp < -10)
+         return (uint16_t)sign; /* underflows to signed zero */
+      /* Subnormal half: shift the significand down with rounding. */
+      frac |= 0x800000u;
+      const unsigned shift = 14u - (unsigned)exp;
+      const uint32_t halfway = 1u << (shift - 1);
+      const uint32_t rem = frac & ((1u << shift) - 1u);
+      frac >>= shift;
+      if (rem > halfway || (rem == halfway && (frac & 1u)))
+         frac++;
+      return (uint16_t)(sign | frac);
+   }
+   const uint32_t rem = frac & 0x1FFFu;
+   frac >>= 13;
+   if (rem > 0x1000u || (rem == 0x1000u && (frac & 1u))) {
+      frac++;
+      if (frac == 0x400u) {
+         frac = 0;
+         if (exp + 1 >= 31)
+            return (uint16_t)(sign | 0x7C00u);
+         return (uint16_t)(sign | ((uint32_t)(exp + 1) << 10));
+      }
+   }
+   return (uint16_t)(sign | ((uint32_t)exp << 10) | frac);
+}
+
+/* Zhinx register form of a half result: low 16 bits, upper bits
+ * NaN-boxed to all ones. */
+static uint32_t
+box_f16(float f)
+{
+   return 0xFFFF0000u | f16_of_f32(f);
 }
 
 static double
@@ -709,12 +839,12 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       case 0x37: /* LUI */
          for (unsigned l = 0; l < 32; l++)
             if (active & (1u << l))
-               w->x[l][rd] = (uint64_t)(int64_t)(int32_t)(insn & 0xFFFFF000u);
+               w->x[l][rd] = insn & 0xFFFFF000u;
          break;
       case 0x17: /* AUIPC */
          for (unsigned l = 0; l < 32; l++)
             if (active & (1u << l))
-               w->x[l][rd] = pc + (uint64_t)(int64_t)(int32_t)(insn & 0xFFFFF000u);
+               w->x[l][rd] = pc + (insn & 0xFFFFF000u);
          break;
       case 0x6F: { /* JAL */
          const int64_t off = sext((((insn >> 31) & 1) << 20) |
@@ -736,7 +866,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
-            const uint32_t t = (uint32_t)((w->x[l][rs1] + imm) & ~1ull);
+            const uint32_t t = (w->x[l][rs1] + (uint32_t)imm) & ~1u;
             if (first) {
                target = t;
                first = false;
@@ -755,13 +885,13 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
-            const uint64_t a = w->x[l][rs1], b = w->x[l][rs2];
+            const uint32_t a = w->x[l][rs1], b = w->x[l][rs2];
             bool cond;
             switch (f3) {
             case 0: cond = a == b; break;
             case 1: cond = a != b; break;
-            case 4: cond = (int64_t)a < (int64_t)b; break;
-            case 5: cond = (int64_t)a >= (int64_t)b; break;
+            case 4: cond = (int32_t)a < (int32_t)b; break;
+            case 5: cond = (int32_t)a >= (int32_t)b; break;
             case 6: cond = a < b; break;
             case 7: cond = a >= b; break;
             default: FAULT();
@@ -814,7 +944,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          }
          break;
       }
-      case 0x03: { /* loads */
+      case 0x03: { /* loads (RV32: no LD) */
          const int64_t imm = sext(insn >> 20, 12);
          unsigned size;
          bool sign;
@@ -822,108 +952,140 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          case 0: size = 1; sign = true; break;
          case 1: size = 2; sign = true; break;
          case 2: size = 4; sign = true; break;
-         case 3: size = 8; sign = false; break;
          case 4: size = 1; sign = false; break;
          case 5: size = 2; sign = false; break;
          case 6: size = 4; sign = false; break;
          default: FAULT();
          }
-         for (unsigned l = 0; l < 32; l++)
-            if (active & (1u << l))
-               w->x[l][rd] = load_mem(w, w->x[l][rs1] + imm, size, sign);
+         for (unsigned l = 0; l < 32; l++) {
+            if (!(active & (1u << l)))
+               continue;
+            uint32_t v;
+            if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, size, sign, &v))
+               FAULT();
+            w->x[l][rd] = v;
+         }
          break;
       }
-      case 0x23: { /* stores */
+      case 0x23: { /* stores (RV32: no SD) */
          const int64_t imm = sext(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12);
          unsigned size;
          switch (f3) {
          case 0: size = 1; break;
          case 1: size = 2; break;
          case 2: size = 4; break;
-         case 3: size = 8; break;
          default: FAULT();
          }
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
-            const uint64_t addr = w->x[l][rs1] + imm;
+            const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
             if (!(killed & (1u << l)) || in_own_stack(w, l, addr, size))
-               store_mem(w, addr, w->x[l][rs2], size);
+               if (!store_mem(w, addr, w->x[l][rs2], size))
+                  FAULT();
          }
          break;
       }
-      case 0x07: { /* FP loads: FLH / FLW / FLD */
+      case 0x07: { /* FP loads: FLH / FLW / FLD (Zhinx family: the
+                    * destination is the x register file; FLD writes
+                    * an even-odd pair) */
          const int64_t imm = sext(insn >> 20, 12);
          if (f3 == 1) {
-            for (unsigned l = 0; l < 32; l++)
-               if (active & (1u << l))
-                  w->f[l][rd] = 0xFFFFFFFFFFFF0000ull |
-                                load_mem(w, w->x[l][rs1] + imm, 2, false);
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               uint32_t v;
+               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 2, false, &v))
+                  FAULT();
+               w->x[l][rd] = 0xFFFF0000u | v;
+            }
          } else if (f3 == 2) {
-            for (unsigned l = 0; l < 32; l++)
-               if (active & (1u << l))
-                  w->f[l][rd] = 0xFFFFFFFF00000000ull |
-                                load_mem(w, w->x[l][rs1] + imm, 4, false);
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               uint32_t v;
+               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false, &v))
+                  FAULT();
+               w->x[l][rd] = v;
+            }
          } else if (f3 == 3) {
-            for (unsigned l = 0; l < 32; l++)
-               if (active & (1u << l))
-                  w->f[l][rd] = load_mem(w, w->x[l][rs1] + imm, 8, false);
+            if (rd & 1)
+               FAULT(); /* Zdinx pair base must be even */
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               uint32_t lo, hi;
+               if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false, &lo) ||
+                   !load_mem(w, w->x[l][rs1] + (uint32_t)imm + 4, 4, false, &hi))
+                  FAULT();
+               w->x[l][rd] = lo;
+               w->x[l][rd + 1] = hi;
+            }
          } else {
             FAULT();
          }
          break;
       }
-      case 0x27: { /* FP stores: FSW / FSD */
+      case 0x27: { /* FP stores: FSH / FSW / FSD */
          const int64_t imm = sext(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12);
-         if (f3 == 2) {
+         if (f3 == 1 || f3 == 2) {
+            const unsigned size = f3 == 1 ? 2 : 4;
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)))
                   continue;
-               const uint64_t addr = w->x[l][rs1] + imm;
-               if (!(killed & (1u << l)) || in_own_stack(w, l, addr, 4))
-                  store_mem(w, addr, (uint32_t)w->f[l][rs2], 4);
+               const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
+               if (!(killed & (1u << l)) || in_own_stack(w, l, addr, size))
+                  if (!store_mem(w, addr, w->x[l][rs2], size))
+                     FAULT();
             }
          } else if (f3 == 3) {
+            if (rs2 & 1)
+               FAULT();
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)))
                   continue;
-               const uint64_t addr = w->x[l][rs1] + imm;
-               if (!(killed & (1u << l)) || in_own_stack(w, l, addr, 8))
-                  store_mem(w, addr, w->f[l][rs2], 8);
+               const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
+               if (!(killed & (1u << l)) || in_own_stack(w, l, addr, 8)) {
+                  if (!store_mem(w, addr, w->x[l][rs2], 4) ||
+                      !store_mem(w, addr + 4, w->x[l][rs2 + 1], 4))
+                     FAULT();
+               }
             }
          } else {
             FAULT();
          }
          break;
       }
-      case 0x13:   /* OP-IMM */
-      case 0x1B: { /* OP-IMM-32 */
-         const bool w32 = opcode == 0x1B;
-         const int64_t imm = sext(insn >> 20, 12);
+      case 0x1B: /* OP-IMM-32 does not exist on RV32 */
+         FAULT();
+      case 0x13: { /* OP-IMM */
+         const uint32_t imm = (uint32_t)sext(insn >> 20, 12);
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
-            const uint64_t a = w->x[l][rs1];
-            uint64_t r;
+            const uint32_t a = w->x[l][rs1];
+            uint32_t r;
             switch (f3) {
-            case 0: r = w32 ? (uint64_t)(int64_t)(int32_t)(a + imm) : a + imm; break;
-            case 2: r = (int64_t)a < imm; break;
-            case 3: r = a < (uint64_t)imm; break;
+            case 0: r = a + imm; break;
+            case 2: r = (int32_t)a < (int32_t)imm; break;
+            case 3: r = a < imm; break;
             case 4: r = a ^ imm; break;
             case 6: r = a | imm; break;
             case 7: r = a & imm; break;
             case 1: {
-               const unsigned sh = w32 ? (insn >> 20) & 0x1F : (insn >> 20) & 0x3F;
-               r = w32 ? (uint64_t)(int64_t)(int32_t)((uint32_t)a << sh) : a << sh;
+               if (f7 != 0)
+                  FAULT();
+               r = a << ((insn >> 20) & 0x1F);
                break;
             }
             case 5: {
-               const unsigned sh = w32 ? (insn >> 20) & 0x1F : (insn >> 20) & 0x3F;
-               if ((insn >> 30) & 1)
-                  r = w32 ? (uint64_t)(int64_t)((int32_t)a >> sh)
-                          : (uint64_t)((int64_t)a >> sh);
+               const unsigned sh = (insn >> 20) & 0x1F;
+               if (f7 == 0x00)
+                  r = a >> sh;
+               else if (f7 == 0x20)
+                  r = (uint32_t)((int32_t)a >> sh);
                else
-                  r = w32 ? (uint64_t)(int64_t)(int32_t)((uint32_t)a >> sh) : a >> sh;
+                  FAULT();
                break;
             }
             default: FAULT();
@@ -932,73 +1094,53 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          }
          break;
       }
-      case 0x33:   /* OP */
-      case 0x3B: { /* OP-32 */
-         const bool w32 = opcode == 0x3B;
+      case 0x3B: /* OP-32 does not exist on RV32 */
+         FAULT();
+      case 0x33: { /* OP */
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
-            const uint64_t a = w->x[l][rs1], b = w->x[l][rs2];
-            uint64_t r;
+            const uint32_t a = w->x[l][rs1], b = w->x[l][rs2];
+            uint32_t r;
             if (f7 == 0x01) { /* M extension */
-               const int64_t sa = w32 ? (int32_t)a : (int64_t)a;
-               const int64_t sb = w32 ? (int32_t)b : (int64_t)b;
-               const uint64_t ua = w32 ? (uint32_t)a : a;
-               const uint64_t ub = w32 ? (uint32_t)b : b;
+               const int32_t sa = (int32_t)a, sb = (int32_t)b;
                switch (f3) {
-               case 0: r = w32 ? (uint64_t)(int64_t)(int32_t)(ua * ub) : a * b; break;
-               case 1: r = (uint64_t)(((__int128)sa * sb) >> 64); break;
-               case 2: r = (uint64_t)(((__int128)sa * (unsigned __int128)ub) >> 64); break;
-               case 3: r = (uint64_t)(((unsigned __int128)ua * ub) >> 64); break;
+               case 0: r = a * b; break;
+               case 1: r = (uint32_t)(((int64_t)sa * sb) >> 32); break;
+               case 2: r = (uint32_t)(((int64_t)sa * (uint64_t)b) >> 32); break;
+               case 3: r = (uint32_t)(((uint64_t)a * b) >> 32); break;
                case 4:
-                  if (ub == 0)
-                     r = ~0ull;
-                  else if (!w32 && sa == INT64_MIN && sb == -1)
-                     r = (uint64_t)sa; /* RISC-V: overflow quotient = dividend */
-                  else
-                     r = (uint64_t)(sa / sb);
-                  if (w32) r = (uint64_t)(int64_t)(int32_t)r;
+                  r = b == 0 ? 0xFFFFFFFFu
+                             : (sa == INT32_MIN && sb == -1)
+                                   ? a /* overflow quotient = dividend */
+                                   : (uint32_t)(sa / sb);
                   break;
-               case 5: r = ub == 0 ? ~0ull : ua / ub; if (w32) r = (uint64_t)(int64_t)(int32_t)r; break;
+               case 5: r = b == 0 ? 0xFFFFFFFFu : a / b; break;
                case 6:
-                  if (ub == 0)
-                     r = ua;
-                  else if (!w32 && sa == INT64_MIN && sb == -1)
-                     r = 0;
-                  else
-                     r = (uint64_t)(sa % sb);
-                  if (w32) r = (uint64_t)(int64_t)(int32_t)r;
+                  r = b == 0 ? a
+                             : (sa == INT32_MIN && sb == -1)
+                                   ? 0
+                                   : (uint32_t)(sa % sb);
                   break;
-               case 7: r = ub == 0 ? ua : ua % ub; if (w32) r = (uint64_t)(int64_t)(int32_t)r; break;
+               case 7: r = b == 0 ? a : a % b; break;
                default: FAULT();
                }
-               if (w32 && f3 >= 1 && f3 <= 3)
-                  FAULT(); /* no mulh forms in OP-32 */
             } else if (f7 == 0x00 || f7 == 0x20) {
                const bool sub = f7 == 0x20 && f3 == 0;
                const bool sra = f7 == 0x20 && f3 == 5;
                if (f7 == 0x20 && !sub && !sra)
                   FAULT();
-               if (w32 && f3 != 0 && f3 != 1 && f3 != 5)
-                  FAULT(); /* OP-32 has no slt/sltu/xor/or/and word forms */
-               const unsigned sh = w32 ? (b & 0x1F) : (b & 0x3F);
+               const unsigned sh = b & 0x1F;
                switch (f3) {
                case 0: r = sub ? a - b : a + b; break;
                case 1: r = a << sh; break;
-               case 2: r = (int64_t)a < (int64_t)b; break;
+               case 2: r = (int32_t)a < (int32_t)b; break;
                case 3: r = a < b; break;
                case 4: r = a ^ b; break;
-               case 5: r = sra ? (uint64_t)((int64_t)a >> sh) : a >> sh; break;
+               case 5: r = sra ? (uint32_t)((int32_t)a >> sh) : a >> sh; break;
                case 6: r = a | b; break;
                case 7: r = a & b; break;
                default: FAULT();
-               }
-               if (w32) {
-                  if (f3 == 1)
-                     r = (uint32_t)a << sh;
-                  else if (f3 == 5)
-                     r = sra ? (uint32_t)((int32_t)a >> sh) : (uint32_t)a >> sh;
-                  r = (uint64_t)(int64_t)(int32_t)r;
                }
             } else {
                FAULT();
@@ -1007,246 +1149,339 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          }
          break;
       }
-      case 0x2F: { /* AMO (A extension): the interpreter issues
-                   * each lane's AMO to the shim's atomic provider
-                   * as ONE request; the provider performs the
-                   * read-modify-write indivisibly on the memory
-                   * side (scope is by address, ISA section 5.5)
-                   * and returns the old value. aq/rl bits are not
+      case 0x2F: { /* AMO (A extension + Zacas): the interpreter
+                   * issues each lane's AMO to the shim's atomic
+                   * provider as ONE request; the provider performs
+                   * the read-modify-write indivisibly on the memory
+                   * side (scope is by address, ISA section 5.5) and
+                   * returns the old value. aq/rl bits are not
                    * modeled. Lanes serialize in lane order. Killed
                    * lanes lose the side effect, like stores: they
                    * read the current value and issue no request.
-                   * LR/SC are outside the ISA (D-ISA-2) and
-                   * fault, as does an AMO with no provider bound. */
+                   * LR/SC are outside the ISA (D-ISA-2) and fault,
+                   * as does an AMO with no provider bound. Plain
+                   * AMOs are word-sized on RV32; the doubleword
+                   * form exists only for AMOCAS (funct5 00101),
+                   * whose comparand is the rd operand's contents
+                   * (the rd pair also receives the old value),
+                   * whose new value is rs2, and whose register
+                   * operands are even-odd pairs for the .D form. */
          const unsigned amo_op = f7 >> 2;
+         const bool cas = amo_op == 0x05;
          unsigned size;
          if (f3 == 2) size = 4;
-         else if (f3 == 3) size = 8;
+         else if (f3 == 3 && cas) size = 8;
          else FAULT();
          if (amo_op == 0x02 || amo_op == 0x03)  /* lr / sc */
             FAULT();
          switch (amo_op) {
-         case 0x00: case 0x01: case 0x04: case 0x08: case 0x0C:
-         case 0x10: case 0x14: case 0x18: case 0x1C:
+         case 0x00: case 0x01: case 0x04: case 0x05: case 0x08:
+         case 0x0C: case 0x10: case 0x14: case 0x18: case 0x1C:
             break;
          default:
             FAULT();
          }
+         if (size == 8 && ((rd & 1) || (rs2 & 1)))
+            FAULT(); /* Zacas .D operands are even-odd pairs */
          if (!w->atomic_op)
             FAULT();
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
-            const uint64_t addr = w->x[l][rs1];
-            const uint64_t rhs = w->x[l][rs2];
+            const uint32_t addr = w->x[l][rs1];
+            if (!mem_check(w, addr, size, LP_LGPU_FAULT_AMO))
+               FAULT();
             uint64_t old;
-            if (killed & (1u << l))
-               old = load_mem(w, addr, size, false);
-            else
+            if (killed & (1u << l)) {
+               uint32_t lo;
+               if (!load_mem(w, addr, 4, false, &lo))
+                  FAULT();
+               old = lo;
+               if (size == 8) {
+                  uint32_t hi;
+                  if (!load_mem(w, addr + 4, 4, false, &hi))
+                     FAULT();
+                  old |= (uint64_t)hi << 32;
+               }
+            } else if (cas) {
+               const uint64_t newv = size == 8
+                     ? (w->x[l][rs2] | ((uint64_t)w->x[l][rs2 + 1] << 32))
+                     : w->x[l][rs2];
+               const uint64_t cmp = size == 8
+                     ? (w->x[l][rd] | ((uint64_t)w->x[l][rd + 1] << 32))
+                     : w->x[l][rd];
                old = w->atomic_op(w->atomic_opaque, w, addr, amo_op,
-                                  size, rhs);
-            if (size == 4)
-               w->x[l][rd] = (uint64_t)(int64_t)(int32_t)(uint32_t)old;
-            else
-               w->x[l][rd] = old;
+                                  size, newv, cmp);
+            } else {
+               old = w->atomic_op(w->atomic_opaque, w, addr, amo_op,
+                                  size, w->x[l][rs2], 0);
+            }
+            if (size == 4) {
+               w->x[l][rd] = (uint32_t)old;
+            } else {
+               w->x[l][rd] = (uint32_t)old;
+               w->x[l][rd + 1] = (uint32_t)(old >> 32);
+            }
          }
          break;
       }
-      case 0x53: { /* OP-FP: F/D arithmetic, conversions, moves */
-         /* NOTE: S1 had the fmv funct7 pair swapped (it decoded 0x70
-          * as fmv.w.x); the RISC-V spec — and LLVM's output, checked
-          * against llvm-mc — is 0x70 = FMV.X.W, 0x78 = FMV.W.X. S1's
-          * shaders never used either form, so the swap was latent;
-          * S2's translated code uses both heavily. Fixed here. */
+      case 0x53: { /* OP-FP: Zfinx/Zdinx/Zhinx arithmetic,
+                    * conversions, compares and class, all on the
+                    * x register file (FP values are bit patterns;
+                    * doubles in even-odd pairs — an odd pair base
+                    * is a reserved encoding and faults). The fmv
+                    * cross-file forms do not exist under Zfinx (a
+                    * bitcast is a register move) and fault. */
          const unsigned rs2f = (insn >> 20) & 0x1F;
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
-            const uint64_t fa = w->f[l][rs1], fb = w->f[l][rs2];
+            const uint32_t xa = w->x[l][rs1], xb = w->x[l][rs2];
+#define LGPU_PAIR(r) (w->x[l][r] | ((uint64_t)w->x[l][(r) + 1] << 32))
+/* SETPAIR must evaluate v exactly once: several call sites pass
+ * an expression that reads a source pair (LGPU_PAIR(rs1/rs2)),
+ * and rd normally overlaps a source pair in two-address FP code.
+ * Evaluating v once per half (the original form) re-read the
+ * source pair after the low-word store had overwritten its low
+ * half, corrupting the high word of every such result (defect 7:
+ * the fround_even magic sequence's fsub.d rd==rs2 among them). */
+#define LGPU_SETPAIR(r, v) do { \
+               const uint64_t setpair_v_ = (v); \
+               w->x[l][r] = (uint32_t)setpair_v_; \
+               w->x[l][(r) + 1] = (uint32_t)(setpair_v_ >> 32); \
+            } while (0)
+#define LGPU_EVEN3() do { \
+               if ((rd | rs1 | rs2) & 1) FAULT(); \
+            } while (0)
             switch (f7) {
-            case 0x00: w->f[l][rd] = box_f32(canon_s(f32_of(fa) + f32_of(fb))); break;
-            case 0x01: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) + f64_of(fb))); break;
-            case 0x04: w->f[l][rd] = box_f32(canon_s(f32_of(fa) - f32_of(fb))); break;
-            case 0x05: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) - f64_of(fb))); break;
-            case 0x08: w->f[l][rd] = box_f32(canon_s(f32_of(fa) * f32_of(fb))); break;
-            case 0x09: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) * f64_of(fb))); break;
-            case 0x0C: w->f[l][rd] = box_f32(canon_s(f32_of(fa) / f32_of(fb))); break;
-            case 0x0D: w->f[l][rd] = bits_f64(canon_d(f64_of(fa) / f64_of(fb))); break;
+            case 0x00: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) + f32_of(xb))); break;
+            case 0x01:
+               LGPU_EVEN3();
+               LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) + f64_of(LGPU_PAIR(rs2)))));
+               break;
+            case 0x02: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) + f32_of_f16(xb))); break;
+            case 0x04: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) - f32_of(xb))); break;
+            case 0x05:
+               LGPU_EVEN3();
+               LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) - f64_of(LGPU_PAIR(rs2)))));
+               break;
+            case 0x06: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) - f32_of_f16(xb))); break;
+            case 0x08: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) * f32_of(xb))); break;
+            case 0x09:
+               LGPU_EVEN3();
+               LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) * f64_of(LGPU_PAIR(rs2)))));
+               break;
+            case 0x0A: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) * f32_of_f16(xb))); break;
+            case 0x0C: w->x[l][rd] = bits_f32(canon_s(f32_of(xa) / f32_of(xb))); break;
+            case 0x0D:
+               LGPU_EVEN3();
+               LGPU_SETPAIR(rd, bits_f64(canon_d(f64_of(LGPU_PAIR(rs1)) / f64_of(LGPU_PAIR(rs2)))));
+               break;
+            case 0x0E: w->x[l][rd] = box_f16(canon_s(f32_of_f16(xa) / f32_of_f16(xb))); break;
             case 0x2C:
                if (rs2f != 0) FAULT();
-               w->f[l][rd] = box_f32(canon_s(sqrtf(f32_of(fa))));
+               w->x[l][rd] = bits_f32(canon_s(sqrtf(f32_of(xa))));
                break;
             case 0x2D:
-               if (rs2f != 0) FAULT();
-               w->f[l][rd] = bits_f64(canon_d(sqrt(f64_of(fa))));
+               if (rs2f != 0 || (rs1 & 1) || (rd & 1)) FAULT();
+               LGPU_SETPAIR(rd, bits_f64(canon_d(sqrt(f64_of(LGPU_PAIR(rs1))))));
                break;
-            case 0x10: case 0x11: { /* fsgnj.s / fsgnj.d */
-               const bool dbl = f7 == 0x11;
-               const uint64_t mask = dbl ? 0x7FFFFFFFFFFFFFFFull
-                                         : 0x7FFFFFFFull;
-               const uint64_t sign = dbl ? 0x8000000000000000ull
-                                         : 0x80000000ull;
-               uint64_t r;
-               const uint64_t av = dbl ? fa : (uint32_t)fa;
-               const uint64_t bv = dbl ? fb : (uint32_t)fb;
+            case 0x2E:
+               if (rs2f != 0) FAULT();
+               w->x[l][rd] = box_f16(canon_s(sqrtf(f32_of_f16(xa))));
+               break;
+            case 0x10: case 0x11: case 0x12: { /* fsgnj.s / .d / .h */
+               uint32_t r;
+               if (f7 == 0x11) {
+                  LGPU_EVEN3();
+                  const uint64_t av = LGPU_PAIR(rs1), bv = LGPU_PAIR(rs2);
+                  uint64_t rv;
+                  switch (f3) {
+                  case 0: rv = (av & 0x7FFFFFFFFFFFFFFFull) | (bv & 0x8000000000000000ull); break;
+                  case 1: rv = (av & 0x7FFFFFFFFFFFFFFFull) | (~bv & 0x8000000000000000ull); break;
+                  case 2: rv = (av & 0x7FFFFFFFFFFFFFFFull) | ((av ^ bv) & 0x8000000000000000ull); break;
+                  default: FAULT();
+                  }
+                  LGPU_SETPAIR(rd, rv);
+                  break;
+               }
+               const uint32_t mask = f7 == 0x10 ? 0x7FFFFFFFu : 0x7FFFu;
+               const uint32_t sign = f7 == 0x10 ? 0x80000000u : 0x8000u;
                switch (f3) {
-               case 0: r = (av & mask) | (bv & sign); break;
-               case 1: r = (av & mask) | (~bv & sign); break;
-               case 2: r = (av & mask) | ((av ^ bv) & sign); break;
+               case 0: r = (xa & mask) | (xb & sign); break;
+               case 1: r = (xa & mask) | (~xb & sign); break;
+               case 2: r = (xa & mask) | ((xa ^ xb) & sign); break;
                default: FAULT();
                }
-               w->f[l][rd] = dbl ? r : (0xFFFFFFFF00000000ull | r);
+               w->x[l][rd] = f7 == 0x10 ? r : (0xFFFF0000u | r);
                break;
             }
             case 0x14:
-               if (f3 == 0) w->f[l][rd] = box_f32(fmin_s(f32_of(fa), f32_of(fb)));
-               else if (f3 == 1) w->f[l][rd] = box_f32(fmax_s(f32_of(fa), f32_of(fb)));
+               if (f3 == 0) w->x[l][rd] = bits_f32(fmin_s(f32_of(xa), f32_of(xb)));
+               else if (f3 == 1) w->x[l][rd] = bits_f32(fmax_s(f32_of(xa), f32_of(xb)));
                else FAULT();
                break;
             case 0x15:
-               if (f3 == 0) w->f[l][rd] = bits_f64(fmin_d(f64_of(fa), f64_of(fb)));
-               else if (f3 == 1) w->f[l][rd] = bits_f64(fmax_d(f64_of(fa), f64_of(fb)));
+               LGPU_EVEN3();
+               if (f3 == 0) LGPU_SETPAIR(rd, bits_f64(fmin_d(f64_of(LGPU_PAIR(rs1)), f64_of(LGPU_PAIR(rs2)))));
+               else if (f3 == 1) LGPU_SETPAIR(rd, bits_f64(fmax_d(f64_of(LGPU_PAIR(rs1)), f64_of(LGPU_PAIR(rs2)))));
+               else FAULT();
+               break;
+            case 0x16:
+               if (f3 == 0) w->x[l][rd] = box_f16(fmin_s(f32_of_f16(xa), f32_of_f16(xb)));
+               else if (f3 == 1) w->x[l][rd] = box_f16(fmax_s(f32_of_f16(xa), f32_of_f16(xb)));
                else FAULT();
                break;
             case 0x20: /* fcvt.s.d / fcvt.s.h */
-               if (rs2f == 1)
-                  w->f[l][rd] = box_f32(canon_s((float)f64_of(fa)));
-               else if (rs2f == 2)
-                  w->f[l][rd] = box_f32(canon_s(f32_of_f16(fa)));
+               if (rs2f == 1) {
+                  if ((rs1 & 1)) FAULT();
+                  w->x[l][rd] = bits_f32(canon_s((float)f64_of(LGPU_PAIR(rs1))));
+               } else if (rs2f == 2)
+                  w->x[l][rd] = bits_f32(canon_s(f32_of_f16(xa)));
                else
                   FAULT();
                break;
-            case 0x21: /* fcvt.d.s */
-               if (rs2f != 0) FAULT();
-               w->f[l][rd] = bits_f64(canon_d((double)f32_of(fa)));
+            case 0x21: /* fcvt.d.s / fcvt.d.h */
+               if (rd & 1) FAULT();
+               if (rs2f == 0)
+                  LGPU_SETPAIR(rd, bits_f64(canon_d((double)f32_of(xa))));
+               else if (rs2f == 2)
+                  LGPU_SETPAIR(rd, bits_f64(canon_d((double)f32_of_f16(xa))));
+               else
+                  FAULT();
                break;
-            case 0x50: case 0x51: { /* feq/flt/fle .s (0x50) / .d (0x51) */
+            case 0x22: /* fcvt.h.s / fcvt.h.d */
+               if (rs2f == 0)
+                  w->x[l][rd] = box_f16(f32_of(xa));
+               else if (rs2f == 1) {
+                  if (rs1 & 1) FAULT();
+                  w->x[l][rd] = box_f16((float)f64_of(LGPU_PAIR(rs1)));
+               } else
+                  FAULT();
+               break;
+            case 0x50: case 0x51: case 0x52: { /* feq/flt/fle .s/.d/.h */
                bool cond;
+               if (f3 > 2) FAULT();
                if (f7 == 0x50) {
-                  const float a = f32_of(fa), b = f32_of(fb);
+                  const float a = f32_of(xa), b = f32_of(xb);
+                  cond = f3 == 2 ? a == b : f3 == 1 ? a < b : a <= b;
+               } else if (f7 == 0x51) {
+                  /* Compares write a SCALAR result: only the two
+                   * source pairs must be even-based (LGPU_EVEN3
+                   * would also demand an even rd and fault legal
+                   * code -- an odd compare destination is the
+                   * compiler's normal allocation). */
+                  if ((rs1 | rs2) & 1) FAULT();
+                  const double a = f64_of(LGPU_PAIR(rs1)), b = f64_of(LGPU_PAIR(rs2));
                   cond = f3 == 2 ? a == b : f3 == 1 ? a < b : a <= b;
                } else {
-                  const double a = f64_of(fa), b = f64_of(fb);
+                  const float a = f32_of_f16(xa), b = f32_of_f16(xb);
                   cond = f3 == 2 ? a == b : f3 == 1 ? a < b : a <= b;
                }
-               if (f3 > 2) FAULT();
                w->x[l][rd] = cond ? 1 : 0;
                break;
             }
-            case 0x60: case 0x61: { /* fcvt.{w,wu,l,lu}.s / .d */
+            case 0x60: case 0x61: case 0x62: { /* fcvt.{w,wu}.{s,d,h}
+                                                * (.l/.lu do not exist
+                                                * on RV32 and fault) */
                if (!fcvt_ok_rm(f3)) FAULT();
-               const double v = fcvt_round(f7 == 0x60 ? (double)f32_of(fa)
-                                                      : f64_of(fa), f3);
+               if (f7 == 0x61 && (rs1 & 1)) FAULT();
+               const double v = fcvt_round(f7 == 0x60 ? (double)f32_of(xa)
+                                           : f7 == 0x61 ? f64_of(LGPU_PAIR(rs1))
+                                                        : (double)f32_of_f16(xa), f3);
                switch (rs2f) {
                case 0:
-                  w->x[l][rd] = (uint64_t)(int64_t)
+                  w->x[l][rd] = (uint32_t)
                      (isnan(v) ? 0 : v >= 2147483648.0 ? INT32_MAX
                                    : v < -2147483648.0 ? INT32_MIN
                                    : (int32_t)v);
                   break;
                case 1:
-                  w->x[l][rd] = (uint64_t)(int64_t)(int32_t)
-                     (isnan(v) ? 0u : v >= 4294967296.0 ? UINT32_MAX
-                                    : v <= -1.0 ? 0u : (uint32_t)v);
-                  break;
-               case 2:
-                  w->x[l][rd] = (uint64_t)
-                     (isnan(v) ? 0 : v >= 9223372036854775808.0 ? INT64_MAX
-                                   : v < -9223372036854775808.0 ? INT64_MIN
-                                   : (int64_t)v);
-                  break;
-               case 3:
                   w->x[l][rd] =
-                     isnan(v) ? 0 : v >= 18446744073709551616.0 ? UINT64_MAX
-                                    : v <= -1.0 ? 0 : (uint64_t)v;
+                     isnan(v) ? 0u : v >= 4294967296.0 ? UINT32_MAX
+                                    : v <= -1.0 ? 0u : (uint32_t)v;
                   break;
                default: FAULT();
                }
                break;
             }
-            case 0x68: case 0x69: { /* fcvt.s.{w,wu,l,lu} / fcvt.d.* */
-               const uint64_t xv = w->x[l][rs1];
-               if (f7 == 0x68) {
-                  /* Convert directly (a double intermediate would
-                   * double-round the 64-bit forms). */
-                  float v;
-                  switch (rs2f) {
-                  case 0: v = (float)(int32_t)xv; break;
-                  case 1: v = (float)(uint32_t)xv; break;
-                  case 2: v = (float)(int64_t)xv; break;
-                  case 3: v = (float)xv; break;
-                  default: FAULT();
-                  }
-                  w->f[l][rd] = box_f32(v);
-               } else {
-                  double v;
-                  switch (rs2f) {
-                  case 0: v = (double)(int32_t)xv; break;
-                  case 1: v = (double)(uint32_t)xv; break;
-                  case 2: v = (double)(int64_t)xv; break;
-                  case 3: v = (double)xv; break;
-                  default: FAULT();
-                  }
-                  w->f[l][rd] = bits_f64(v);
+            case 0x68: case 0x69: case 0x6A: { /* fcvt.{s,d,h}.{w,wu} */
+               switch (f7) {
+               case 0x68:
+                  if (rs2f == 0) w->x[l][rd] = bits_f32((float)(int32_t)xa);
+                  else if (rs2f == 1) w->x[l][rd] = bits_f32((float)xa);
+                  else FAULT();
+                  break;
+               case 0x69:
+                  if (rd & 1) FAULT();
+                  if (rs2f == 0) LGPU_SETPAIR(rd, bits_f64((double)(int32_t)xa));
+                  else if (rs2f == 1) LGPU_SETPAIR(rd, bits_f64((double)xa));
+                  else FAULT();
+                  break;
+               default: /* 0x6A */
+                  if (rs2f == 0) w->x[l][rd] = box_f16((float)(int32_t)xa);
+                  else if (rs2f == 1) w->x[l][rd] = box_f16((float)xa);
+                  else FAULT();
+                  break;
                }
                break;
             }
-            case 0x70: /* fmv.x.w (f3=0) / fclass.s (f3=1) */
-               if (rs2f != 0) FAULT();
-               if (f3 == 0) {
-                  w->x[l][rd] = (uint64_t)(int64_t)(int32_t)(uint32_t)fa;
-               } else if (f3 == 1) {
-                  const float a = f32_of(fa);
-                  unsigned cls;
+            case 0x70: case 0x71: case 0x72: { /* fclass.{s,d,h}
+                                                * (f3=0 was fmv.x.*,
+                                                * gone under Zfinx) */
+               if (rs2f != 0 || f3 != 1) FAULT();
+               unsigned cls;
+               if (f7 == 0x70) {
+                  const float a = f32_of(xa);
                   if (isinf(a)) cls = signbit(a) ? 0x01 : 0x80;
-                  else if (isnan(a)) cls = (uint32_t)fa & 0x400000 ? 0x200 : 0x100;
+                  else if (isnan(a)) cls = xa & 0x400000u ? 0x200 : 0x100;
                   else if (a == 0.0f) cls = signbit(a) ? 0x08 : 0x10;
                   else if (fpclassify(a) == FP_SUBNORMAL) cls = signbit(a) ? 0x04 : 0x20;
                   else cls = signbit(a) ? 0x02 : 0x40;
-                  w->x[l][rd] = cls;
-               } else FAULT();
-               break;
-            case 0x71: /* fmv.x.d (f3=0) / fclass.d (f3=1) */
-               if (rs2f != 0) FAULT();
-               if (f3 == 0) {
-                  w->x[l][rd] = fa;
-               } else if (f3 == 1) {
-                  const double a = f64_of(fa);
-                  unsigned cls;
+               } else if (f7 == 0x71) {
+                  if (rs1 & 1) FAULT();
+                  const uint64_t pa = LGPU_PAIR(rs1);
+                  const double a = f64_of(pa);
                   if (isinf(a)) cls = signbit(a) ? 0x01 : 0x80;
-                  else if (isnan(a)) cls = fa & 0x8000000000000ull ? 0x200 : 0x100;
+                  else if (isnan(a)) cls = pa & 0x8000000000000ull ? 0x200 : 0x100;
                   else if (a == 0.0) cls = signbit(a) ? 0x08 : 0x10;
                   else if (fpclassify(a) == FP_SUBNORMAL) cls = signbit(a) ? 0x04 : 0x20;
                   else cls = signbit(a) ? 0x02 : 0x40;
-                  w->x[l][rd] = cls;
-               } else FAULT();
+               } else {
+                  const float a = f32_of_f16(xa);
+                  if (isinf(a)) cls = signbit(a) ? 0x01 : 0x80;
+                  else if (isnan(a)) cls = xa & 0x200u ? 0x200 : 0x100;
+                  else if (a == 0.0f) cls = signbit(a) ? 0x08 : 0x10;
+                  else if (fpclassify(a) == FP_SUBNORMAL) cls = signbit(a) ? 0x04 : 0x20;
+                  else cls = signbit(a) ? 0x02 : 0x40;
+               }
+               w->x[l][rd] = cls;
                break;
-            case 0x78: /* fmv.w.x */
-               if (f3 != 0 || rs2f != 0) FAULT();
-               w->f[l][rd] = 0xFFFFFFFF00000000ull | (uint32_t)w->x[l][rs1];
-               break;
-            case 0x79: /* fmv.d.x */
-               if (f3 != 0 || rs2f != 0) FAULT();
-               w->f[l][rd] = w->x[l][rs1];
-               break;
+            }
             default:
                FAULT();
             }
+#undef LGPU_PAIR
+#undef LGPU_SETPAIR
+#undef LGPU_EVEN3
          }
          break;
       }
-      case 0x43: case 0x47: case 0x4B: case 0x4F: { /* fmadd family */
+      case 0x43: case 0x47: case 0x4B: case 0x4F: { /* fmadd family
+                                                      * (.s/.d/.h) */
          const unsigned rs3 = (insn >> 27) & 0x1F;
          const unsigned fmt = (insn >> 25) & 0x3;
-         if (fmt > 1)
+         if (fmt > 2)
+            FAULT();
+         if (fmt == 1 && ((rd | rs1 | rs2 | rs3) & 1))
             FAULT();
          for (unsigned l = 0; l < 32; l++) {
             if (!(active & (1u << l)))
                continue;
             if (fmt == 0) {
-               const float a = f32_of(w->f[l][rs1]);
-               const float b = f32_of(w->f[l][rs2]);
-               const float c = f32_of(w->f[l][rs3]);
+               const float a = f32_of(w->x[l][rs1]);
+               const float b = f32_of(w->x[l][rs2]);
+               const float c = f32_of(w->x[l][rs3]);
                float r;
                switch (opcode) {
                case 0x43: r = fmaf(a, b, c); break;
@@ -1254,11 +1489,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                case 0x4B: r = fmaf(-a, b, c); break;
                default:   r = fmaf(-a, b, -c); break;
                }
-               w->f[l][rd] = box_f32(canon_s(r));
-            } else {
-               const double a = f64_of(w->f[l][rs1]);
-               const double b = f64_of(w->f[l][rs2]);
-               const double c = f64_of(w->f[l][rs3]);
+               w->x[l][rd] = bits_f32(canon_s(r));
+            } else if (fmt == 1) {
+               const double a = f64_of(w->x[l][rs1] | ((uint64_t)w->x[l][rs1 + 1] << 32));
+               const double b = f64_of(w->x[l][rs2] | ((uint64_t)w->x[l][rs2 + 1] << 32));
+               const double c = f64_of(w->x[l][rs3] | ((uint64_t)w->x[l][rs3 + 1] << 32));
                double r;
                switch (opcode) {
                case 0x43: r = fma(a, b, c); break;
@@ -1266,7 +1501,21 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                case 0x4B: r = fma(-a, b, c); break;
                default:   r = fma(-a, b, -c); break;
                }
-               w->f[l][rd] = bits_f64(canon_d(r));
+               const uint64_t bits = bits_f64(canon_d(r));
+               w->x[l][rd] = (uint32_t)bits;
+               w->x[l][rd + 1] = (uint32_t)(bits >> 32);
+            } else {
+               const float a = f32_of_f16(w->x[l][rs1]);
+               const float b = f32_of_f16(w->x[l][rs2]);
+               const float c = f32_of_f16(w->x[l][rs3]);
+               float r;
+               switch (opcode) {
+               case 0x43: r = fmaf(a, b, c); break;
+               case 0x47: r = fmaf(a, b, -c); break;
+               case 0x4B: r = fmaf(-a, b, c); break;
+               default:   r = fmaf(-a, b, -c); break;
+               }
+               w->x[l][rd] = box_f16(canon_s(r));
             }
          }
          break;
@@ -1382,14 +1631,15 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * before any lane writes its destination; segment
              * width is the full warp; an out-of-range up/down
              * source yields the lane's own value. */
-            const bool fclass = (f3 & LGPU_SHFL_F3_F) != 0;
-            uint64_t snap[32];
+            /* Under Zfinx both shfl classes move a 32-bit pattern
+             * in the x file; the F3_F bit is decoded and ignored. */
+            uint32_t snap[32];
             for (unsigned l = 0; l < 32; l++)
-               snap[l] = fclass ? w->f[l][rs1] : w->x[l][rs1];
+               snap[l] = w->x[l][rs1];
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)))
                   continue;
-               const uint32_t sel = (uint32_t)w->x[l][rs2];
+               const uint32_t sel = w->x[l][rs2];
                unsigned src;
                if (f7 == LGPU_SHFL_IDX_FUNCT7) {
                   src = sel & 31u;
@@ -1400,14 +1650,12 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                } else {
                   src = (sel > l) ? l : l - sel;
                }
-               if (fclass)
-                  w->f[l][rd] = box_f32(f32_of(snap[src]));
-               else
-                  w->x[l][rd] = snap[src];
+               w->x[l][rd] = snap[src];
             }
          } else if (f7 >= LGPU_SFU_RCP_FUNCT7 &&
                     f7 <= LGPU_SFU_LOG2_FUNCT7) {
-            /* SFU (S5): R-type on f-registers (rd = dest, rs1 = src),
+            /* SFU (S5): R-type on x-registers (rd = dest, rs1 = src;
+             * the value is an f32 bit pattern under Zfinx),
              * funct3 = 0, rs2 = 0. Data flow only, like interp:
              * dead (killed) lanes still evaluate. */
             if (f3 != 0 || rs2 != 0)
@@ -1415,7 +1663,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)))
                   continue;
-               const float a = f32_of(w->f[l][rs1]);
+               const float a = f32_of(w->x[l][rs1]);
                float r;
                switch (f7) {
                case LGPU_SFU_RCP_FUNCT7:        r = lgpu_sfu_rcp(a); break;
@@ -1427,7 +1675,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                case LGPU_SFU_LOG2_FUNCT7:       r = lgpu_sfu_log2(a); break;
                default: FAULT();
                }
-               w->f[l][rd] = box_f32(r);
+               w->x[l][rd] = bits_f32(r);
             }
          } else if (f7 == FENCE_ACQ_FUNCT7 || f7 == FENCE_REL_FUNCT7 ||
                     f7 == FENCE_ACQREL_FUNCT7) {
@@ -1444,7 +1692,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       case OP_CUSTOM1: {
          if (f7 == INTERP_FUNCT7) {
             /* interp: attr[4:0] in [19:15], attr[7:5] in [14:12],
-             * mode in [24:20], destination f-register in rd
+             * mode in [24:20], destination x-register in rd (the
+             * result is an f32 bit pattern under Zfinx)
              * (isa/lgpu_isa.py enc_interp). Data flow only: killed
              * (dead) lanes still evaluate, per deferred-kill rules. */
             const unsigned attr = ((insn >> 15) & 0x1F) |
@@ -1478,7 +1727,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                      v = v * (1.0f / wv);
                   }
                }
-               w->f[l][rd] = box_f32(v);
+               w->x[l][rd] = bits_f32(v);
             }
             break;
          }
@@ -1529,17 +1778,17 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          if (f7 != GFXIO_FUNCT7)
             FAULT();
          if (f3 == RTWRITE_FUNCT3) {
-            const unsigned fb = rd; /* f-register base in the rd field */
+            const unsigned fb = rd; /* x-register base in the rd field */
             if (fb + 3 > 31)
                FAULT();
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)) || (dead & (1u << l)))
                   continue;
-               const uint32_t rt = (uint32_t)w->x[l][rs1];
+               const uint32_t rt = w->x[l][rs1];
                if (rt >= LP_LGPU_MAX_OUTPUTS)
                   FAULT();
                for (unsigned c = 0; c < 4; c++) {
-                  const uint32_t bits = (uint32_t)w->f[l][fb + c];
+                  const uint32_t bits = w->x[l][fb + c];
                   memcpy(&w->rt_color[rt][l][c], &bits, 4);
                }
                w->rt_written[rt] |= 1u << l;
@@ -1548,7 +1797,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)) || (dead & (1u << l)))
                   continue;
-               const uint32_t bits = (uint32_t)w->f[l][rd];
+               const uint32_t bits = w->x[l][rd];
                memcpy(&w->depth_value[l], &bits, 4);
                w->depth_written |= 1u << l;
             }

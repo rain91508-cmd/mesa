@@ -1,12 +1,26 @@
 /*
- * lp_lgpu.c — LGPU_SIM environment flag (Mesa LGPU sim plan, S1)
- * and the shims' shared atomic provider (bus-atomic landing).
+ * lp_lgpu.c -- LGPU_SIM environment flag, the GPU address-space
+ * registry, the descriptor-set shadow machinery, the per-launch
+ * region-table builder and the shims' shared atomic provider
+ * (Mesa LGPU sim plan; ISA spec section 6; Landing 1).
+ *
+ * Reconstruction note (2026-12-13): the Landing-1 version of this
+ * file was lost to an accidental `git checkout` of uncommitted
+ * work during defect-14 diagnosis. This file was reconstructed
+ * from the header contracts, the surviving callers, the defect
+ * records and the disassembly of the pre-loss build, and the
+ * reconstruction was re-verified against the full close-out
+ * gates. See the Landing 1 record under tests/cts/runs/.
  */
 
 #include "lp_lgpu.h"
 #include "lp_lgpu_interp.h"
 
+#include "util/simple_mtx.h"
+
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 bool
 lp_lgpu_sim_enabled(void)
@@ -19,69 +33,702 @@ lp_lgpu_sim_enabled(void)
    return cached != 0;
 }
 
-static uint64_t
-lp_lgpu_amo_apply(uint64_t o, unsigned amo_op, uint64_t r,
-                  unsigned size)
+/* ------------------------------------------------------------------ */
+/* GPU address-space registry (ISA spec section 6).                  */
+/*                                                                   */
+/* One 32-bit GPU address space [LP_LGPU_GPU_SPACE_BASE,             */
+/* LP_LGPU_GPU_SPACE_END) backs every shader-visible object; the     */
+/* SLM aperture sits directly above it. The registry assigns GPU     */
+/* ranges by bump allocation in registration order and never frees   */
+/* them, so a GPU address, once handed out (a BDA return, a param    */
+/* block field, a descriptor shadow word), names the same host       */
+/* range for the life of the process.                                */
+/* ------------------------------------------------------------------ */
+
+#define LP_LGPU_GPU_SPACE_BASE 0x40000000u
+#define LP_LGPU_GPU_SPACE_END  LP_LGPU_SLM_APERTURE_BASE
+#define LP_LGPU_GPU_ALIGN      256u
+
+struct lgpu_reg_entry {
+   const uint8_t *host;
+   uint32_t size;
+   uint32_t span;  /**< size aligned up to LP_LGPU_GPU_ALIGN */
+   uint32_t gpu;
+};
+
+static simple_mtx_t lgpu_reg_lock;
+static struct lgpu_reg_entry *lgpu_reg;
+static unsigned lgpu_reg_n;
+static unsigned lgpu_reg_cap;
+static uint32_t lgpu_reg_next = LP_LGPU_GPU_SPACE_BASE;
+
+static uint32_t
+lgpu_align_up(uint32_t v, uint32_t align)
 {
-   if (size == 4) {
-      const uint32_t o32 = (uint32_t)o, r32 = (uint32_t)r;
-      uint32_t n32 = o32;
-      switch (amo_op) {
-      case 0x00: n32 = o32 + r32; break;          /* add  */
-      case 0x01: n32 = r32; break;                /* swap */
-      case 0x04: n32 = o32 ^ r32; break;          /* xor  */
-      case 0x08: n32 = o32 | r32; break;          /* or   */
-      case 0x0C: n32 = o32 & r32; break;          /* and  */
-      case 0x10: n32 = (int32_t)o32 < (int32_t)r32 ? o32 : r32; break;
-      case 0x14: n32 = (int32_t)o32 > (int32_t)r32 ? o32 : r32; break;
-      case 0x18: n32 = o32 < r32 ? o32 : r32; break;
-      case 0x1C: n32 = o32 > r32 ? o32 : r32; break;
-      default: break;  /* unreachable: the interpreter validated */
-      }
-      return n32;
-   }
-   uint64_t nv = o;
-   switch (amo_op) {
-   case 0x00: nv = o + r; break;
-   case 0x01: nv = r; break;
-   case 0x04: nv = o ^ r; break;
-   case 0x08: nv = o | r; break;
-   case 0x0C: nv = o & r; break;
-   case 0x10: nv = (int64_t)o < (int64_t)r ? o : r; break;
-   case 0x14: nv = (int64_t)o > (int64_t)r ? o : r; break;
-   case 0x18: nv = o < r ? o : r; break;
-   case 0x1C: nv = o > r ? o : r; break;
-   default: break;  /* unreachable: the interpreter validated */
-   }
-   return nv;
+   return (v + align - 1) & ~(align - 1);
 }
 
-/* The memory side of this layer is host memory itself: the SLM
- * aperture resolves to the workgroup's SLM buffer (the shim's
- * per-workgroup buffer — the SLM unit executing), every other
- * address is the host-memory word. Either way the RMW is one
- * host-atomic compare-exchange loop on that word, so workgroups
- * running concurrently on llvmpipe's thread pool cannot
- * interleave a load and a store the way the interpreter's old
- * load/compute/store sequence could. Returns the old value. */
+/* The registry entry whose range contains the host pointer, or
+ * NULL. Caller holds lgpu_reg_lock. */
+static struct lgpu_reg_entry *
+lgpu_reg_find(const uint8_t *host)
+{
+   for (unsigned i = 0; i < lgpu_reg_n; i++) {
+      struct lgpu_reg_entry *e = &lgpu_reg[i];
+      if (host >= e->host && host < e->host + e->size)
+         return e;
+   }
+   return NULL;
+}
+
+/* Assign-or-return the GPU address of a host range. With out_e,
+ * also returns the registry entry the address belongs to (the full
+ * registered extent, which may extend beyond the requested range).
+ * Returns 0 when no address can be assigned. */
+static uint32_t
+lgpu_reg_assign(const uint8_t *host, size_t size,
+                const struct lgpu_reg_entry **out_e)
+{
+   if (out_e)
+      *out_e = NULL;
+   if (!host)
+      return 0;
+   simple_mtx_lock(&lgpu_reg_lock);
+   for (unsigned i = 0; i < lgpu_reg_n; i++) {
+      struct lgpu_reg_entry *e = &lgpu_reg[i];
+      const uint32_t off = (uint32_t)(host - e->host);
+      if (host >= e->host && off < e->size &&
+          (size == 0 || off + size <= e->size)) {
+         if (out_e)
+            *out_e = e;
+         const uint32_t gpu = e->gpu + off;
+         simple_mtx_unlock(&lgpu_reg_lock);
+         return gpu;
+      }
+   }
+   struct lgpu_reg_entry *e = lgpu_reg_find(host);
+   if (e && size > 0) {
+      const uint32_t off = (uint32_t)(host - e->host);
+      if (off + size > e->size && e->gpu + e->span == lgpu_reg_next) {
+         /* The tail entry may grow into unassigned space. */
+         const uint32_t grown = lgpu_align_up((uint32_t)(off + size),
+                                              LP_LGPU_GPU_ALIGN);
+         if (e->gpu + grown < LP_LGPU_GPU_SPACE_END) {
+            e->size = (uint32_t)(off + size);
+            e->span = grown;
+            lgpu_reg_next = e->gpu + grown;
+            if (out_e)
+               *out_e = e;
+            const uint32_t gpu = e->gpu + off;
+            simple_mtx_unlock(&lgpu_reg_lock);
+            return gpu;
+         }
+      }
+   }
+   if (size == 0 || size > LP_LGPU_GPU_SPACE_END - LP_LGPU_GPU_SPACE_BASE) {
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return 0;
+   }
+   const uint32_t gpu = lgpu_reg_next;
+   const uint32_t span = lgpu_align_up((uint32_t)size, LP_LGPU_GPU_ALIGN);
+   if (gpu + span >= LP_LGPU_GPU_SPACE_END) {
+      fprintf(stderr, "lp_lgpu: GPU address space exhausted "
+              "(%zu bytes at %p unassigned)\n", size, (const void *)host);
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return 0;
+   }
+   if (lgpu_reg_n == lgpu_reg_cap) {
+      const unsigned cap = lgpu_reg_cap ? lgpu_reg_cap * 2 : 256;
+      struct lgpu_reg_entry *grown =
+         realloc(lgpu_reg, cap * sizeof(*grown));
+      if (!grown) {
+         simple_mtx_unlock(&lgpu_reg_lock);
+         return 0;
+      }
+      lgpu_reg = grown;
+      lgpu_reg_cap = cap;
+   }
+   e = &lgpu_reg[lgpu_reg_n++];
+   e->host = host;
+   e->size = (uint32_t)size;
+   e->span = span;
+   e->gpu = gpu;
+   lgpu_reg_next = gpu + span;
+   if (out_e)
+      *out_e = e;
+   simple_mtx_unlock(&lgpu_reg_lock);
+   return gpu;
+}
+
+uint32_t
+lp_lgpu_gpu_addr_for(const void *host_, size_t size)
+{
+   return lgpu_reg_assign((const uint8_t *)host_, size, NULL);
+}
+
+void *
+lp_lgpu_host_addr_for(uint32_t gpu_addr)
+{
+   void *out = NULL;
+   simple_mtx_lock(&lgpu_reg_lock);
+   for (unsigned i = 0; i < lgpu_reg_n; i++) {
+      const struct lgpu_reg_entry *e = &lgpu_reg[i];
+      if (gpu_addr >= e->gpu && gpu_addr - e->gpu < e->size) {
+         out = (void *)(e->host + (gpu_addr - e->gpu));
+         break;
+      }
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+   return out;
+}
+
+void
+lp_lgpu_note_buffer(const void *map, size_t size)
+{
+   if (!lp_lgpu_sim_enabled() || !map || size == 0)
+      return;
+   (void)lp_lgpu_gpu_addr_for(map, size);
+}
+
+uint32_t
+lp_lgpu_gpu_addr_of(const void *host_)
+{
+   const uint8_t *host = (const uint8_t *)host_;
+   if (!host)
+      return 0;
+   uint32_t gpu = 0;
+   simple_mtx_lock(&lgpu_reg_lock);
+   for (unsigned i = 0; i < lgpu_reg_n; i++) {
+      const struct lgpu_reg_entry *e = &lgpu_reg[i];
+      if (host >= e->host && host < e->host + e->size) {
+         gpu = e->gpu + (uint32_t)(host - e->host);
+         break;
+      }
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+   return gpu;
+}
+
+/* ------------------------------------------------------------------ */
+/* Descriptor-set shadows.                                           */
+/*                                                                   */
+/* A descriptor set's memory holds lp_jit_buffer slots whose first   */
+/* field is the pointed-to buffer's host address; a translated       */
+/* shader must read GPU addresses there instead. lvp notes the set   */
+/* and every buffer descriptor written into it; at launch time the   */
+/* shim publishes a shadow -- a private copy of the set memory in    */
+/* which every noted slot's base field holds the target's GPU        */
+/* address (an 8-byte field: GPU address low, zero high) -- while     */
+/* the original set memory, which the native path reads, is never    */
+/* touched. A rebuilt shadow retires its predecessor into the set's  */
+/* copies list instead of freeing it: an earlier launch may still    */
+/* be reading it, and its registry region stays valid either way.    */
+/* The copies are freed when the set is forgotten.                   */
+/* ------------------------------------------------------------------ */
+
+struct lgpu_desc_note {
+   uint32_t slot_off;  /**< byte offset of the slot in the set */
+   const uint8_t *data;
+   uint32_t size;
+};
+
+struct lgpu_desc_set {
+   const uint8_t *base;
+   uint32_t size;
+   struct lgpu_desc_note *notes;
+   unsigned n_notes;
+   unsigned notes_cap;
+   uint8_t *shadow;
+   uint32_t shadow_gpu;
+   bool shadow_current;
+   void **copies;  /**< retired shadows, freed at forget */
+   unsigned n_copies;
+   unsigned copies_cap;
+};
+
+static struct lgpu_desc_set *lgpu_desc_sets;
+static unsigned lgpu_desc_n;
+static unsigned lgpu_desc_cap;
+
+/* The noted set with this base, or NULL. Caller holds
+ * lgpu_reg_lock. */
+static struct lgpu_desc_set *
+lgpu_desc_find(const uint8_t *base)
+{
+   for (unsigned i = 0; i < lgpu_desc_n; i++)
+      if (lgpu_desc_sets[i].base == base)
+         return &lgpu_desc_sets[i];
+   return NULL;
+}
+
+void
+lp_lgpu_note_desc_set(const void *base_, size_t size)
+{
+   const uint8_t *base = (const uint8_t *)base_;
+   if (!lp_lgpu_sim_enabled() || !base)
+      return;
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lgpu_desc_set *s = lgpu_desc_find(base);
+   if (!s) {
+      if (lgpu_desc_n == lgpu_desc_cap) {
+         const unsigned cap = lgpu_desc_cap ? lgpu_desc_cap * 2 : 64;
+         struct lgpu_desc_set *grown =
+            realloc(lgpu_desc_sets, cap * sizeof(*grown));
+         if (!grown) {
+            simple_mtx_unlock(&lgpu_reg_lock);
+            return;
+         }
+         lgpu_desc_sets = grown;
+         lgpu_desc_cap = cap;
+      }
+      s = &lgpu_desc_sets[lgpu_desc_n++];
+      memset(s, 0, sizeof(*s));
+      s->base = base;
+   }
+   s->size = (uint32_t)size;
+   s->n_notes = 0;
+   s->shadow_current = false;
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+void
+lp_lgpu_note_desc_buffer(const void *set_base_, size_t byte_off,
+                         const void *data_, size_t size)
+{
+   const uint8_t *set_base = (const uint8_t *)set_base_;
+   const uint8_t *data = (const uint8_t *)data_;
+   if (!lp_lgpu_sim_enabled() || !set_base || !data)
+      return;
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lgpu_desc_set *s = lgpu_desc_find(set_base);
+   if (!s) {
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return;
+   }
+   /* The set's notes are kept sorted by slot offset (the bulk
+    * merge in lp_lgpu_note_desc_buffers relies on it), so the
+    * search stops at the first greater offset. */
+   unsigned pos = 0;
+   while (pos < s->n_notes && s->notes[pos].slot_off < (uint32_t)byte_off)
+      pos++;
+   if (pos < s->n_notes && s->notes[pos].slot_off == (uint32_t)byte_off) {
+      s->notes[pos].data = data;
+      s->notes[pos].size = (uint32_t)size;
+      s->shadow_current = false;
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return;
+   }
+   if (s->n_notes == s->notes_cap) {
+      const unsigned cap = s->notes_cap ? s->notes_cap * 2 : 32;
+      struct lgpu_desc_note *grown =
+         realloc(s->notes, cap * sizeof(*grown));
+      if (!grown) {
+         simple_mtx_unlock(&lgpu_reg_lock);
+         return;
+      }
+      s->notes = grown;
+      s->notes_cap = cap;
+   }
+   memmove(&s->notes[pos + 1], &s->notes[pos],
+           (s->n_notes - pos) * sizeof(*s->notes));
+   s->notes[pos].slot_off = (uint32_t)byte_off;
+   s->notes[pos].data = data;
+   s->notes[pos].size = (uint32_t)size;
+   s->n_notes++;
+   s->shadow_current = false;
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+static int
+lgpu_desc_note_cmp(const void *a_, const void *b_)
+{
+   const struct lp_lgpu_desc_note *a = a_, *b = b_;
+   return a->slot_off < b->slot_off ? -1 : a->slot_off > b->slot_off;
+}
+
+void
+lp_lgpu_note_desc_buffers(const void *set_base_,
+                          const struct lp_lgpu_desc_note *notes_in,
+                          unsigned n_in)
+{
+   const uint8_t *set_base = (const uint8_t *)set_base_;
+   if (!lp_lgpu_sim_enabled() || !set_base || !notes_in || n_in == 0)
+      return;
+   /* Sort a scratch copy of the incoming notes by slot offset so
+    * they merge against the set's (sorted) note array in one
+    * pass, under one lock hold; the merged array replaces the old
+    * one wholesale. A full re-note of an N-slot set is O(N) here,
+    * where the per-slot loop was O(N) per slot (defect 14). */
+   struct lp_lgpu_desc_note *in = malloc(n_in * sizeof(*in));
+   if (!in)
+      return;
+   memcpy(in, notes_in, n_in * sizeof(*in));
+   qsort(in, n_in, sizeof(*in), lgpu_desc_note_cmp);
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lgpu_desc_set *s = lgpu_desc_find(set_base);
+   if (!s) {
+      simple_mtx_unlock(&lgpu_reg_lock);
+      free(in);
+      return;
+   }
+   const unsigned cap = s->n_notes + n_in;
+   struct lgpu_desc_note *merged = malloc(cap * sizeof(*merged));
+   if (!merged) {
+      simple_mtx_unlock(&lgpu_reg_lock);
+      free(in);
+      return;
+   }
+   unsigned i = 0, j = 0, k = 0;
+   while (i < s->n_notes && j < n_in) {
+      if (in[j].slot_off < s->notes[i].slot_off) {
+         if (k && merged[k - 1].slot_off == in[j].slot_off) {
+            merged[k - 1].data = (const uint8_t *)in[j].data;
+            merged[k - 1].size = in[j].size;
+         } else {
+            merged[k].slot_off = in[j].slot_off;
+            merged[k].data = (const uint8_t *)in[j].data;
+            merged[k].size = in[j].size;
+            k++;
+         }
+         j++;
+      } else if (in[j].slot_off > s->notes[i].slot_off) {
+         merged[k++] = s->notes[i++];
+      } else {
+         merged[k].slot_off = in[j].slot_off;
+         merged[k].data = (const uint8_t *)in[j].data;
+         merged[k].size = in[j].size;
+         k++; i++; j++;
+      }
+   }
+   while (i < s->n_notes)
+      merged[k++] = s->notes[i++];
+   while (j < n_in) {
+      if (k && merged[k - 1].slot_off == in[j].slot_off) {
+         merged[k - 1].data = (const uint8_t *)in[j].data;
+         merged[k - 1].size = in[j].size;
+      } else {
+         merged[k].slot_off = in[j].slot_off;
+         merged[k].data = (const uint8_t *)in[j].data;
+         merged[k].size = in[j].size;
+         k++;
+      }
+      j++;
+   }
+   free(s->notes);
+   s->notes = merged;
+   s->n_notes = k;
+   s->notes_cap = cap;
+   s->shadow_current = false;
+   simple_mtx_unlock(&lgpu_reg_lock);
+   free(in);
+}
+
+void
+lp_lgpu_forget_desc_set(const void *base_)
+{
+   const uint8_t *base = (const uint8_t *)base_;
+   if (!base)
+      return;
+   simple_mtx_lock(&lgpu_reg_lock);
+   for (unsigned i = 0; i < lgpu_desc_n; i++) {
+      struct lgpu_desc_set *s = &lgpu_desc_sets[i];
+      if (s->base != base)
+         continue;
+      free(s->notes);
+      free(s->shadow);
+      for (unsigned j = 0; j < s->n_copies; j++)
+         free(s->copies[j]);
+      free(s->copies);
+      *s = lgpu_desc_sets[--lgpu_desc_n];
+      break;
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-launch region-table builder.                                  */
+/* ------------------------------------------------------------------ */
+
+static __thread struct lp_lgpu_launch_regions lgpu_launch;
+
+struct lp_lgpu_launch_regions *
+lp_lgpu_launch_begin(void)
+{
+   lgpu_launch.n = 0;
+   lgpu_launch.overflow = false;
+   return &lgpu_launch;
+}
+
+/* Append one region to the launch table, deduplicated by GPU base.
+ * Returns false (and sets overflow) when the table is full. */
+static bool
+lgpu_launch_append(struct lp_lgpu_launch_regions *lr,
+                   uint32_t gpu, const uint8_t *host, uint32_t size)
+{
+   for (unsigned i = 0; i < lr->n; i++)
+      if (lr->e[i].base == gpu)
+         return true;
+   if (lr->n >= LP_LGPU_LAUNCH_MAX_REGIONS) {
+      lr->overflow = true;
+      return false;
+   }
+   lr->e[lr->n].base = gpu;
+   lr->e[lr->n].size = size;
+   lr->e[lr->n].host = host;
+   lr->n++;
+   return true;
+}
+
+uint32_t
+lp_lgpu_launch_add(struct lp_lgpu_launch_regions *lr,
+                   const void *host_, size_t size)
+{
+   const uint8_t *host = (const uint8_t *)host_;
+   if (!host || lr->overflow)
+      return 0;
+   const struct lgpu_reg_entry *e = NULL;
+   const uint32_t gpu = lgpu_reg_assign(host, size, &e);
+   if (!gpu || !e)
+      return 0;
+   /* Append the registry region the assignment used, not just
+    * the requested subrange: the shader may address any byte of
+    * the object the range belongs to. */
+   if (!lgpu_launch_append(lr, e->gpu, e->host, e->size))
+      return 0;
+   return gpu;
+}
+
+uint32_t
+lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
+                        const void *host_, size_t size, void **out_copy)
+{
+   const uint8_t *host = (const uint8_t *)host_;
+   *out_copy = NULL;
+   if (!host || size == 0 || (size % 16) != 0 || lr->overflow)
+      return 0;
+   uint8_t *copy = malloc(size);
+   if (!copy)
+      return 0;
+   memcpy(copy, host, size);
+   for (size_t off = 0; off + 16 <= size; off += 16) {
+      uint64_t v;
+      memcpy(&v, copy + off, 8);
+      if (!v)
+         continue;
+      const uint32_t gpu =
+         lp_lgpu_gpu_addr_of((const void *)(uintptr_t)v);
+      if (gpu) {
+         const uint64_t nv = gpu;
+         memcpy(copy + off, &nv, 8);
+      }
+   }
+   const uint32_t gpu = lp_lgpu_launch_add(lr, copy, size);
+   if (!gpu) {
+      free(copy);
+      return 0;
+   }
+   *out_copy = copy;
+   return gpu;
+}
+
+void
+lp_lgpu_launch_add_all(struct lp_lgpu_launch_regions *lr)
+{
+   simple_mtx_lock(&lgpu_reg_lock);
+   if (lgpu_reg_n > LP_LGPU_LAUNCH_MAX_REGIONS) {
+      lr->overflow = true;
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return;
+   }
+   /* Registry entries are appended in bump-allocation order, so
+    * the snapshot is sorted by GPU base (the interpreter's
+    * translate() binary-searches it). */
+   for (unsigned i = 0; i < lgpu_reg_n; i++) {
+      lr->e[i].base = lgpu_reg[i].gpu;
+      lr->e[i].size = lgpu_reg[i].size;
+      lr->e[i].host = lgpu_reg[i].host;
+   }
+   lr->n = lgpu_reg_n;
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+uint32_t
+lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
+                            const void *host_, size_t size)
+{
+   const uint8_t *host = (const uint8_t *)host_;
+   if (!host || lr->overflow)
+      return 0;
+
+   /* Snapshot the set's state under the lock; the shadow build
+    * itself (which registers target ranges, taking the lock again
+    * per target) runs unlocked, and the finished shadow is
+    * installed under the lock only if the set is still stale. */
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lgpu_desc_set *s = lgpu_desc_find(host);
+   if (!s) {
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return 0;
+   }
+   if (size > s->size) {
+      /* The caller's extent disagrees with the noted one; trust the
+       * larger (the set grew without a re-note is not expected, but
+       * a truncated shadow would fault legitimate descriptor
+       * reads). */
+      s->size = (uint32_t)size;
+      s->shadow_current = false;
+   }
+   const uint32_t set_size = s->size;
+   struct lgpu_desc_note *notes = NULL;
+   unsigned n_notes = 0;
+   if (s->n_notes) {
+      notes = malloc(s->n_notes * sizeof(*notes));
+      if (notes) {
+         memcpy(notes, s->notes, s->n_notes * sizeof(*notes));
+         n_notes = s->n_notes;
+      }
+   }
+   const bool current = s->shadow_current;
+   const uint32_t cur_gpu = s->shadow_gpu;
+   const uint8_t *cur_host = s->shadow;
+   simple_mtx_unlock(&lgpu_reg_lock);
+
+   uint32_t shadow_gpu = cur_gpu;
+   const uint8_t *shadow_host = cur_host;
+   if (!current) {
+      uint8_t *shadow = malloc(set_size);
+      if (!shadow) {
+         free(notes);
+         return 0;
+      }
+      memcpy(shadow, host, set_size);
+      for (unsigned i = 0; i < n_notes; i++) {
+         if (notes[i].slot_off + 8 > set_size)
+            continue;
+         const uint32_t gpu =
+            lp_lgpu_gpu_addr_for(notes[i].data, notes[i].size);
+         const uint32_t lo = gpu, hi = 0;
+         memcpy(shadow + notes[i].slot_off, &lo, 4);
+         memcpy(shadow + notes[i].slot_off + 4, &hi, 4);
+      }
+      const uint32_t gpu = lp_lgpu_gpu_addr_for(shadow, set_size);
+      if (!gpu) {
+         free(shadow);
+         free(notes);
+         return 0;
+      }
+      simple_mtx_lock(&lgpu_reg_lock);
+      s = lgpu_desc_find(host);
+      if (!s) {
+         free(shadow);
+         shadow_gpu = 0;
+      } else if (s->shadow_current) {
+         /* Another launch rebuilt the shadow first; keep theirs. */
+         free(shadow);
+         shadow_gpu = 0;
+         if (s->shadow_current) {
+            shadow_gpu = s->shadow_gpu;
+            shadow_host = s->shadow;
+         }
+      } else {
+         if (s->shadow) {
+            /* Retire the old shadow: an earlier launch may still
+             * be reading it. It is freed at forget. */
+            if (s->n_copies == s->copies_cap) {
+               const unsigned cap = s->copies_cap ? s->copies_cap * 2 : 4;
+               void **grown = realloc(s->copies, cap * sizeof(*grown));
+               if (grown) {
+                  s->copies = grown;
+                  s->copies_cap = cap;
+               }
+            }
+            if (s->n_copies < s->copies_cap)
+               s->copies[s->n_copies++] = s->shadow;
+         }
+         s->shadow = shadow;
+         s->shadow_gpu = gpu;
+         s->shadow_current = true;
+         shadow_gpu = gpu;
+         shadow_host = shadow;
+      }
+      simple_mtx_unlock(&lgpu_reg_lock);
+      if (!shadow_gpu) {
+         free(notes);
+         return 0;
+      }
+   }
+   if (!lgpu_launch_append(lr, shadow_gpu, shadow_host, set_size)) {
+      free(notes);
+      return 0;
+   }
+   for (unsigned i = 0; i < n_notes; i++) {
+      if (!notes[i].data || lr->overflow)
+         continue;
+      const struct lgpu_reg_entry *e = NULL;
+      const uint32_t gpu =
+         lgpu_reg_assign(notes[i].data, notes[i].size, &e);
+      if (!gpu || !e)
+         continue;
+      (void)lgpu_launch_append(lr, e->gpu, e->host, e->size);
+   }
+   free(notes);
+   return lr->overflow ? 0 : shadow_gpu;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared atomic provider for the host-side shims (the interp TU     */
+/* executes translated atomics on translated code; the gfxio block  */
+/* model calls the same operation through the bus). The GPU address  */
+/* is translated through the launch's region table; an address with  */
+/* no backing is a no-op returning 0 (the interpreter faults its own  */
+/* unmapped accesses before ever reaching this provider; this path   */
+/* serves callers that probe). amo_op is funct7>>2 of the AMO        */
+/* encoding: 0x00 add, 0x01 swap, 0x04 xor, 0x05 amocas (comparand    */
+/* in the last argument), 0x08 or, 0x0C and, 0x10/0x14 signed         */
+/* min/max, 0x18/0x1C unsigned min/max. Every operation is a          */
+/* compare-exchange retry loop and returns the value the location    */
+/* held before the operation.                                        */
+/* ------------------------------------------------------------------ */
+
 uint64_t
 lp_lgpu_host_atomic(void *opaque, struct lp_lgpu_warp_state *w,
-                    uint64_t addr, unsigned amo_op, unsigned size,
-                    uint64_t operand)
+                    uint32_t addr, unsigned amo_op, unsigned size,
+                    uint64_t operand, uint64_t comparand)
 {
    (void)opaque;
-   uint8_t *p;
-   if (addr >= LP_LGPU_SLM_APERTURE_BASE &&
-       addr < LP_LGPU_SLM_APERTURE_BASE + w->slm_size && w->slm)
-      p = w->slm + (addr - LP_LGPU_SLM_APERTURE_BASE);
-   else
-      p = (uint8_t *)(uintptr_t)addr;
-
+   uint8_t *p = lp_lgpu_host_ptr(w, addr, size);
+   if (!p)
+      return 0;
+   const bool cas = amo_op == 0x05;
    if (size == 4) {
       uint32_t *q = (uint32_t *)(void *)p;
-      uint32_t o = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+      uint32_t o = *q;
+      if (cas) {
+         for (;;) {
+            const uint32_t n =
+               o == (uint32_t)comparand ? (uint32_t)operand : o;
+            if (__atomic_compare_exchange_n(q, &o, n, false,
+                                            __ATOMIC_SEQ_CST,
+                                            __ATOMIC_SEQ_CST))
+               return o;
+         }
+      }
       for (;;) {
-         uint32_t n = (uint32_t)lp_lgpu_amo_apply(o, amo_op, operand, 4);
+         uint32_t n;
+         switch (amo_op) {
+         case 0x00: n = o + (uint32_t)operand; break;
+         case 0x01: n = (uint32_t)operand; break;
+         case 0x04: n = o ^ (uint32_t)operand; break;
+         case 0x08: n = o | (uint32_t)operand; break;
+         case 0x0C: n = o & (uint32_t)operand; break;
+         case 0x10: n = (int32_t)o < (int32_t)operand
+                           ? o : (uint32_t)operand; break;
+         case 0x14: n = (int32_t)o > (int32_t)operand
+                           ? o : (uint32_t)operand; break;
+         case 0x18: n = o < (uint32_t)operand ? o : (uint32_t)operand; break;
+         case 0x1C: n = o > (uint32_t)operand ? o : (uint32_t)operand; break;
+         default:   n = o; break;
+         }
          if (__atomic_compare_exchange_n(q, &o, n, false,
                                          __ATOMIC_SEQ_CST,
                                          __ATOMIC_SEQ_CST))
@@ -89,12 +736,24 @@ lp_lgpu_host_atomic(void *opaque, struct lp_lgpu_warp_state *w,
       }
    }
    uint64_t *q = (uint64_t *)(void *)p;
-   uint64_t o = __atomic_load_n(q, __ATOMIC_SEQ_CST);
+   uint64_t o = *q;
    for (;;) {
-      uint64_t n = lp_lgpu_amo_apply(o, amo_op, operand, 8);
+      uint64_t n;
+      switch (amo_op) {
+      case 0x00: n = o + operand; break;
+      case 0x01: n = operand; break;
+      case 0x04: n = o ^ operand; break;
+      case 0x05: n = o == comparand ? operand : o; break;
+      case 0x08: n = o | operand; break;
+      case 0x0C: n = o & operand; break;
+      case 0x10: n = (int64_t)o < (int64_t)operand ? o : operand; break;
+      case 0x14: n = (int64_t)o > (int64_t)operand ? o : operand; break;
+      case 0x18: n = o < operand ? o : operand; break;
+      case 0x1C: n = o > operand ? o : operand; break;
+      default:   n = o; break;
+      }
       if (__atomic_compare_exchange_n(q, &o, n, false,
-                                      __ATOMIC_SEQ_CST,
-                                      __ATOMIC_SEQ_CST))
+                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
          return o;
    }
 }

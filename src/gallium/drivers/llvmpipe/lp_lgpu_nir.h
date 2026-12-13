@@ -5,7 +5,7 @@
  * Translates a pipe shader's NIR (the deref form llvmpipe receives)
  * into an Xlgpu machine-code program: NIR is cloned and lowered to
  * IO intrinsics (nir_lower_io), then each NIR SSA value becomes one
- * scalar LLVM value in a per-lane RISC-V function whose i64
+ * scalar LLVM value in a per-lane RISC-V function whose i32
  * parameters land in a0..a3 per the ISA spec section 9 launch ABI.
  * Xlgpu operations are emitted as llvm.lgpu-style inline-asm .word
  * sequences whose encodings come from lgpu_enc.h (generated from the

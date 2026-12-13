@@ -2,19 +2,26 @@
  * lp_lgpu_interp.h — LGPU Xlgpu warp interpreter (Mesa LGPU sim, S1).
  *
  * A scalar, per-lane interpreter for the LGPU shader ISA subset:
- * RV64I base integer ops, the F/D single/double load-store + fmv forms
- * the S1 shaders use, Zicsr CSR reads against a shim-provided CSR file,
- * and the Xlgpu custom instructions setrecon / kill / endpgm / rtwrite /
- * zwrite, with encodings exactly as pinned in the LGPU repo's
- * isa/lgpu_isa.py (the single source of truth for the encodings).
+ * RV32GC base integer ops, the Zfinx/Zdinx/Zhinx/Zhinxmin
+ * floating-point forms (FP values are bit patterns in the x
+ * registers: singles in one register, doubles in even-odd register
+ * pairs, halves in the low half of a register, NaN-boxed), Zicsr CSR
+ * reads against a shim-provided CSR file, and the Xlgpu custom
+ * instructions setrecon / kill / endpgm / rtwrite / zwrite, with
+ * encodings exactly as pinned in the LGPU repo's isa/lgpu_isa.py
+ * (the single source of truth for the encodings).
  *
- * Execution model (ISA spec sections 3/5): a warp of 32 lanes with a
- * warp-uniform PC, an active mask, a hardware mask stack implementing
- * the spec's two-arrival reconvergence at setrecon points, a deferred
- * kill mask (dead lanes lose side effects but keep data flow), and an
- * exited mask (endpgm). Memory is identity-addressed host memory, with
- * the SLM aperture [0xFFFE_0000_0000, +slmsize) redirected to a
- * shim-provided scratch buffer.
+ * Execution model (ISA spec sections 3/5/6): a warp of 32 lanes with
+ * a warp-uniform PC, an active mask, a hardware mask stack
+ * implementing the spec's two-arrival reconvergence at setrecon
+ * points, a deferred kill mask (dead lanes lose side effects but
+ * keep data flow), and an exited mask (endpgm). Memory is the single
+ * 32-bit GPU address space (spec section 6): the interpreter
+ * translates shader addresses to host backing through the warp's
+ * region table, with the SLM aperture [0xFFFE0000, +slmsize)
+ * redirected to a shim-provided scratch buffer. An access outside
+ * every region is a clean fault: the run fails with fault_addr /
+ * fault_access recording the GPU address and the access kind.
  */
 
 #ifndef LP_LGPU_INTERP_H
@@ -25,7 +32,23 @@
 
 #define LP_LGPU_WARP_WIDTH 32
 #define LP_LGPU_MAX_OUTPUTS 8
-#define LP_LGPU_SLM_APERTURE_BASE 0xFFFE00000000ull
+#define LP_LGPU_SLM_APERTURE_BASE 0xFFFE0000u
+
+/* Memory fault access kinds recorded in fault_access (0 = none). */
+#define LP_LGPU_FAULT_LOAD 1
+#define LP_LGPU_FAULT_STORE 2
+#define LP_LGPU_FAULT_AMO 3
+
+/* One GPU-address-space region: shader addresses in [base, base+size)
+ * are backed by host memory at host (spec section 6 region table).
+ * The shim registers every object a launch can touch (param blocks,
+ * stack arenas, buffer/image backing) into the warp state before the
+ * run; an address outside all regions faults. */
+struct lp_lgpu_region {
+   uint32_t base;
+   uint32_t size;
+   const uint8_t *host;
+};
 
 /* CSR read provider: the shim serves per-lane / uniform CSR values.
  * Returns false for an unimplemented CSR (the interpreter faults). */
@@ -36,8 +59,8 @@ struct lp_lgpu_warp_state;
 
 /* Tex op descriptor handed to the shim's tex callback (S3). The run
  * loop fills the masks from its locals at dispatch; group_base is the
- * f-register group base (sample-class) or x-register destination
- * (tex.size/tex.levels, funct3 == LGPU_TEX_F3_SIZE). group is the
+ * x-register group base (sample-class staging and results, and the
+ * tex.size/tex.levels destination). group is the
  * funct7 low-5 group tag: LGPU_TEX_FUNCT5 for the tex group,
  * LGPU_IATOM_FUNCT5 for the iatom group (image atomics; pinned
  * 2026-12-07, ruling (a')), LGPU_STEX_FUNCT5 for the stex group
@@ -59,8 +82,8 @@ typedef bool (*lp_lgpu_tex_fn)(void *opaque, struct lp_lgpu_warp_state *w,
                                const struct lp_lgpu_tex_op *op);
 
 /* Trace op descriptor handed to the shim's trace callback (M5).
- * group_base is the f-register group base B of the in-place query
- * group (ray in f[B..B+7], committed hit record out); rs1 holds the
+ * group_base is the x-register group base B of the in-place query
+ * group (ray in x[B..B+7], committed hit record out); rs1 holds the
  * TLAS handle, rs2 the packed query word (ray flags in bits [15:0],
  * cull mask in bits [23:16]). The fork form is synchronous: the
  * callback runs the query for every active lane and installs the
@@ -86,11 +109,18 @@ typedef bool (*lp_lgpu_trace_fn)(void *opaque, struct lp_lgpu_warp_state *w,
  * the memory system, and llvmpipe runs a dispatch's workgroups
  * concurrently on its thread pool, so an interpreter-side
  * load/store pair is not indivisible across workgroups. amo_op
- * carries the A-extension funct5[6:2] decode, unchanged. */
+ * carries the A-extension funct5[6:2] decode, unchanged. For
+ * AMOCAS (amo_op == 5) the operand is the new value (the rd
+ * operand's contents) and comparand is the expected value (the
+ * rs2 operand); both are full register pairs for the .D form
+ * (low word in bits [31:0]). Plain AMOs ignore comparand. The
+ * interpreter validates the address against the region table
+ * before issuing; the provider translates and performs. */
 typedef uint64_t (*lp_lgpu_atomic_fn)(void *opaque,
                                       struct lp_lgpu_warp_state *w,
-                                      uint64_t addr, unsigned amo_op,
-                                      unsigned size, uint64_t operand);
+                                      uint32_t addr, unsigned amo_op,
+                                      unsigned size, uint64_t operand,
+                                      uint64_t comparand);
 
 /* One mask/PC-stack frame: a divergent branch parks one side of
  * the split here until the reconvergence point (spec sections
@@ -109,10 +139,11 @@ struct lp_lgpu_mask_frame {
 };
 
 struct lp_lgpu_warp_state {
-   /* Register files, lane-major. f[] holds raw bit patterns; 32-bit
-    * float values are NaN-boxed in the low half (FLEN=64 semantics). */
-   uint64_t x[LP_LGPU_WARP_WIDTH][32];
-   uint64_t f[LP_LGPU_WARP_WIDTH][32];
+   /* The single integer register file, lane-major (Zfinx family:
+    * FP values are bit patterns here — a float in one register, a
+    * double in an even-odd register pair, a half in the low 16
+    * bits of a register, NaN-boxed). There is no F register file. */
+   uint32_t x[LP_LGPU_WARP_WIDTH][32];
 
    uint32_t initial_mask;          /**< lanes active at warp launch */
    uint32_t initial_dead;          /**< lanes born dead (helpers): they
@@ -137,17 +168,27 @@ struct lp_lgpu_warp_state {
    uint8_t *slm;                   /**< SLM scratch (may be NULL) */
    uint32_t slm_size;
 
-   /* Per-lane stack window: the shim binds the base of this warp's
-    * slice of its stack arena and the per-lane stride it
-    * provisioned (frame-size dependent where the shim sizes stacks
-    * to the program). Lane l's own stack window is
-    * [stack_base + l*stack_stride, stack_base + (l+1)*stack_stride).
-    * Stores into it are the lane's private data flow (the
-    * translator demotes cross-block SSA values and phis to stack
-    * slots), not side effects, and are exempt from the killed gate
-    * in the interpreter's store cases; stores that leave the lane
-    * (global/SSBO/image) and AMOs stay gated. */
-   uint8_t *stack_base;
+   /* GPU address-space region table for this launch (spec section
+    * 6): the shim registers the param block, the stack arena and
+    * every buffer/image backing the launch can touch before the
+    * run. Translation consults region_cache first (index of the
+    * last-hit region, -1 = none). */
+   const struct lp_lgpu_region *regions;
+   unsigned nr_regions;
+   int region_cache;
+
+   /* Per-lane stack window: the shim binds the GPU base of this
+    * warp's slice of its stack arena (a registered region) and the
+    * per-lane stride it provisioned (frame-size dependent where
+    * the shim sizes stacks to the program). Lane l's own stack
+    * window is [stack_gpu_base + l*stack_stride,
+    * stack_gpu_base + (l+1)*stack_stride). Stores into it are the
+    * lane's private data flow (the translator demotes cross-block
+    * SSA values and phis to stack slots), not side effects, and
+    * are exempt from the killed gate in the interpreter's store
+    * cases; stores that leave the lane (global/SSBO/image) and
+    * AMOs stay gated. */
+   uint32_t stack_gpu_base;
    uint32_t stack_stride;
 
    /* Outputs captured from rtwrite / zwrite, indexed [rt][lane]. */
@@ -188,9 +229,14 @@ struct lp_lgpu_warp_state {
    bool exec_started;
    bool exec_done;
 
-   /* Fault reporting (lp_lgpu_warp_run return != 0). */
+   /* Fault reporting (lp_lgpu_warp_run return != 0). For a memory
+    * fault, fault_addr / fault_access record the faulting GPU
+    * address and the access kind (LP_LGPU_FAULT_*); both are 0 for
+    * an instruction fault. */
    uint32_t fault_pc;
    uint32_t fault_word;
+   uint32_t fault_addr;
+   unsigned fault_access;
 };
 
 /* Run codes for lp_lgpu_warp_run_slice. */
@@ -218,15 +264,26 @@ int lp_lgpu_warp_run_slice(struct lp_lgpu_warp_state *w,
 int lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
                      const uint32_t *prog, unsigned prog_words);
 
+/* Translate a GPU address to its host backing through the warp's
+ * region table (the SLM aperture resolves to the SLM buffer).
+ * Returns NULL for an unmapped address. The interpreter's own
+ * load/store path records the clean fault; service callers (the
+ * atomic provider, the tex service's direct texel access, the FS
+ * trace callback) use this for addresses the interpreter has
+ * already validated or that arrive as handles. */
+uint8_t *lp_lgpu_host_ptr(struct lp_lgpu_warp_state *w, uint32_t addr,
+                          uint32_t size);
+
 /* The shared host-memory atomic provider (lp_lgpu.c): every
  * shim binds it as warp_state.atomic_op. It performs the AMO
  * against this layer's memory side — the SLM buffer for an
- * SLM-aperture address, the host-memory word itself otherwise —
+ * SLM-aperture address, the region's host backing otherwise —
  * as one host-atomic read-modify-write. */
 uint64_t lp_lgpu_host_atomic(void *opaque,
                              struct lp_lgpu_warp_state *w,
-                             uint64_t addr, unsigned amo_op,
-                             unsigned size, uint64_t operand);
+                             uint32_t addr, unsigned amo_op,
+                             unsigned size, uint64_t operand,
+                             uint64_t comparand);
 
 #endif
 

@@ -6,6 +6,7 @@
 #include "lvp_acceleration_structure.h"
 #include "lvp_entrypoints.h"
 #include "lvp_private.h"
+#include "lp_lgpu.h"
 
 #include "bvh/vk_bvh_defines.h"
 
@@ -357,10 +358,10 @@ lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediat
               VkDeviceAddress intermediate_header_addr, uint32_t leaf_count,
               VkGeometryTypeKHR geometry_type)
 {
-   const struct vk_ir_header *header = (const void *)(uintptr_t)intermediate_header_addr;
-   const uint8_t *ir_bvh = (const void *)(uintptr_t)intermediate_as_addr;
+   const struct vk_ir_header *header = lvp_lgpu_resolve_bda(intermediate_header_addr);
+   const uint8_t *ir_bvh = lvp_lgpu_resolve_bda(intermediate_as_addr);
 
-   uint8_t *output = (void *)(uintptr_t)vk_acceleration_structure_get_va(dst);
+   uint8_t *output = lvp_lgpu_resolve_bda(vk_acceleration_structure_get_va(dst));
    struct lvp_bvh_header *output_header = (void *)output;
 
    uint32_t ir_leaf_node_size = vk_ir_node_size(geometry_type, 0);
@@ -406,7 +407,12 @@ lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediat
       case VK_GEOMETRY_TYPE_INSTANCES_KHR: {
          const struct vk_ir_instance_node *ir_instance = ir_leaf;
          struct lvp_bvh_instance_node *output_instance = output_leaf;
-         output_instance->bvh_ptr = ir_instance->base_ptr;
+         /* The instance data carries the app-visible (GPU-space)
+          * BLAS address; the encoded BVH is walked by the
+          * traversal service in host space, so the reference is
+          * resolved back to the host pointer it names. */
+         output_instance->bvh_ptr =
+            (uint64_t)(uintptr_t)lvp_lgpu_resolve_bda(ir_instance->base_ptr);
          output_instance->custom_instance_and_mask = ir_instance->custom_instance_and_mask;
          output_instance->sbt_offset_and_flags =
             lvp_pack_sbt_offset_and_flags(ir_instance->sbt_offset_and_flags & 0xFFFFFF,
@@ -539,6 +545,29 @@ lvp_BuildAccelerationStructuresKHR(
 {
    UNREACHABLE("Unimplemented");
    return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+/* The app-visible AS address follows the same rule as every
+ * other device address: while the LGPU sim is enabled it is the
+ * registry GPU address of the AS range (the build kernels and
+ * the shaders dereference it through the region table), not the
+ * host VA the common implementation returns. The encoded BVH
+ * keeps host pointers internally; the encode resolves the
+ * instance references back (lvp_encode_as). */
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+lvp_GetAccelerationStructureDeviceAddressKHR(
+   VkDevice _device, const VkAccelerationStructureDeviceAddressInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(vk_acceleration_structure, accel_struct,
+                  pInfo->accelerationStructure);
+   VkDeviceAddress va = vk_acceleration_structure_get_va(accel_struct);
+   if (lp_lgpu_sim_enabled()) {
+      uint32_t gpu = lp_lgpu_gpu_addr_for((const void *)(uintptr_t)va,
+                                          (size_t)accel_struct->size);
+      if (gpu)
+         return gpu;
+   }
+   return va;
 }
 
 VKAPI_ATTR void VKAPI_CALL

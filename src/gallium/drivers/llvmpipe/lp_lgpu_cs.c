@@ -7,10 +7,13 @@
  * under the ISA spec section 9 CS launch ABI:
  *
  *   - a0 = param block (SW contract, isa/lgpu_isa.py PARAM_CS_*):
- *     qwords [0,32) hold the SSBO base VAs by binding and qwords
+ *     words [0,32) hold the SSBO base VAs by binding and words
  *     [32,48) the constant-buffer base VAs by binding, published
- *     verbatim from lp_jit_resources (identity VA = host pointer);
- *     qwords [48,84) are the handle area appended by the 2026-12-07
+ *     from lp_jit_resources as GPU addresses in the section 6
+ *     space (descriptor-set constant buffers publish their
+ *     shadow; the launch's region table, built alongside, backs
+ *     every published address);
+ *     words [48,84) are the handle area appended by the 2026-12-07
  *     section 9 amendment — resident descriptor tables at [48,52)
  *     and tex-slot handles at [52,84) — published by the builder
  *     shared with the FS shim (lp_lgpu_tex_build_tables) whenever
@@ -143,19 +146,70 @@ lp_lgpu_cs_func(const void *prog_,
    (void)draw_id;
    (void)io;
 
-   /* Param block: buffer bases from the JIT resources, verbatim. */
-   uint64_t params[LGPU_PARAM_CS_QWORDS];
+   /* Param block: buffer bases from the JIT resources, as GPU
+    * addresses; the launch's region table is built alongside and
+    * backs every published address (plus the param block and the
+    * stack arena, registered further below). */
+   uint32_t params[LGPU_PARAM_CS_WORDS];
    memset(params, 0, sizeof(params));
-   for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++)
-      params[LGPU_PARAM_CS_SSBO_BASE_QW + i] =
-         (uint64_t)(uintptr_t)resources->ssbos[i].u;
-   for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++)
-      params[LGPU_PARAM_CS_CONST_BASE_QW + i] =
-         (uint64_t)(uintptr_t)resources->constants[i].u;
+   struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
+   bool publish_failed = false;
+   void *heap_copy = NULL;
+   for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++) {
+      const uint8_t *host = (const uint8_t *)(uintptr_t)resources->ssbos[i].u;
+      if (!host)
+         continue;
+      /* A zero-size binding (llvmpipe points unbound slots at a
+       * dummy with num_elements 0) publishes base 0 and is not a
+       * refusal: no region backs it, so any access the shader
+       * nevertheless makes faults cleanly as unmapped. */
+      uint32_t gpu = 0;
+      if (resources->ssbos[i].num_elements) {
+         gpu = lp_lgpu_launch_add(lr, host,
+                                  resources->ssbos[i].num_elements);
+         if (!gpu)
+            publish_failed = true;
+      }
+      params[LGPU_PARAM_CS_SSBO_BASE_W + i] = gpu;
+   }
+   for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++) {
+      const uint8_t *host =
+         (const uint8_t *)(uintptr_t)resources->constants[i].u;
+      if (!host)
+         continue;
+      const size_t bytes = (size_t)resources->constants[i].num_elements * 4;
+      uint32_t gpu = 0;
+      if (bytes) {
+         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes);
+         if (!gpu && i == 1)
+            /* CB1 is llvmpipe's descriptor heap: an array of
+             * lp_jit_buffer records holding HOST data pointers.
+             * Publish a translated copy (field 0 -> GPU address)
+             * or the kernel's form-2 descriptor reads dereference
+             * host values as GPU addresses. */
+            gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &heap_copy);
+         if (!gpu)
+            gpu = lp_lgpu_launch_add(lr, host, bytes);
+         if (!gpu)
+            publish_failed = true;
+      }
+      params[LGPU_PARAM_CS_CONST_BASE_W + i] = gpu;
+   }
+   if (publish_failed) {
+      /* Refuse the launch (native fallback), accounted like the
+       * tex publish refusal below. */
+      if (!prog->publish_declined_reported) {
+         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
+            true;
+         lp_lgpu_acct_declined("CS", "publish");
+      }
+      free(heap_copy);
+      return false;
+   }
 
    /* Handle area (section 9 amendment, 2026-12-07): when the
     * program uses textures, publish the resident tables + handles
-    * at qwords [48,84) with the FS shim's builder, shared through
+    * at words [48,84) with the FS shim's builder, shared through
     * lp_lgpu_tex.c — one builder, both stages. */
    uint8_t *img_table = NULL;
    uint8_t *samp_table = NULL;
@@ -166,10 +220,10 @@ lp_lgpu_cs_func(const void *prog_,
       samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
       if (!img_table || !samp_table ||
           !lp_lgpu_tex_build_tables(prog, resources,
-                                     LGPU_PARAM_CS_IMG_TABLE_BASE_QW,
-                                     LGPU_PARAM_CS_FIRST_HANDLE_QW,
+                                     LGPU_PARAM_CS_IMG_TABLE_BASE_W,
+                                     LGPU_PARAM_CS_FIRST_HANDLE_W,
                                      params, &tex_ctx,
-                                     img_table, samp_table)) {
+                                     img_table, samp_table, lr)) {
          fprintf(stderr, "lp_lgpu: CS tex table build failed\n");
          /* Refuse the launch: the caller runs this workgroup
           * through the native JIT function instead. The publish
@@ -182,6 +236,7 @@ lp_lgpu_cs_func(const void *prog_,
          }
          free(img_table);
          free(samp_table);
+         free(heap_copy);
          return false;
       }
    }
@@ -196,6 +251,7 @@ lp_lgpu_cs_func(const void *prog_,
    uint8_t *slm_buf = calloc(1, LP_LGPU_CS_SLM_SIZE);
    if (!slm_buf) {
       fprintf(stderr, "lp_lgpu: CS shim SLM alloc failed\n");
+      free(heap_copy);
       return false;
    }
 
@@ -216,6 +272,34 @@ lp_lgpu_cs_func(const void *prog_,
       free(csrs);
       free(arrivals);
       free(stacks);
+      free(heap_copy);
+      return false;
+   }
+   /* The stack arena and the param block join the region table. */
+   const uint32_t stacks_gpu =
+      lp_lgpu_launch_add(lr, stacks,
+                         (size_t)n_warps * LP_LGPU_WARP_WIDTH *
+                         stack_per_lane);
+   const uint32_t params_gpu =
+      lp_lgpu_launch_add(lr, params, sizeof(params));
+   /* The warp table is the whole registered address space, not
+    * only this launch's publishes: build kernels dereference
+    * addresses handed to them as values inside args buffers. */
+   lp_lgpu_launch_add_all(lr);
+   if (!stacks_gpu || !params_gpu || lr->overflow) {
+      if (!prog->publish_declined_reported) {
+         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
+            true;
+         lp_lgpu_acct_declined("CS", "publish");
+      }
+      free(warps);
+      free(csrs);
+      free(arrivals);
+      free(stacks);
+      free(slm_buf);
+      free(img_table);
+      free(samp_table);
+      free(heap_copy);
       return false;
    }
 
@@ -254,8 +338,11 @@ lp_lgpu_cs_func(const void *prog_,
        * interpreter window-check against the aperture. */
       w->slm = slm_buf;
       w->slm_size = LP_LGPU_CS_SLM_SIZE;
-      w->stack_base = stacks + (size_t)wi * LP_LGPU_WARP_WIDTH *
-                      stack_per_lane;
+      w->regions = lr->e;
+      w->nr_regions = lr->n;
+      w->region_cache = -1;
+      w->stack_gpu_base = stacks_gpu + (uint32_t)wi *
+                          LP_LGPU_WARP_WIDTH * (uint32_t)stack_per_lane;
       w->stack_stride = (uint32_t)stack_per_lane;
       w->csr_read = lp_lgpu_cs_csr_read;
       w->csr_opaque = c;
@@ -277,11 +364,10 @@ lp_lgpu_cs_func(const void *prog_,
          c->tid[l][0] = idx % bx;
          c->tid[l][1] = (idx / bx) % by;
          c->tid[l][2] = idx / (bx * by);
-         w->x[l][10] = (uint64_t)(uintptr_t)params; /* a0 */
-         w->x[l][11] = wg_linear;                  /* a1 */
-         w->x[l][2] = (uint64_t)(uintptr_t)(
-            stacks + ((size_t)(wi * LP_LGPU_WARP_WIDTH + l) + 1) *
-                     stack_per_lane); /* sp */
+         w->x[l][10] = params_gpu; /* a0 */
+         w->x[l][11] = (uint32_t)wg_linear; /* a1 */
+         w->x[l][2] = w->stack_gpu_base +
+                      (uint32_t)(l + 1) * (uint32_t)stack_per_lane; /* sp */
       }
    }
 
@@ -303,10 +389,19 @@ lp_lgpu_cs_func(const void *prog_,
          } else if (rc == 0) {
             n_done++;
          } else {
-            if (!faulted)
-               fprintf(stderr,
-                       "lp_lgpu: CS interpreter fault at pc=%u word=0x%08x\n",
-                       w->fault_pc, w->fault_word);
+            if (!faulted) {
+               if (w->fault_access)
+                  fprintf(stderr, "lp_lgpu: CS memory fault at pc=%u: "
+                          "%s at GPU 0x%08x\n", w->fault_pc,
+                          w->fault_access == LP_LGPU_FAULT_LOAD ? "load" :
+                          w->fault_access == LP_LGPU_FAULT_STORE ? "store"
+                                                                 : "amo",
+                          w->fault_addr);
+               else
+                  fprintf(stderr, "lp_lgpu: CS interpreter fault at "
+                          "pc=%u word=0x%08x\n",
+                          w->fault_pc, w->fault_word);
+            }
             faulted = true;
             n_done++;
          }
@@ -341,5 +436,6 @@ lp_lgpu_cs_func(const void *prog_,
    free(slm_buf);
    free(img_table);
    free(samp_table);
+   free(heap_copy);
    return true;
 }

@@ -306,8 +306,19 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
    }
 
    /* ISA section 9: VS a0 = param block pointer (zeroed placeholder;
-    * the translator declines param-block readers). */
+    * the translator declines param-block readers). a1/a2 are the
+    * per-lane attribute / output record bases: GPU addresses in
+    * the section 6 space, backed by the launch's region table. */
    static const float params[16] = { 0 };
+   struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
+   const uint32_t params_gpu =
+      lp_lgpu_launch_add(lr, params, sizeof(params));
+   const uint32_t stack_gpu =
+      lp_lgpu_launch_add(lr, lp_lgpu_vs_stack, sizeof(lp_lgpu_vs_stack));
+   if (!params_gpu || !stack_gpu) {
+      lp_lgpu_vs_clip_all(io, count, stride);
+      return true;
+   }
 
    bool any_clip = false;
    for (unsigned base = 0; base < count; base += LP_LGPU_WARP_WIDTH) {
@@ -320,6 +331,25 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
 
       memset(outs, 0, sizeof(outs));
       memset(&w, 0, sizeof(w));
+      const uint32_t attrs_gpu =
+         lp_lgpu_launch_add(lr, attrs, sizeof(attrs));
+      const uint32_t outs_gpu =
+         lp_lgpu_launch_add(lr, outs, sizeof(outs));
+      if (!attrs_gpu || !outs_gpu) {
+         lp_lgpu_vs_clip_all(
+            (struct vertex_header *)((uint8_t *)io + (size_t)base * stride),
+            n, stride);
+         any_clip = true;
+         continue;
+      }
+      lp_lgpu_launch_add_all(lr);
+      if (lr->overflow) {
+         lp_lgpu_vs_clip_all(
+            (struct vertex_header *)((uint8_t *)io + (size_t)base * stride),
+            n, stride);
+         any_clip = true;
+         continue;
+      }
       csr.instance_id = instance_id;
       csr.base_instance = start_instance;
       csr.view_index = view_id;
@@ -345,12 +375,13 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             memcpy(rec, map + (size_t)vi * elem->src_stride +
                    elem->src_offset, ncomp * sizeof(float));
          }
-         w.x[i][10] = (uint64_t)(uintptr_t)params;       /* a0 */
-         w.x[i][11] = (uint64_t)(uintptr_t)&attrs[i][0]; /* a1 */
-         w.x[i][12] = (uint64_t)(uintptr_t)&outs[i][0];  /* a2 */
+         w.x[i][10] = params_gpu; /* a0 */
+         w.x[i][11] = attrs_gpu + (uint32_t)i * 2 * 4 * 4; /* a1 */
+         w.x[i][12] = outs_gpu +
+                      (uint32_t)i * LP_LGPU_VS_MAX_SLOTS * 4 * 4; /* a2 */
          w.x[i][13] = 16; /* a3: output slot stride (one vec4, ISA S9) */
-         w.x[i][2] = (uint64_t)(uintptr_t)(lp_lgpu_vs_stack +
-                        (size_t)(i + 1) * LP_LGPU_STACK_PER_LANE); /* sp */
+         w.x[i][2] = stack_gpu +
+                     (uint32_t)(i + 1) * LP_LGPU_STACK_PER_LANE; /* sp */
       }
       w.initial_mask = n == LP_LGPU_WARP_WIDTH
                           ? 0xFFFFFFFFu : ((1u << n) - 1);
@@ -358,12 +389,22 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       w.csr_opaque = &csr;
       w.atomic_op = lp_lgpu_host_atomic;
       w.atomic_opaque = NULL;
-      w.stack_base = lp_lgpu_vs_stack;
+      w.regions = lr->e;
+      w.nr_regions = lr->n;
+      w.region_cache = -1;
+      w.stack_gpu_base = stack_gpu;
       w.stack_stride = LP_LGPU_STACK_PER_LANE;
 
       if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
-         fprintf(stderr, "lp_lgpu: VS interpreter fault at pc=%u word=0x%08x\n",
-                 w.fault_pc, w.fault_word);
+         if (w.fault_access)
+            fprintf(stderr, "lp_lgpu: VS memory fault at pc=%u: %s at "
+                    "GPU 0x%08x\n", w.fault_pc,
+                    w.fault_access == LP_LGPU_FAULT_LOAD ? "load" :
+                    w.fault_access == LP_LGPU_FAULT_STORE ? "store" : "amo",
+                    w.fault_addr);
+         else
+            fprintf(stderr, "lp_lgpu: VS interpreter fault at pc=%u "
+                    "word=0x%08x\n", w.fault_pc, w.fault_word);
          lp_lgpu_vs_clip_all(
             (struct vertex_header *)((uint8_t *)io + (size_t)base * stride),
             n, stride);

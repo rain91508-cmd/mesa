@@ -46,8 +46,8 @@
 #include "lgpu_enc.h"
 
 /* Per-lane stack for translated code (SSA slots / spills). The
- * interpreter addresses host memory by identity, so a plain buffer
- * works. S5: the fractal FS demotes thousands of SSA defs to stack
+ * buffer is registered in each launch's region table and the
+ * shader addresses it by its GPU address. S5: the fractal FS demotes thousands of SSA defs to stack
  * slots, so its per-lane frame is tens of KiB -- the S2-era 2 KiB
  * per lane overflowed the buffer and segfaulted the host. 256 KiB
  * per lane, heap-allocated once per rasterizer thread. */
@@ -124,9 +124,12 @@ lp_lgpu_fs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
  * block's traversal; the block pipeline's SH issues the same
  * queries asynchronously to the RT block process). Runs the
  * traversal core over the AS in process memory -- the handle is
- * the AS buffer's host address, exactly the lvp form. A
- * candidate (non-opaque / AABB) result is outside the pinned
- * one-shot subset and faults the warp. */
+ * the AS buffer's GPU address, translated to its host backing
+ * through the warp's region table (the traversal core itself
+ * addresses the AS by host pointer, including the BLAS addresses
+ * stored inside instance nodes, which are driver-internal and
+ * never shader-visible). A candidate (non-opaque / AABB) result
+ * is outside the pinned one-shot subset and faults the warp. */
 static bool
 lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
                     const struct lp_lgpu_trace_op *op)
@@ -138,21 +141,25 @@ lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
    for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
       if (!(op->active & (1u << l)))
          continue;
-      const uint64_t handle = w->x[l][op->rs1];
-      const uint32_t packed = (uint32_t)w->x[l][op->rs2];
+      const uint32_t handle = w->x[l][op->rs1];
+      const uint32_t packed = w->x[l][op->rs2];
       if (!handle)
+         return false;
+      const uint8_t *as_host = lp_lgpu_host_ptr(w, handle, 1);
+      if (!as_host)
          return false;
       float origin[3], dir[3];
       uint32_t ray_bits[8];
       for (unsigned k = 0; k < 8; k++)
-         ray_bits[k] = (uint32_t)w->f[l][B + k];
+         ray_bits[k] = w->x[l][B + k];
       memcpy(origin, ray_bits + 0, 12);
       memcpy(dir, ray_bits + 3, 12);
       float tmin, tmax;
       memcpy(&tmin, ray_bits + 6, 4);
       memcpy(&tmax, ray_bits + 7, 4);
       struct lgpu_trav_hit hit;
-      const int rc = lp_lgpu_trav_query(NULL, handle, origin, dir,
+      const int rc = lp_lgpu_trav_query(NULL, (uint64_t)(uintptr_t)as_host,
+                                        origin, dir,
                                         tmin, tmax,
                                         packed & 0xFFFF,
                                         (packed >> 16) & 0xFF,
@@ -161,7 +168,7 @@ lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
          return false;
       const uint32_t *hw = (const uint32_t *)&hit;
       for (unsigned k = 0; k < 8; k++)
-         w->f[l][B + k] = 0xFFFFFFFF00000000ull | hw[k];
+         w->x[l][B + k] = hw[k];
    }
    return true;
 }
@@ -258,8 +265,9 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * shim is only installed for translated programs. */
    thread_data->ps_invocations += __builtin_popcount(stamp_mask);
 
-   if (!stamp_mask)
-      return;
+   if (!stamp_mask) {
+         return;
+   }
 
    /* Interp coefficient channel. The JIT coefficient arrays are
     * vec4-major with slot 0 = position; shader channel attr (input
@@ -279,20 +287,28 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       coef_dady[attr] = src_dady[attr + 4];
    }
 
-   /* ISA section 9: FS a0 = param block pointer. S3 fills the
-    * descriptor tables + handle qwords (isa/lgpu_isa.py param-block
-    * layout) when the program uses textures; other programs keep the
-    * zeroed placeholder behavior of S2. S5: the block extends to
-    * qword 80 so it also carries the constant-buffer bases (qwords
-    * 36..51, for FS load_ubo / push constants) and the position
-    * plane coefficients at qword LGPU_PARAM_FS_POS_QW (byte 544). */
-   uint64_t params[80] = { 0 };
+   /* ISA section 9: FS a0 = param block pointer (a GPU address in
+    * the section 6 space; the block itself is registered in the
+    * launch's region table below). S3 fills the descriptor tables
+    * + handle words (isa/lgpu_isa.py param-block layout) when the
+    * program uses textures; other programs keep the zeroed
+    * placeholder behavior of S2. S5: the block also carries the
+    * constant-buffer bases (words 36..51, for FS load_ubo / push
+    * constants) and the position plane coefficients at word
+    * LGPU_PARAM_FS_POS_W (byte 272). Every base published here is
+    * the GPU address of its object: constant buffers that are
+    * descriptor sets are published as their shadow (descriptor
+    * fields inside hold GPU addresses), everything else through
+    * the registry. */
+   uint32_t params[LGPU_PARAM_FS_POS_W + 6] = { 0 };
+   struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
+   bool publish_failed = false;
    {
       /* Position slot z/w plane coefficients: the JIT coefficient
        * arrays are [attrib][chan] with attrib 0 = position, so the
        * z and w planes are flat indices 2 and 3 (the same indices
        * the interp w triple below reads). */
-      float *pos = (float *)&params[LGPU_PARAM_FS_POS_QW];
+      float *pos = (float *)&params[LGPU_PARAM_FS_POS_W];
       pos[0] = src_a0[2];
       pos[1] = src_dadx[2];
       pos[2] = src_dady[2];
@@ -300,33 +316,83 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       pos[4] = src_dadx[3];
       pos[5] = src_dady[3];
       /* Constant-buffer bases for FS load_ubo. */
-      for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++)
-         params[LGPU_PARAM_FS_CONST_BASE_QW + i] =
-            (uint64_t)(uintptr_t)res->constants[i].u;
-      /* M5 (E-M5-2): FS SSBO base VAs at qwords 52 + binding. The
-       * pinned FS area holds 16 bases (qwords 52..67; isa
-       * PARAM_FS_SSBO_BASE_QW, bindings 0..15) while the JIT
+      for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++) {
+         const uint8_t *host = (const uint8_t *)(uintptr_t)res->constants[i].u;
+         if (!host)
+            continue;
+         const size_t bytes = (size_t)res->constants[i].num_elements * 4;
+         /* Zero-size slots (llvmpipe's dummy for unbound slots)
+          * publish base 0, as in the CS shim: no region backs
+          * them, so an access faults cleanly as unmapped. */
+         uint32_t gpu = 0;
+         if (bytes) {
+            gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes);
+            if (!gpu)
+               gpu = lp_lgpu_launch_add(lr, host, bytes);
+            if (!gpu)
+               publish_failed = true;
+         }
+         params[LGPU_PARAM_FS_CONST_BASE_W + i] = gpu;
+      }
+      /* M5 (E-M5-2): FS SSBO base VAs at words 52 + binding. The
+       * pinned FS area holds 16 bases (words 52..67; isa
+       * PARAM_FS_SSBO_BASE_W, bindings 0..15) while the JIT
        * resources array carries LP_MAX_TGSI_SHADER_BUFFERS (32)
-       * entries -- bound the loop by the area, not the array:
-       * writing all 32 overran the 80-qword block by 4 qwords. */
-      for (unsigned i = 0; i < 16; i++)
-         params[LGPU_PARAM_FS_SSBO_BASE_QW + i] =
-            (uint64_t)(uintptr_t)res->ssbos[i].u;
+       * entries -- bound the loop by the area, not the array. */
+      for (unsigned i = 0; i < 16; i++) {
+         const uint8_t *host = (const uint8_t *)(uintptr_t)res->ssbos[i].u;
+         if (!host)
+            continue;
+         uint32_t gpu = 0;
+         if (res->ssbos[i].num_elements) {
+            gpu = lp_lgpu_launch_add(lr, host,
+                                     res->ssbos[i].num_elements);
+            if (!gpu)
+               publish_failed = true;
+         }
+         params[LGPU_PARAM_FS_SSBO_BASE_W + i] = gpu;
+      }
       /* M5: acceleration-structure handles. Each AS slot names a
        * u64 inside a constant buffer (the descriptor set's AS
-       * entry); publish its value -- the AS buffer's address --
-       * at handle qword 4 + slot. */
+       * entry); publish its value -- the AS buffer's GPU address
+       * (the value in set memory is the host address lvp assigned;
+       * the registry resolves it to the GPU space) -- at handle
+       * word 4 + slot. */
       for (unsigned i = 0; i < prog->nr_as_slots; i++) {
          const uint8_t *cbuf_base =
             (const uint8_t *)(uintptr_t)res->constants[prog->as_slots[i].cbuf_idx].u;
          uint64_t va = 0;
          if (cbuf_base)
             memcpy(&va, cbuf_base + prog->as_slots[i].offset, 8);
-         params[LGPU_PARAM_FIRST_HANDLE_QW + i] = va;
+         const uint32_t gpu = va
+            ? lp_lgpu_launch_add(lr, (const void *)(uintptr_t)va, 1)
+            : 0;
+         if (va && !gpu)
+            publish_failed = true;
+         params[LGPU_PARAM_FIRST_HANDLE_W + i] = gpu;
          if (lp_lgpu_debug_enabled())
-            fprintf(stderr, "lp_lgpu: FS as slot %u: addr 0x%llx\n",
-                    i, (unsigned long long)va);
+            fprintf(stderr, "lp_lgpu: FS as slot %u: addr 0x%llx "
+                    "gpu 0x%x\n", i, (unsigned long long)va, gpu);
       }
+   }
+   /* The stack arena and the param block itself join the table. */
+   const uint32_t stack_gpu =
+      lp_lgpu_launch_add(lr, lp_lgpu_fs_stack_base(),
+                         LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE);
+   const uint32_t params_gpu =
+      lp_lgpu_launch_add(lr, params, sizeof(params));
+   if (!stack_gpu || !params_gpu)
+      publish_failed = true;
+   if (publish_failed) {
+      /* No native pointer to fall back to at this call site; the
+       * tile is dropped and the refusal accounted once per
+       * program, exactly like a tex publish refusal below. */
+      if (!prog->publish_declined_reported) {
+         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
+            true;
+         lp_lgpu_acct_declined("FS", "publish");
+      }
+      return;
    }
    uint8_t img_table[LP_LGPU_TEX_IMG_TABLE_BYTES];
    uint8_t samp_table[LP_LGPU_TEX_SAMP_TABLE_BYTES];
@@ -336,12 +402,12 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       /* Shared with the CS shim (lp_lgpu_tex.c): resolve the
        * program's tex slots against this draw's resources and
        * publish the resident tables + handles at the FS handle
-       * area (table qwords 0..3, handles at 4 + slot). */
+       * area (table words 0..3, handles at 4 + slot). */
       if (!lp_lgpu_tex_build_tables(prog, res,
-                                     LGPU_PARAM_IMG_TABLE_BASE_QW,
-                                     LGPU_PARAM_FIRST_HANDLE_QW,
+                                     LGPU_PARAM_IMG_TABLE_BASE_W,
+                                     LGPU_PARAM_FIRST_HANDLE_W,
                                      params, &tex_ctx,
-                                     img_table, samp_table)) {
+                                     img_table, samp_table, lr)) {
          /* The rasterizer has no native pointer to fall back to
           * at this call site (jit_function IS this function), so
           * the tile is dropped; the refusal is still accounted
@@ -353,6 +419,19 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
          }
          return;
       }
+   }
+
+   /* The warp table is the whole registered address space (see
+    * the CS shim): trace handles and BDA values inside buffers
+    * name objects this launch did not publish. */
+   lp_lgpu_launch_add_all(lr);
+   if (lr->overflow) {
+      if (!prog->publish_declined_reported) {
+         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
+            true;
+         lp_lgpu_acct_declined("FS", "publish");
+      }
+      return;
    }
 
    struct lp_lgpu_fs_csr csr;
@@ -396,7 +475,10 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    w.csr_opaque = &csr;
    w.atomic_op = lp_lgpu_host_atomic;
    w.atomic_opaque = NULL;
-   w.stack_base = lp_lgpu_fs_stack_base();
+   w.regions = lr->e;
+   w.nr_regions = lr->n;
+   w.region_cache = -1;
+   w.stack_gpu_base = stack_gpu;
    w.stack_stride = LP_LGPU_STACK_PER_LANE;
    w.interp_a0 = coef_a0;
    w.interp_dadx = coef_dadx;
@@ -409,15 +491,22 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++) {
       w.interp_pix_x[i] = csr.pix_x[i];
       w.interp_pix_y[i] = csr.pix_y[i];
-      w.x[i][10] = (uint64_t)(uintptr_t)params; /* a0 */
-      w.x[i][2] = (uint64_t)(uintptr_t)(lp_lgpu_fs_stack_base() +
-                     (size_t)(i + 1) * LP_LGPU_STACK_PER_LANE); /* sp */
+      w.x[i][10] = params_gpu; /* a0 */
+      w.x[i][2] = stack_gpu +
+                  (uint32_t)(i + 1) * LP_LGPU_STACK_PER_LANE; /* sp */
    }
 
    const int rc = lp_lgpu_warp_run(&w, prog->words, prog->n_words);
    if (rc != 0) {
-      fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u word=0x%08x\n",
-              w.fault_pc, w.fault_word);
+      if (w.fault_access)
+         fprintf(stderr, "lp_lgpu: FS memory fault at pc=%u: %s at "
+                 "GPU 0x%08x\n", w.fault_pc,
+                 w.fault_access == LP_LGPU_FAULT_LOAD ? "load" :
+                 w.fault_access == LP_LGPU_FAULT_STORE ? "store" : "amo",
+                 w.fault_addr);
+      else
+         fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u "
+                 "word=0x%08x\n", w.fault_pc, w.fault_word);
       return;
    }
    /* Commit RT 0 through the tile-local color buffer (stamp-relative

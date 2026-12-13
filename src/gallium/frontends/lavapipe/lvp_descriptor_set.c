@@ -30,6 +30,7 @@
 #include "util/u_inlines.h"
 #include "lp_texture.h"
 #include "lp_texture_handle.h"
+#include "lp_lgpu.h"
 
 static bool
 binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
@@ -297,7 +298,11 @@ get_buffer_resource(struct pipe_screen *pscreen, VkDeviceAddress address, size_t
    assert(size == range);
 
    struct llvmpipe_memory_allocation alloc = {
-      .cpu_addr = (void *)(uintptr_t)address,
+      /* The address is an app-supplied device address; while the
+       * sim is enabled it is a GPU-space address and must be
+       * resolved to the host backing before llvmpipe reads
+       * through it (defect 12). */
+      .cpu_addr = lvp_lgpu_resolve_bda(address),
    };
 
    pscreen->resource_bind_backing(pscreen, pres, (void *)&alloc, 0, 0, 0);
@@ -408,6 +413,13 @@ lvp_descriptor_set_create(struct lvp_device *device,
       }
    }
 
+   if (lp_lgpu_sim_enabled()) {
+      lp_lgpu_note_desc_set(set->map, bo_size);
+      void *alias = llvmpipe_resource_data(set->bo);
+      if (alias && alias != set->map)
+         lp_lgpu_note_desc_set(alias, bo_size);
+   }
+
    *out_set = set;
 
    return VK_SUCCESS;
@@ -417,6 +429,12 @@ void
 lvp_descriptor_set_destroy(struct lvp_device *device,
                            struct lvp_descriptor_set *set)
 {
+   if (lp_lgpu_sim_enabled()) {
+      lp_lgpu_forget_desc_set(set->map);
+      void *alias = llvmpipe_resource_data(set->bo);
+      if (alias && alias != set->map)
+         lp_lgpu_forget_desc_set(alias);
+   }
    pipe_resource_reference(&set->bo, NULL);
    device->pscreen->unmap_memory(device->pscreen, set->pmem);
    device->pscreen->free_memory(device->pscreen, set->pmem);
@@ -424,6 +442,90 @@ lvp_descriptor_set_destroy(struct lvp_device *device,
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
    vk_object_base_finish(&set->base);
    vk_free(&device->vk.alloc, set);
+}
+
+/* LGPU Landing 1 (ISA section 6): (re)note every buffer
+ * descriptor slot of a set from its current contents, under both
+ * host bases the set memory is known by (lvp writes through
+ * set->map; the JIT resources name the same memory through the
+ * bo's data pointer). The sim's descriptor shadow is rebuilt from
+ * these notes, so its buffer slots carry GPU addresses while the
+ * original memory keeps host pointers for the native path.
+ * Called after every write path that can change a buffer
+ * descriptor: updates, copies, template updates, and the
+ * dynamic-offset adjustment in lvp_execute.c. */
+static bool
+lvp_lgpu_bind_is_buffer(const struct lvp_descriptor_set_binding_layout *bind,
+                        bool *is_const)
+{
+   switch (bind->type) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+      *is_const = true;
+      return true;
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      *is_const = false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
+                         const uint8_t *base)
+{
+   /* Collect the notes first and hand them over in one bulk call:
+    * noting slot by slot re-searched the set's note array for
+    * every slot of every re-note, which made a write to a
+    * many-descriptor set effectively cubic in its descriptor
+    * count (defect 14: the 16K/32K descriptor_limits sets never
+    * finished). */
+   unsigned total = 0;
+   for (uint32_t i = 0; i < set->layout->binding_count; i++) {
+      bool is_const;
+      if (lvp_lgpu_bind_is_buffer(&set->layout->binding[i], &is_const))
+         total += set->layout->binding[i].array_size;
+   }
+   if (!total)
+      return;
+   struct lp_lgpu_desc_note *notes = malloc(total * sizeof(*notes));
+   if (!notes)
+      return;
+   unsigned n = 0;
+   for (uint32_t i = 0; i < set->layout->binding_count; i++) {
+      const struct lvp_descriptor_set_binding_layout *bind =
+         &set->layout->binding[i];
+      bool is_const;
+      if (!lvp_lgpu_bind_is_buffer(bind, &is_const))
+         continue;
+      for (uint32_t j = 0; j < bind->array_size; j++) {
+         struct lp_buffer_descriptor *desc =
+            (struct lp_buffer_descriptor *)(base + bind->offset +
+                                            j * bind->stride);
+         notes[n].slot_off = (uint32_t)((uint8_t *)&desc->jit - base);
+         notes[n].data = is_const ? (const void *)desc->jit.f
+                                  : (const void *)desc->jit.u;
+         notes[n].size = (uint32_t)(is_const
+                                       ? (size_t)desc->jit.num_elements * 4
+                                       : (size_t)desc->jit.num_elements);
+         n++;
+      }
+   }
+   lp_lgpu_note_desc_buffers(base, notes, n);
+   free(notes);
+}
+
+void
+lvp_lgpu_renote_set(struct lvp_descriptor_set *set)
+{
+   if (!lp_lgpu_sim_enabled() || !set)
+      return;
+   lvp_lgpu_renote_set_base(set, set->map);
+   void *alias = llvmpipe_resource_data(set->bo);
+   if (alias && alias != set->map)
+      lvp_lgpu_renote_set_base(set, (const uint8_t *)alias);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateDescriptorSets(
@@ -483,9 +585,20 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
 {
    VK_FROM_HANDLE(lvp_device, device, _device);
 
+   /* LGPU: the re-note reads the set's current contents, so one
+    * re-note per touched set per call is enough; noting after
+    * every write entry made an N-entry update of an N-slot set
+    * quadratic in re-notes alone (defect 14). A set is flushed
+    * when the writes move on to another set, and after the loop. */
+   struct lvp_descriptor_set *renote_pending = NULL;
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[i];
       VK_FROM_HANDLE(lvp_descriptor_set, set, write->dstSet);
+      if (set != renote_pending) {
+         if (renote_pending)
+            lvp_lgpu_renote_set(renote_pending);
+         renote_pending = set;
+      }
       const struct lvp_descriptor_set_binding_layout *bind_layout =
          &set->layout->binding[write->dstBinding];
 
@@ -673,6 +786,8 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
          break;
       }
    }
+   if (renote_pending)
+      lvp_lgpu_renote_set(renote_pending);
 
    for (uint32_t i = 0; i < descriptorCopyCount; i++) {
       const VkCopyDescriptorSet *copy = &pDescriptorCopies[i];
@@ -697,6 +812,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_UpdateDescriptorSets(
             memcpy(dst_desc, src_desc, desc_size);
          }
       }
+      lvp_lgpu_renote_set(dst);
    }
 }
 
@@ -982,6 +1098,7 @@ lvp_descriptor_set_update_with_template(VkDevice _device, VkDescriptorSet descri
          pSrc += entry->stride;
       }
    }
+   lvp_lgpu_renote_set(set);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1019,6 +1136,22 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorSetLayoutBindingOffsetEXT(
       *pOffset = bind_layout->uniform_block_offset;
    else
       *pOffset = bind_layout->offset;
+}
+
+/* LGPU Landing 1: an app-supplied device address is a GPU
+ * address while the sim is enabled (lvp_GetBufferDeviceAddress
+ * hands them out); resolve it back to the host pointer the
+ * native descriptor needs. Values that are not registered pass
+ * through unchanged. */
+void *
+lvp_lgpu_resolve_bda(uint64_t addr)
+{
+   if (lp_lgpu_sim_enabled()) {
+      void *host = lp_lgpu_host_addr_for((uint32_t)addr);
+      if (host)
+         return host;
+   }
+   return (void *)(uintptr_t)addr;
 }
 
 VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
@@ -1130,7 +1263,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
       const VkDescriptorAddressInfoEXT *bda = pCreateInfo->data.pUniformTexelBuffer;
       if (bda && bda->address) {
          enum pipe_format pformat = vk_format_to_pipe_format(bda->format);
-         lp_jit_bindless_texture_buffer_from_bda(&image_desc->texture, (void*)(uintptr_t)bda->address);
+         lp_jit_bindless_texture_buffer_from_bda(&image_desc->texture, lvp_lgpu_resolve_bda(bda->address));
          image_desc->functions = get_texture_handle_bda(device, bda->address, bda->range, pformat).functions;
       } else {
          memset(image_desc, 0, size);
@@ -1142,7 +1275,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
       const VkDescriptorAddressInfoEXT *bda = pCreateInfo->data.pStorageTexelBuffer;
       if (bda && bda->address) {
          enum pipe_format pformat = vk_format_to_pipe_format(bda->format);
-         lp_jit_image_buffer_from_bda(&image_desc->image, (void *)(uintptr_t)bda->address, bda->range, pformat);
+         lp_jit_image_buffer_from_bda(&image_desc->image, lvp_lgpu_resolve_bda(bda->address), bda->range, pformat);
          image_desc->functions = get_image_handle_bda(device, bda->address, bda->range, pformat).functions;
       } else {
          memset(image_desc, 0, size);
@@ -1154,7 +1287,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
       const VkDescriptorAddressInfoEXT *bda = pCreateInfo->data.pUniformBuffer;
       if (bda && bda->address) {
          struct pipe_constant_buffer ubo = {
-            .user_buffer = (void *)(uintptr_t)bda->address,
+            .user_buffer = lvp_lgpu_resolve_bda(bda->address),
             .buffer_size = bda->range,
          };
 
@@ -1167,7 +1300,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorEXT(
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
       const VkDescriptorAddressInfoEXT *bda = pCreateInfo->data.pStorageBuffer;
       if (bda && bda->address) {
-         lp_jit_buffer_from_bda(&buffer_desc->jit, (void *)(uintptr_t)bda->address, bda->range);
+         lp_jit_buffer_from_bda(&buffer_desc->jit, lvp_lgpu_resolve_bda(bda->address), bda->range);
       } else {
          lp_jit_buffer_from_pipe(&buffer_desc->jit, &((struct pipe_shader_buffer){0}));
       }
@@ -1281,7 +1414,7 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_WriteResourceDescriptorsEXT(
          const VkTexelBufferDescriptorInfoEXT *bda = pResources[i].data.pTexelBuffer;
          if (bda && bda->addressRange.address) {
             enum pipe_format pformat = vk_format_to_pipe_format(bda->format);
-            lp_jit_bindless_texture_buffer_from_bda(&image_desc->texture, (void*)(uintptr_t)bda->addressRange.address);
+            lp_jit_bindless_texture_buffer_from_bda(&image_desc->texture, lvp_lgpu_resolve_bda(bda->addressRange.address));
             image_desc->functions = get_texture_handle_bda(device, bda->addressRange.address, bda->addressRange.size, pformat).functions;
          } else {
             image_desc->functions = device->null_texture_handle->functions;
@@ -1295,7 +1428,7 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_WriteResourceDescriptorsEXT(
          const VkTexelBufferDescriptorInfoEXT *bda = pResources[i].data.pTexelBuffer;
          if (bda && bda->addressRange.address) {
             enum pipe_format pformat = vk_format_to_pipe_format(bda->format);
-            lp_jit_image_buffer_from_bda(&image_desc->image, (void*)(uintptr_t)bda->addressRange.address, bda->addressRange.size, pformat);
+            lp_jit_image_buffer_from_bda(&image_desc->image, lvp_lgpu_resolve_bda(bda->addressRange.address), bda->addressRange.size, pformat);
             image_desc->functions = get_image_handle_bda(device, bda->addressRange.address, bda->addressRange.size, pformat).functions;
          } else {
             image_desc->functions = device->null_image_handle->functions;
@@ -1309,7 +1442,7 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_WriteResourceDescriptorsEXT(
          const VkDeviceAddressRangeEXT *bda = pResources[i].data.pAddressRange;
          if (bda) {
             struct pipe_constant_buffer ubo = {
-               .user_buffer = (void *)(uintptr_t)bda->address,
+               .user_buffer = lvp_lgpu_resolve_bda(bda->address),
                .buffer_size = bda->size,
             };
 
@@ -1325,7 +1458,7 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_WriteResourceDescriptorsEXT(
 
          const VkDeviceAddressRangeEXT *bda = pResources[i].data.pAddressRange;
          if (bda) {
-            lp_jit_buffer_from_bda(&buffer_desc->jit, (void *)(uintptr_t)bda->address, bda->size);
+            lp_jit_buffer_from_bda(&buffer_desc->jit, lvp_lgpu_resolve_bda(bda->address), bda->size);
          } else {
             lp_jit_buffer_from_pipe(&buffer_desc->jit, &((struct pipe_shader_buffer){0}));
          }

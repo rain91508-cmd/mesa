@@ -22,6 +22,7 @@
  */
 
 #include "lvp_private.h"
+#include "lp_lgpu.h"
 #include "lp_texture_handle.h"
 #include "lvp_conv.h"
 #include "lvp_acceleration_structure.h"
@@ -2577,6 +2578,7 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_BindBufferMemory2(VkDevice _device,
       VkBindMemoryStatusKHR *status = (void*)vk_find_struct_const(&pBindInfos[i], BIND_MEMORY_STATUS_KHR);
 
       buffer->map = (char*)mem->map + pBindInfos[i].memoryOffset;
+      lp_lgpu_note_buffer(buffer->map, buffer->total_size);
       device->pscreen->resource_bind_backing(device->pscreen,
                                              buffer->bo,
                                              mem->pmem,

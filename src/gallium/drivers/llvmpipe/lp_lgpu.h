@@ -12,7 +12,10 @@
 #define LP_LGPU_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#include "lp_lgpu_interp.h" /* struct lp_lgpu_region */
 
 struct draw_context;
 struct draw_llvm_variant_key;
@@ -81,6 +84,123 @@ bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
  * resources, or the shim could not allocate its state): the
  * caller then runs the workgroup through the native JIT
  * function. */
+/* ------------------------------------------------------------------ */
+/* GPU address-space registry (ISA spec section 6; Landing 1).       */
+/*                                                                   */
+/* One 32-bit GPU address space backs every shader-visible object.   */
+/* The registry (lp_lgpu.c) owns GPU address assignment: a host      */
+/* range registered once keeps its GPU base for the process life,    */
+/* so addresses the driver itself publishes (param blocks, BDA       */
+/* returns, descriptor shadows) stay valid across launches. The      */
+/* shims snapshot the regions a launch can touch into the warp       */
+/* state's region table through the launch builder below.            */
+/* ------------------------------------------------------------------ */
+
+/* Assign-or-return the GPU address of a host range (subrange-aware:
+ * a host pointer inside a registered range yields that range's GPU
+ * base plus the offset). Returns 0 when the space is exhausted or
+ * host is NULL. size may be 0 to resolve an existing registration
+ * without extending it. */
+uint32_t lp_lgpu_gpu_addr_for(const void *host, size_t size);
+
+/* Reverse lookup: the host pointer for a GPU address inside a
+ * registered range, or NULL. Used where driver code must turn an
+ * app-supplied device address back into memory (lvp BDA paths). */
+void *lp_lgpu_host_addr_for(uint32_t gpu_addr);
+
+/* Note an lvp buffer allocation's mapped range with its exact size,
+ * so later registrations of the same range (and AS handles that
+ * name it) resolve to the exact region. Called from lvp at buffer
+ * memory binding; a no-op cost when the sim is off is one call. */
+void lp_lgpu_note_buffer(const void *map, size_t size);
+
+/* Descriptor-set bookkeeping for the shadow machinery: lvp notes a
+ * set's memory at allocation, notes every buffer descriptor it
+ * writes into the set (byte offset of the lp_jit_buffer slot, the
+ * data range it points at), and forgets the set when its memory is
+ * recycled. The shims ask for the set's shadow (below) instead of
+ * publishing the set memory itself: the shadow is a private copy
+ * whose buffer-descriptor base fields hold GPU addresses, so a
+ * shader reading a descriptor through the published constant-buffer
+ * base sees GPU addresses while the native path keeps reading the
+ * original set memory untouched. */
+void lp_lgpu_note_desc_set(const void *base, size_t size);
+void lp_lgpu_note_desc_buffer(const void *set_base, size_t byte_off,
+                              const void *data, size_t size);
+void lp_lgpu_forget_desc_set(const void *base);
+
+/** One buffer-descriptor note for lp_lgpu_note_desc_buffers(). */
+struct lp_lgpu_desc_note {
+   uint32_t slot_off;
+   const void *data;
+   uint32_t size;
+};
+
+/* Note a whole array of one set's buffer descriptors in a single
+ * locked pass. The per-slot lp_lgpu_note_desc_buffer() in a loop
+ * is quadratic on many-descriptor sets (its note search is linear
+ * per slot). Input order does not matter; on duplicate slot
+ * offsets the last entry wins. */
+void lp_lgpu_note_desc_buffers(const void *set_base,
+                               const struct lp_lgpu_desc_note *notes,
+                               unsigned n_notes);
+
+/* Per-launch region-table builder. The struct lives in thread-local
+ * storage inside lp_lgpu.c; lp_lgpu_launch_begin() resets and
+ * returns it. A shim fills it for one launch and points every warp
+ * state of the launch at launch->e / launch->n. */
+#define LP_LGPU_LAUNCH_MAX_REGIONS 65536
+struct lp_lgpu_launch_regions {
+   struct lp_lgpu_region e[LP_LGPU_LAUNCH_MAX_REGIONS];
+   unsigned n;
+   bool overflow; /**< a region did not fit; the launch must refuse */
+};
+struct lp_lgpu_launch_regions *lp_lgpu_launch_begin(void);
+
+/* Register a host range and append its registry region (the full
+ * registered extent) to the launch table, deduplicated by GPU base.
+ * Returns the GPU address of host, or 0 on failure (unregistrable
+ * range or table overflow; launch->overflow is set). */
+uint32_t lp_lgpu_launch_add(struct lp_lgpu_launch_regions *lr,
+                            const void *host, size_t size);
+
+/* If host is the base of a noted descriptor set, build (or reuse)
+ * its shadow, append the shadow's region and every descriptor
+ * target's region to the launch table, and return the shadow's GPU
+ * address. Returns 0 when host is not a noted set base (the caller
+ * then publishes the range itself) or on failure (overflow set). */
+uint32_t lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
+                                     const void *host, size_t size);
+
+/* The GPU address of a host pointer that an existing registry
+ * entry already covers, or 0 when no entry covers it. Never
+ * registers (unlike lp_lgpu_gpu_addr_for). */
+uint32_t lp_lgpu_gpu_addr_of(const void *host);
+
+/* Publish a translated copy of a descriptor heap (an array of
+ * 16-byte lp_jit_buffer records whose field 0 is a host data
+ * pointer -- llvmpipe's CS CB1). Each record whose field 0
+ * resolves through the registry is rewritten to the GPU address
+ * in the copy; the copy is registered and appended like
+ * lp_lgpu_launch_add. *out_copy receives the copy (the caller
+ * frees it once the launch completes; the registration stays).
+ * Returns 0 on failure (out_copy NULL then). */
+uint32_t lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
+                                 const void *host, size_t size,
+                                 void **out_copy);
+
+/* Replace the launch table with a snapshot of the whole registry.
+ * The GPU address space is flat and global: a shader may
+ * dereference any address it is handed as a value (a BDA stored
+ * in a buffer, a pointer field inside an args struct), not just
+ * the bases its own descriptors publish, so the warp's region
+ * table must cover every registered object, not only this
+ * launch's. Call after the launch's own publishes (which register
+ * the launch-local ranges) and before the warps run. Sets
+ * overflow (launch must refuse) when the registry outgrows the
+ * table. */
+void lp_lgpu_launch_add_all(struct lp_lgpu_launch_regions *lr);
+
 bool lp_lgpu_cs_func(const void *prog,
                      const struct lp_jit_cs_context *context,
                      const struct lp_jit_resources *resources,

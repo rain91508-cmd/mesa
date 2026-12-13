@@ -22,6 +22,7 @@
  */
 
 #include "lvp_private.h"
+#include "lp_lgpu.h"
 #include "lp_texture_handle.h"
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
@@ -606,6 +607,7 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateBuffer(
                                                      &(struct pipe_box){ 0 }, &buffer->transfer);
 
          buffer->vk.device_address = (VkDeviceAddress)(uintptr_t)buffer->map;
+         lp_lgpu_note_buffer(buffer->map, buffer->total_size);
       }
    }
    *pBuffer = lvp_buffer_to_handle(buffer);
@@ -648,6 +650,15 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL lvp_GetBufferDeviceAddress(
    _mesa_hash_table_insert(&device->bda, buffer->map, buffer);
    simple_mtx_unlock(&device->bda_lock);
 
+   if (lp_lgpu_sim_enabled()) {
+      /* Shaders address memory in the 32-bit GPU address space
+       * (ISA section 6): hand out the registry address of the
+       * buffer's mapped range. */
+      uint32_t gpu = lp_lgpu_gpu_addr_for(buffer->map,
+                                          buffer->total_size);
+      if (gpu)
+         return (VkDeviceAddress)gpu;
+   }
    return (VkDeviceAddress)(uintptr_t)buffer->map;
 }
 

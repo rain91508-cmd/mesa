@@ -24,6 +24,7 @@
 /* use a gallium context to execute a command buffer */
 
 #include "lvp_private.h"
+#include "lp_lgpu.h"
 #include "lvp_acceleration_structure.h"
 
 #include "pipe/p_context.h"
@@ -297,6 +298,18 @@ get_buffer(struct rendering_state *state, const uint8_t *ptr, size_t *offset)
       *offset = 0;
       return VK_NULL_HANDLE;
    }
+   if (lp_lgpu_sim_enabled() && (uintptr_t)ptr <= UINT32_MAX) {
+      /* App-supplied device addresses are GPU addresses while the sim
+       * is enabled; the bda hash below is keyed by host pointer.
+       * Values above UINT32_MAX are already host pointers (e.g. the
+       * pre-translated result from get_bda_internal_resource) and
+       * pass through untouched.  A registry miss falls through to
+       * the host-keyed lookup, preserving the abort on genuinely
+       * unrecognized addresses. */
+      void *host = lp_lgpu_host_addr_for((uint32_t)(uintptr_t)ptr);
+      if (host)
+         ptr = host;
+   }
    simple_mtx_lock(&state->device->bda_lock);
    hash_table_foreach(&state->device->bda, he) {
       const uint8_t *bda = he->key;
@@ -317,6 +330,13 @@ static struct pipe_resource *
 get_bda_internal_resource(struct rendering_state *state, VkDeviceAddress addr, unsigned *offset)
 {
    size_t o;
+   if (lp_lgpu_sim_enabled()) {
+      /* App-supplied addresses are GPU addresses while the sim is
+       * enabled; the bda hash below is keyed by host pointer. */
+      void *host = lp_lgpu_host_addr_for((uint32_t)addr);
+      if (host)
+         addr = (VkDeviceAddress)(uintptr_t)host;
+   }
    VK_FROM_HANDLE(lvp_buffer, buffer, get_buffer(state, (void*)(uintptr_t)addr, &o));
    *offset = o;
    return buffer ? buffer->bo : NULL;
@@ -1325,7 +1345,7 @@ static void handle_vertex_buffers3(struct vk_cmd_queue_entry *cmd,
    int i;
    for (i = 0; i < vcb->binding_count; i++) {
       int idx = i + vcb->first_binding;
-      struct pipe_resource *pres = get_buffer_resource(state->pctx, (void *)(uintptr_t)vcb->binding_infos[i].addressRange.address);
+      struct pipe_resource *pres = get_buffer_resource(state->pctx, lvp_lgpu_resolve_bda(vcb->binding_infos[i].addressRange.address));
       state->vb[idx].buffer_offset = 0;
       state->vb_sizes[idx] = 0;
 
@@ -1390,6 +1410,7 @@ apply_dynamic_offsets(struct lvp_descriptor_set **out_set, const uint32_t *offse
          desc[j].jit.u = (uint32_t *)((uint8_t *)desc[j].jit.u + offsets[offset_index]);
       }
    }
+   lvp_lgpu_renote_set(set);
 }
 
 static void
@@ -2335,7 +2356,7 @@ handle_copy_image_to_memory(struct vk_cmd_queue_entry *cmd,
       VkImageToMemoryCopy copyregion = {
          VK_STRUCTURE_TYPE_IMAGE_TO_MEMORY_COPY_EXT,
          NULL,
-         (void*)(uintptr_t)region->addressRange.address,
+         lvp_lgpu_resolve_bda(region->addressRange.address),
          region->addressRowLength,
          region->addressImageHeight,
          region->imageSubresource,
@@ -2440,7 +2461,11 @@ handle_copy_memory_to_image_indirect(struct vk_cmd_queue_entry *cmd,
    VK_FROM_HANDLE(lvp_image, image, copycmd->dstImage);
 
    for (uint32_t i = 0; i < copycmd->copyCount; i++) {
-      uint8_t *ptr = (void*)(uintptr_t)copycmd->copyAddressRange.address;
+      /* The command array and each command's srcAddress are
+       * app-supplied device addresses: GPU-space while the sim
+       * is enabled, resolved to host before the driver reads
+       * through them (defect 12). */
+      uint8_t *ptr = lvp_lgpu_resolve_bda(copycmd->copyAddressRange.address);
       VkCopyMemoryToImageIndirectCommandKHR *copy = (void*)(ptr + i * copycmd->copyAddressRange.stride);
       VkImageSubresourceLayers sub = copy->imageSubresource;
       VkOffset3D off = copy->imageOffset;
@@ -2454,7 +2479,7 @@ handle_copy_memory_to_image_indirect(struct vk_cmd_queue_entry *cmd,
       VkMemoryToImageCopy copyregion = {
          VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
          NULL,
-         (void*)(uintptr_t)copy->srcAddress,
+         lvp_lgpu_resolve_bda(copy->srcAddress),
          copy->bufferRowLength,
          copy->bufferImageHeight,
          sub,
@@ -2485,7 +2510,7 @@ handle_copy_memory_to_image(struct vk_cmd_queue_entry *cmd,
       VkMemoryToImageCopy copyregion = {
          VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT,
          NULL,
-         (void*)(uintptr_t)region->addressRange.address,
+         lvp_lgpu_resolve_bda(region->addressRange.address),
          region->addressRowLength,
          region->addressImageHeight,
          region->imageSubresource,
@@ -2708,13 +2733,15 @@ static void handle_copy_memory_indirect(struct vk_cmd_queue_entry *cmd,
 {
    const VkCopyMemoryIndirectInfoKHR *copycmd = cmd->u.copy_memory_indirect_khr.copy_memory_indirect_info;
 
-   uint8_t *base = (uint8_t*)(uintptr_t)copycmd->copyAddressRange.address;
+   /* Device addresses, as in handle_copy_memory_to_image_
+       * indirect above (defect 12). */
+   uint8_t *base = lvp_lgpu_resolve_bda(copycmd->copyAddressRange.address);
    for (uint32_t i = 0; i < copycmd->copyCount; i++) {
       if (i * copycmd->copyAddressRange.stride > copycmd->copyAddressRange.size)
          break;
       VkCopyMemoryIndirectCommandKHR *copy = (void*)(base + i * copycmd->copyAddressRange.stride);
-      void *src = (void*)(uintptr_t)copy->srcAddress;
-      void *dst = (void*)(uintptr_t)copy->dstAddress;
+      void *src = lvp_lgpu_resolve_bda(copy->srcAddress);
+      void *dst = lvp_lgpu_resolve_bda(copy->dstAddress);
       /* Techincally apps passing in size of zero still need valid pointers,
        * but in case they don't (which is easy to do) we don't want undefined behavior (or crash) in memcpy.
        */
@@ -4745,11 +4772,11 @@ handle_preprocess_generated_commands_ext(struct vk_cmd_queue_entry *cmd, struct 
 
    unsigned seq_count = pre->maxSequenceCount;
    if (pre->sequenceCountAddress) {
-      uint32_t *count = (void*)(uintptr_t)pre->sequenceCountAddress;
+      uint32_t *count = lvp_lgpu_resolve_bda(pre->sequenceCountAddress);
       seq_count = MIN2(seq_count, *count);
    }
 
-   struct list_head *list = (void*)(uintptr_t)pre->preprocessAddress;
+   struct list_head *list = lvp_lgpu_resolve_bda(pre->preprocessAddress);
    size_t size = sizeof(struct list_head);
    size_t max_size = pre->preprocessSize;
    if (size > max_size)
@@ -4757,9 +4784,9 @@ handle_preprocess_generated_commands_ext(struct vk_cmd_queue_entry *cmd, struct 
    list_inithead(list);
 
    size_t offset = size;
-   uint8_t *p = (void*)(uintptr_t)pre->preprocessAddress;
+   uint8_t *p = lvp_lgpu_resolve_bda(pre->preprocessAddress);
    for (unsigned i = 0; i < seq_count; i++) {
-      offset += process_sequence_ext(state, iset, elayout, list, p + offset, max_size, (void*)(uintptr_t)pre->indirectAddress, i, pre->maxDrawCount, print_cmds);
+      offset += process_sequence_ext(state, iset, elayout, list, p + offset, max_size, lvp_lgpu_resolve_bda(pre->indirectAddress), i, pre->maxDrawCount, print_cmds);
       assert(offset);
    }
 
@@ -4777,7 +4804,7 @@ handle_execute_generated_commands_ext(struct vk_cmd_queue_entry *cmd, struct ren
       pre.u.preprocess_generated_commands_ext.generated_commands_info = exec->generated_commands_info;
       handle_preprocess_generated_commands_ext(&pre, state, print_cmds);
    }
-   uint8_t *p = (void*)(uintptr_t)gen->preprocessAddress;
+   uint8_t *p = lvp_lgpu_resolve_bda(gen->preprocessAddress);
    struct list_head *list = (void*)p;
 
    struct vk_cmd_queue_entry *exec_cmd = list_first_entry(list, struct vk_cmd_queue_entry, cmd_link);
@@ -4790,8 +4817,9 @@ handle_descriptor_buffers(struct vk_cmd_queue_entry *cmd, struct rendering_state
 {
    const struct vk_cmd_bind_descriptor_buffers_ext *bind = &cmd->u.bind_descriptor_buffers_ext;
    for (unsigned i = 0; i < bind->buffer_count; i++) {
-      struct pipe_resource *pres = get_buffer_resource(state->pctx, (void *)(uintptr_t)bind->binding_infos[i].address);
-      state->desc_buffer_addrs[i] = (void *)(uintptr_t)bind->binding_infos[i].address;
+      void *host_addr = lvp_lgpu_resolve_bda(bind->binding_infos[i].address);
+      struct pipe_resource *pres = get_buffer_resource(state->pctx, host_addr);
+      state->desc_buffer_addrs[i] = host_addr;
       pipe_resource_reference(&state->desc_buffers[i], pres);
       /* leave only one ref on rendering_state */
       pipe_resource_reference(&pres, NULL);
@@ -4891,7 +4919,7 @@ handle_heap(struct vk_cmd_queue_entry *cmd, struct rendering_state *state, enum 
 {
    VkBindHeapInfoEXT *bind = cmd->u.bind_sampler_heap_ext.bind_info;
    pipe_resource_reference(&state->desc_buffers[heap], NULL);
-   state->desc_buffer_addrs[heap] = (void *)(uintptr_t)bind->heapRange.address;
+   state->desc_buffer_addrs[heap] = lvp_lgpu_resolve_bda(bind->heapRange.address);
    state->desc_buffers[heap] = get_buffer_resource(state->pctx, state->desc_buffer_addrs[heap]);
    for (unsigned i = 0; i < MESA_SHADER_RAYGEN + 1; i++)
       if (state->desc_buffers[heap])
@@ -5136,6 +5164,24 @@ static void
 lvp_trace_rays(struct rendering_state *state, VkTraceRaysIndirectCommand2KHR *command)
 {
    /* Emit ray tracing state. */
+   /* The internal ray-tracing compute shader always executes on
+    * the native JIT (the LGPU translator declines it: multiple
+    * function impls), and it dereferences the shader binding
+    * table addresses directly. Those addresses arrive in the
+    * app-supplied device-address form -- GPU addresses while the
+    * sim is enabled -- so resolve them back to the host pointers
+    * the native shader needs, the same treatment the BVH encode
+    * gives its host-space references. The command struct is the
+    * driver-private copy the trace-rays handlers build in the
+    * internal buffer, never app memory. */
+   command->raygenShaderRecordAddress = (VkDeviceAddress)(uintptr_t)
+      lvp_lgpu_resolve_bda(command->raygenShaderRecordAddress);
+   command->missShaderBindingTableAddress = (VkDeviceAddress)(uintptr_t)
+      lvp_lgpu_resolve_bda(command->missShaderBindingTableAddress);
+   command->hitShaderBindingTableAddress = (VkDeviceAddress)(uintptr_t)
+      lvp_lgpu_resolve_bda(command->hitShaderBindingTableAddress);
+   command->callableShaderBindingTableAddress = (VkDeviceAddress)(uintptr_t)
+      lvp_lgpu_resolve_bda(command->callableShaderBindingTableAddress);
    bool pcbuf_dirty = state->pcbuf_dirty[MESA_SHADER_RAYGEN];
    if (pcbuf_dirty)
       update_pcbuf(state, MESA_SHADER_COMPUTE, MESA_SHADER_RAYGEN);
@@ -5272,7 +5318,7 @@ handle_write_buffer_cp(struct vk_cmd_queue_entry *cmd, struct rendering_state *s
 
    finish_fence(state);
 
-   memcpy((void *)(uintptr_t)write->addr, write->data, write->size);
+   memcpy(lvp_lgpu_resolve_bda(write->addr), write->data, write->size);
 }
 
 static void
@@ -5305,7 +5351,7 @@ handle_fill_buffer_addr(struct vk_cmd_queue_entry *cmd, struct rendering_state *
 
    finish_fence(state);
 
-   uint32_t *dst = (void *)(uintptr_t)fill->addr;
+   uint32_t *dst = lvp_lgpu_resolve_bda(fill->addr);
    for (uint32_t i = 0; i < fill->size / 4; i++) {
       dst[i] = fill->data;
    }

@@ -403,6 +403,11 @@ lvp_descriptor_set_create(struct lvp_device *device,
                           struct lvp_descriptor_set_layout *layout,
                           struct lvp_descriptor_set **out_set);
 
+/* LGPU Landing 1: refresh the sim's descriptor-shadow notes for
+ * every buffer-descriptor slot of a set (lp_lgpu.h machinery). */
+void lvp_lgpu_renote_set(struct lvp_descriptor_set *set);
+void *lvp_lgpu_resolve_bda(uint64_t addr);
+
 void
 lvp_descriptor_set_destroy(struct lvp_device *device,
                            struct lvp_descriptor_set *set);

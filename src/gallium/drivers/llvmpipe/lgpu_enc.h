@@ -146,11 +146,11 @@
 #define LGPU_SAMP_DESC_SIZE 16u
 
 /* Param-block handle area qwords (FS; isa/lgpu_isa.py). */
-#define LGPU_PARAM_IMG_TABLE_BASE_QW 0u
-#define LGPU_PARAM_IMG_TABLE_BYTES_QW 1u
-#define LGPU_PARAM_SAMP_TABLE_BASE_QW 2u
-#define LGPU_PARAM_SAMP_TABLE_BYTES_QW 3u
-#define LGPU_PARAM_FIRST_HANDLE_QW 4u
+#define LGPU_PARAM_IMG_TABLE_BASE_W 0u
+#define LGPU_PARAM_IMG_TABLE_BYTES_W 1u
+#define LGPU_PARAM_SAMP_TABLE_BASE_W 2u
+#define LGPU_PARAM_SAMP_TABLE_BYTES_W 3u
+#define LGPU_PARAM_FIRST_HANDLE_W 4u
 
 /* SFU group (custom-0; funct7 = op, funct3 = 0, rs2 = 0). */
 #define LGPU_SFU_RCP_FUNCT7 0x20u
@@ -162,24 +162,24 @@
 #define LGPU_SFU_LOG2_FUNCT7 0x26u
 
 /* FS position coefficients qword (FS param block; isa/lgpu_isa.py). */
-#define LGPU_PARAM_FS_POS_QW 68u
+#define LGPU_PARAM_FS_POS_W 68u
 
 /* SLM aperture base (spec section 6). */
-#define LGPU_SLM_APERTURE_BASE 0xFFFE00000000ull
+#define LGPU_SLM_APERTURE_BASE 0x0000FFFE0000ull
 
 /* CS param-block buffer area qwords (isa/lgpu_isa.py). */
-#define LGPU_PARAM_CS_SSBO_BASE_QW 0u
-#define LGPU_PARAM_CS_CONST_BASE_QW 32u
-#define LGPU_PARAM_CS_QWORDS 84u
+#define LGPU_PARAM_CS_SSBO_BASE_W 0u
+#define LGPU_PARAM_CS_CONST_BASE_W 32u
+#define LGPU_PARAM_CS_WORDS 84u
 
 /* CS param-block handle area qwords (section 9 amendment,
  * 2026-12-07: the FS-identical area appended after the CS
  * buffer area; isa/lgpu_isa.py). */
-#define LGPU_PARAM_CS_IMG_TABLE_BASE_QW 48u
-#define LGPU_PARAM_CS_IMG_TABLE_BYTES_QW 49u
-#define LGPU_PARAM_CS_SAMP_TABLE_BASE_QW 50u
-#define LGPU_PARAM_CS_SAMP_TABLE_BYTES_QW 51u
-#define LGPU_PARAM_CS_FIRST_HANDLE_QW 52u
+#define LGPU_PARAM_CS_IMG_TABLE_BASE_W 48u
+#define LGPU_PARAM_CS_IMG_TABLE_BYTES_W 49u
+#define LGPU_PARAM_CS_SAMP_TABLE_BASE_W 50u
+#define LGPU_PARAM_CS_SAMP_TABLE_BYTES_W 51u
+#define LGPU_PARAM_CS_FIRST_HANDLE_W 52u
 
 /* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */
 #define LGPU_CSR_LANEID 0x8C0u
@@ -212,18 +212,18 @@
 #define LGPU_CSR_STAGE 0x8E1u
 #define LGPU_CSR_SLMSIZE 0x8E2u
 
-/* FS constant-buffer bases (S5; pinned as PARAM_FS_CONST_BASE_QW
+/* FS constant-buffer bases (S5; pinned as PARAM_FS_CONST_BASE_W
  * in isa/lgpu_isa.py, spec section 9 map, D-ISA-14): FS load_ubo
  * (llvmpipe carries Vulkan push constants as UBO 0) reads bases
  * published at param qwords 36..51 (after the tex handle area at
  * qwords 4..35 -- at most 32 one-qword-per-slot handles). */
-#define LGPU_PARAM_FS_CONST_BASE_QW 36u
+#define LGPU_PARAM_FS_CONST_BASE_W 36u
 
-/* FS SSBO bases (M5; pinned as PARAM_FS_SSBO_BASE_QW in
+/* FS SSBO bases (M5; pinned as PARAM_FS_SSBO_BASE_W in
  * isa/lgpu_isa.py, E-M5-2): FS load_ssbo / store_ssbo read
  * bases published at param qwords 52..67 (the area reserved
  * through S5, between the const bases and the position area). */
-#define LGPU_PARAM_FS_SSBO_BASE_QW 52u
+#define LGPU_PARAM_FS_SSBO_BASE_W 52u
 
 /* Mask + shfl groups (custom-0; pinned M5, E-M5-3). */
 #define LGPU_MASK_FUNCT7 0x02u

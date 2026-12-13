@@ -1,13 +1,13 @@
 /*
  * lp_lgpu_nir.c — LGPU scalar NIR -> Xlgpu translator (Mesa LGPU sim
  * plan, milestone S2). See lp_lgpu_nir.h for the design. The Xlgpu
- * register-window problem (rtwrite names a base f-register whose 4
+ * register-window problem (rtwrite names a base x-register whose 4
  * consecutive registers hold r,g,b,a; interp names its destination
  * register) is solved with inline asm using literal caller-saved
  * registers, verified against LLVM 20's RISC-V backend: interp
- * stages its result in ft11 (f31) and moves it out with fmv.x.w;
- * rtwrite stages the color in ft8-ft11 (f28-f31) and the RT index in
- * t6 (x31); all staged registers are declared as asm clobbers so the
+ * stages its result in t6 (x31) and moves it out; rtwrite stages
+ * the color in x28-x31 (t3-t6) and the RT index in t1 (x6); all
+ * staged registers are declared as asm clobbers so the
  * allocator keeps live values out of them. The encodings in the asm
  * text are computed from lgpu_enc.h constants (generated from
  * isa/lgpu_isa.py). The emitted module contains a single function
@@ -325,6 +325,33 @@ def16_as_f32(struct lgpu_xlate *x, LLVMValueRef bits16)
    return LLVMBuildFPExt(x->bld, h, f32_type(x), "");
 }
 
+/* A constant double operand folds to a ConstantFP in the IR, and
+ * the RV32 backend loads those from a constant pool -- a
+ * .rela.text the codegen must reject (the pool bytes are never
+ * loaded by the interpreter). Route the bits through an empty
+ * inline asm so the value is a runtime one by the time it is
+ * bitcast back to double. (f32 constants are unaffected: the
+ * backend materialises them in registers under the fpimm cost
+ * the codegen sets.) */
+static LLVMValueRef
+fp64_unfold_const(struct lgpu_xlate *x, LLVMValueRef v)
+{
+   if (!LLVMIsConstant(v))
+      return v;
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, v, i64, "");
+   LLVMTypeRef asm_ty = LLVMFunctionType(i64, &i64, 1, false);
+   const char *cons = "=r,0";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, "", 0, cons,
+                                           strlen(cons), true, false,
+                                           LLVMInlineAsmDialectATT,
+                                           false);
+   LLVMValueRef r = LLVMBuildCall2(x->bld, asm_ty, asm_val, &bits, 1,
+                                   "");
+   return LLVMBuildBitCast(x->bld, r,
+                           LLVMDoubleTypeInContext(x->ctx), "");
+}
+
 /* Fetch a def's component as the requested kind, bitcasting when the
  * producer's natural kind differs (same width only, else NULL). */
 static LLVMValueRef
@@ -355,7 +382,8 @@ def_comp_as(struct lgpu_xlate *x, nir_def *def, unsigned comp, bool want_float)
    }
    LLVMValueRef v = d->comp[comp];
    if (d->is_float == want_float)
-      return v;
+      return want_float && def->bit_size == 64
+                ? fp64_unfold_const(x, v) : v;
    if (want_float && def->bit_size == 16)
       return def16_as_f32(x, v);
    LLVMTypeRef ty = want_float
@@ -363,7 +391,9 @@ def_comp_as(struct lgpu_xlate *x, nir_def *def, unsigned comp, bool want_float)
                              ? LLVMDoubleTypeInContext(x->ctx)
                              : f32_type(x))
                        : int_type(x, def->bit_size);
-   return LLVMBuildBitCast(x->bld, v, ty, "");
+   LLVMValueRef r = LLVMBuildBitCast(x->bld, v, ty, "");
+   return want_float && def->bit_size == 64
+             ? fp64_unfold_const(x, r) : r;
 }
 
 static void
@@ -401,11 +431,11 @@ emit_interp(struct lgpu_xlate *x, unsigned attr, unsigned mode)
    const uint32_t word =
       (LGPU_INTERP_FUNCT7 << 25) | (mode << 20) |
       ((attr & 0x1F) << 15) | (((attr >> 5) & 0x7) << 12) |
-      (31 << 7) /* destination = ft11 (f31) */ | LGPU_OP_CUSTOM1;
+      (31 << 7) /* destination = t6 (x31) */ | LGPU_OP_CUSTOM1;
    char asm_text[96];
    snprintf(asm_text, sizeof(asm_text),
-            ".word 0x%08x\n\tfmv.x.w $0, ft11", word);
-   const char *constraints = "=r,~{f31}";
+            ".word 0x%08x\n\tmv $0, t6", word);
+   const char *constraints = "=r,~{x31}";
    LLVMTypeRef asm_ty = LLVMFunctionType(int_type(x, 32), NULL, 0, false);
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
@@ -419,20 +449,20 @@ emit_rtwrite(struct lgpu_xlate *x, LLVMValueRef rgba_bits[4],
              unsigned rt_index)
 {
    const uint32_t word =
-      (LGPU_GFXIO_FUNCT7 << 25) | (31 << 15) /* rs1 = t6 (x31) */ |
-      (LGPU_RTWRITE_FUNCT3 << 12) | (28 << 7) /* fbase = ft8 (f28) */ |
+      (LGPU_GFXIO_FUNCT7 << 25) | (6 << 15) /* rs1 = t1 (x6) */ |
+      (LGPU_RTWRITE_FUNCT3 << 12) | (28 << 7) /* group base = x28 */ |
       LGPU_OP_CUSTOM1;
    char asm_text[256];
    snprintf(asm_text, sizeof(asm_text),
-            "fmv.w.x ft8, $0\n\tfmv.w.x ft9, $1\n\tfmv.w.x ft10, $2\n\t"
-            "fmv.w.x ft11, $3\n\tmv t6, $4\n\t.word 0x%08x", word);
+            "mv t3, $0\n\tmv t4, $1\n\tmv t5, $2\n\t"
+            "mv t6, $3\n\tmv t1, $4\n\t.word 0x%08x", word);
    LLVMTypeRef param_ty[5];
    for (unsigned i = 0; i < 5; i++)
       param_ty[i] = int_type(x, 32);
    LLVMTypeRef asm_ty =
       LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 5, false);
    const char *constraints =
-      "r,r,r,r,r,~{f28},~{f29},~{f30},~{f31},~{x31},~{memory}";
+      "r,r,r,r,r,~{x28},~{x29},~{x30},~{x31},~{x6},~{memory}";
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
@@ -481,18 +511,75 @@ emit_endpgm(struct lgpu_xlate *x)
    LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
 }
 
-/* Tex (S3): stage coords in the pinned in-place f-group f24..f27
- * (fs8..fs11), lod/bias in f28 (ft8), handles in x29/x30 (t4/t5)
- * loaded from the param block (a0, qword 4 + slot), emit the tex
- * word, and move the group back out. The group registers are declared
- * as clobbers so the allocator keeps live values out of them.
- *
- * The extension slots f29..f31 (ft9..ft11) carry the op's texel
- * offsets (and, for shadow ops with a lod/bias operand, the depth
- * comparator at f29 -- see xlate_tex for the slot assignment the
- * interpreter callback mirrors). They are staged unconditionally
- * (zeros when the op has neither) so the callback can read them
- * without a presence flag in the tex word. */
+/* Tex (S3): stage the group in the pinned in-place x-group
+ * x24..x31 (s8..s11, t3..t6): coords in x24..x27, lod/bias in
+ * x28 (t3), the extension slots in x29..x31 (t4..t6) -- the op's
+ * texel offsets (and, for shadow ops with a lod/bias operand, the
+ * depth comparator at x29 -- see xlate_tex for the slot assignment
+ * the interpreter callback mirrors). The extension slots are
+ * staged unconditionally (zeros when the op has neither) so the
+ * callback can read them without a presence flag in the tex word.
+ * The image/sampler handles ride OUTSIDE the group in t1/t2
+ * (x6/x7): the group's slots 5/6 are staged data now. The texel
+ * result comes back in x24..x27 (and, for the stex forms, the
+ * residency code in x28). The group registers are declared as
+ * clobbers so the allocator keeps live values out of them. */
+static void
+emit_tex_group(struct lgpu_xlate *x, uint32_t word,
+               LLVMValueRef coord_bits[4], LLVMValueRef lod_bits,
+               LLVMValueRef extra_bits[3], LLVMValueRef img_handle,
+               LLVMValueRef samp_handle, LLVMValueRef out_bits[4],
+               LLVMValueRef *residency_bits)
+{
+   const unsigned nout = residency_bits ? 5 : 4;
+   char asm_text[768];
+   int n = snprintf(asm_text, sizeof(asm_text),
+                    "mv s8, $%u\n\tmv s9, $%u\n\tmv s10, $%u\n\t"
+                    "mv s11, $%u\n\tmv t3, $%u\n\tmv t4, $%u\n\t"
+                    "mv t5, $%u\n\tmv t6, $%u\n\tmv t1, $%u\n\t"
+                    "mv t2, $%u\n\t.word 0x%08x\n\t"
+                    "mv $0, s8\n\tmv $1, s9\n\tmv $2, s10\n\t"
+                    "mv $3, s11%s",
+                    nout + 0, nout + 1, nout + 2, nout + 3, nout + 4,
+                    nout + 5, nout + 6, nout + 7, nout + 8, nout + 9,
+                    word, residency_bits ? "\n\tmv $4, t3" : "");
+   if (n < 0 || (size_t)n >= sizeof(asm_text)) {
+      xlate_fail(x, "tex asm overflow");
+      return;
+   }
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef out_elem[5] = { i32, i32, i32, i32, i32 };
+   LLVMTypeRef ret_ty =
+      LLVMStructTypeInContext(x->ctx, out_elem, nout, false);
+   LLVMTypeRef param_ty[10];
+   for (unsigned i = 0; i < 10; i++)
+      param_ty[i] = i32;
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
+   char constraints[256];
+   snprintf(constraints, sizeof(constraints),
+            "=r,=r,=r,=r%s,r,r,r,r,r,r,r,r,r,r,"
+            "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
+            "~{x6},~{x7},~{memory}",
+            residency_bits ? ",=r" : "");
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[10];
+   for (unsigned i = 0; i < 4; i++)
+      args[i] = coord_bits[i];
+   args[4] = lod_bits;
+   for (unsigned i = 0; i < 3; i++)
+      args[5 + i] = extra_bits[i];
+   args[8] = img_handle;
+   args[9] = samp_handle;
+   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+   for (unsigned i = 0; i < 4; i++)
+      out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
+   if (residency_bits)
+      *residency_bits = LLVMBuildExtractValue(x->bld, call, 4, "");
+}
+
 static void
 emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
          LLVMValueRef coord_bits[4], LLVMValueRef lod_bits,
@@ -502,48 +589,16 @@ emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 {
    const uint32_t word =
       ((((aux << 5) | LGPU_TEX_FUNCT5) & 0x7F) << 25) |
-      (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
-      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = f24 */ |
+      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
+      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = x24 */ |
       LGPU_OP_CUSTOM1;
-   char asm_text[640];
-   snprintf(asm_text, sizeof(asm_text),
-            "fmv.w.x fs8, $4\n\tfmv.w.x fs9, $5\n\tfmv.w.x fs10, $6\n\t"
-            "fmv.w.x fs11, $7\n\tfmv.w.x ft8, $8\n\tfmv.w.x ft9, $11\n\t"
-            "fmv.w.x ft10, $12\n\tfmv.w.x ft11, $13\n\tmv t4, $9\n\t"
-            "mv t5, $10\n\t.word 0x%08x\n\tfmv.x.w $0, fs8\n\t"
-            "fmv.x.w $1, fs9\n\tfmv.x.w $2, fs10\n\tfmv.x.w $3, fs11",
-            word);
-   LLVMTypeRef i32 = int_type(x, 32);
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMTypeRef out_elem[4] = { i32, i32, i32, i32 };
-   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 4, false);
-   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32, i64, i64,
-                                i32, i32, i32 };
-   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
-   const char *constraints =
-      "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r,"
-      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
-      "~{x29},~{x30},~{memory}";
-   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
-                                           strlen(asm_text), constraints,
-                                           strlen(constraints), true, false,
-                                           LLVMInlineAsmDialectATT, false);
-   LLVMValueRef args[10];
-   for (unsigned i = 0; i < 4; i++)
-      args[i] = coord_bits[i];
-   args[4] = lod_bits;
-   args[5] = img_handle;
-   args[6] = samp_handle;
-   for (unsigned i = 0; i < 3; i++)
-      args[7 + i] = extra_bits[i];
-   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
-   for (unsigned i = 0; i < 4; i++)
-      out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
+   emit_tex_group(x, word, coord_bits, lod_bits, extra_bits,
+                  img_handle, samp_handle, out_bits, NULL);
 }
 
 /* Sparse tex (stex group, pinned 2026-12-07): exactly emit_tex's
  * staging, but the word carries the LGPU_STEX_FUNCT5 group tag and
- * the residency code is read back out of f28 (ft8) -- f[base+4],
+ * the residency code is read back out of x28 (t3) -- x[base+4],
  * the slot that carried the lod/bias/comparator input -- into a
  * fifth result. funct3/aux values are the tex-mirrored ones the
  * caller selected (the two groups' funct3 spaces agree on the
@@ -557,56 +612,25 @@ emit_tex_sparse(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 {
    const uint32_t word =
       ((((aux << 5) | LGPU_STEX_FUNCT5) & 0x7F) << 25) |
-      (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
-      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = f24 */ |
+      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
+      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = x24 */ |
       LGPU_OP_CUSTOM1;
-   char asm_text[768];
-   snprintf(asm_text, sizeof(asm_text),
-            "fmv.w.x fs8, $5\n\tfmv.w.x fs9, $6\n\tfmv.w.x fs10, $7\n\t"
-            "fmv.w.x fs11, $8\n\tfmv.w.x ft8, $9\n\tfmv.w.x ft9, $12\n\t"
-            "fmv.w.x ft10, $13\n\tfmv.w.x ft11, $14\n\tmv t4, $10\n\t"
-            "mv t5, $11\n\t.word 0x%08x\n\tfmv.x.w $0, fs8\n\t"
-            "fmv.x.w $1, fs9\n\tfmv.x.w $2, fs10\n\tfmv.x.w $3, fs11\n\t"
-            "fmv.x.w $4, ft8",
-            word);
-   LLVMTypeRef i32 = int_type(x, 32);
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMTypeRef out_elem[5] = { i32, i32, i32, i32, i32 };
-   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 5, false);
-   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32, i64, i64,
-                                i32, i32, i32 };
-   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
-   const char *constraints =
-      "=r,=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r,"
-      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
-      "~{x29},~{x30},~{memory}";
-   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
-                                           strlen(asm_text), constraints,
-                                           strlen(constraints), true, false,
-                                           LLVMInlineAsmDialectATT, false);
-   LLVMValueRef args[10];
-   for (unsigned i = 0; i < 4; i++)
-      args[i] = coord_bits[i];
-   args[4] = lod_bits;
-   args[5] = img_handle;
-   args[6] = samp_handle;
-   for (unsigned i = 0; i < 3; i++)
-      args[7 + i] = extra_bits[i];
-   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
-   for (unsigned i = 0; i < 4; i++)
-      out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
-   *residency_bits = LLVMBuildExtractValue(x->bld, call, 4, "");
+   emit_tex_group(x, word, coord_bits, lod_bits, extra_bits,
+                  img_handle, samp_handle, out_bits, residency_bits);
 }
 
 static LLVMValueRef param_handle(struct lgpu_xlate *x, unsigned qword);
 
-/* Tex size/levels (S3): the x-register-result form of the tex group
- * (pinned: tex.size / tex.levels, funct3 = LGPU_TEX_F3_SIZE). Stage
- * the image handle in x29 (t4) and the integer lod in x28 (t3), emit
- * the word with rd = x31 (t6), and move the result out: for
- * tex.size the packed qword (width | height<<16 | depth<<32 |
- * levels<<48), for tex.levels the level count. The interpreter
- * forwards rs1/rs2/rd to the tex callback's SIZE arm unchanged. */
+/* Tex size/levels (S3): the x-register-result form of the tex
+ * group (pinned: tex.size / tex.levels, funct3 =
+ * LGPU_TEX_F3_SIZE). Stage the image handle in t1 (x6) and the
+ * integer lod in t3 (x28), emit the word with rd = t5 (x30), and
+ * move the result pair out: for tex.size the packed result
+ * (width | height<<16 in the low word, depth | levels<<16 in the
+ * high word), for tex.levels / tex.samples the single count in
+ * the low word. The interpreter's SIZE arm writes the pair at
+ * rd/rd+1 (the translator stages rd = x30, so the pair is
+ * x30/x31). Returns the {low, high} struct value. */
 static LLVMValueRef
 emit_tex_size(struct lgpu_xlate *x, unsigned aux, LLVMValueRef lod_val,
               LLVMValueRef img_handle)
@@ -614,18 +638,21 @@ emit_tex_size(struct lgpu_xlate *x, unsigned aux, LLVMValueRef lod_val,
    const uint32_t word =
       ((((aux << 5) | LGPU_TEX_FUNCT5) & 0x7F) << 25) |
       (28 << 20) /* rs2 = t3 (x28): the lod register */ |
-      (29 << 15) /* rs1 = t4 (x29) */ |
+      (6 << 15) /* rs1 = t1 (x6) */ |
       ((LGPU_TEX_F3_SIZE & 0x7) << 12) |
-      (31 << 7) /* rd = t6 (x31) */ |
+      (30 << 7) /* rd = t5 (x30); the result pair is x30/x31 */ |
       LGPU_OP_CUSTOM1;
    char asm_text[256];
    snprintf(asm_text, sizeof(asm_text),
-            "mv t4, $1\n\tmv t3, $2\n\t.word 0x%08x\n\tmv $0, t6",
-            word);
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMTypeRef param_ty[2] = { i64, i64 };
-   LLVMTypeRef asm_ty = LLVMFunctionType(i64, param_ty, 2, false);
-   const char *constraints = "=r,r,r,~{x28},~{x29},~{x31},~{memory}";
+            "mv t1, $2\n\tmv t3, $3\n\t.word 0x%08x\n\t"
+            "mv $0, t5\n\tmv $1, t6", word);
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef out_elem[2] = { i32, i32 };
+   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 2, false);
+   LLVMTypeRef param_ty[2] = { i32, i32 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 2, false);
+   const char *constraints =
+      "=r,=r,r,r,~{x6},~{x28},~{x30},~{x31},~{memory}";
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
@@ -634,14 +661,15 @@ emit_tex_size(struct lgpu_xlate *x, unsigned aux, LLVMValueRef lod_val,
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
 }
 
-/* One 16-bit field of the packed tex.size result. */
+/* One 16-bit field of the packed tex.size result pair. */
 static LLVMValueRef
 tex_size_comp(struct lgpu_xlate *x, LLVMValueRef packed, unsigned c)
 {
-   LLVMValueRef v = LLVMBuildLShr(
-      x->bld, packed,
-      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 16 * c, false), "");
-   v = LLVMBuildTrunc(x->bld, v, int_type(x, 32), "");
+   LLVMValueRef half = LLVMBuildExtractValue(x->bld, packed, c >> 1, "");
+   LLVMValueRef v = (c & 1)
+      ? LLVMBuildLShr(x->bld, half,
+                      LLVMConstInt(int_type(x, 32), 16, false), "")
+      : half;
    return LLVMBuildAnd(x->bld, v,
                        LLVMConstInt(int_type(x, 32), 0xFFFF, false), "");
 }
@@ -660,8 +688,8 @@ tex_size_comp(struct lgpu_xlate *x, LLVMValueRef packed, unsigned c)
 /* ------------------------------------------------------------------ */
 
 static const char *const lgpu_trace_group_regs[2][8] = {
-   { "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7" }, /* base 16 */
-   { "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5" }, /* base 8 */
+   { "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7" }, /* base 16 */
+   { "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5" }, /* base 8 */
 };
 
 static int
@@ -721,21 +749,21 @@ emit_trace(struct lgpu_xlate *x, struct lgpu_query *q)
       in_bits[i] = LLVMBuildBitCast(x->bld, in_bits[i], int_type(x, 32), "");
    }
    LLVMValueRef handle =
-      param_handle(x, LGPU_PARAM_FIRST_HANDLE_QW + (unsigned)q->as_slot);
+      param_handle(x, LGPU_PARAM_FIRST_HANDLE_W + (unsigned)q->as_slot);
    LLVMValueRef packed = LLVMConstInt(
-      LLVMInt64TypeInContext(x->ctx),
-      (uint64_t)q->flags | ((uint64_t)q->cull << 16), false);
+      int_type(x, 32),
+      (uint32_t)q->flags | ((uint32_t)q->cull << 16), false);
    q->handle = handle;
 
    char asm_text[1024];
    int n = snprintf(asm_text, sizeof(asm_text),
-                    "fmv.w.x %s, $8\n\tfmv.w.x %s, $9\n\tfmv.w.x %s, $10\n\t"
-                    "fmv.w.x %s, $11\n\tfmv.w.x %s, $12\n\tfmv.w.x %s, $13\n\t"
-                    "fmv.w.x %s, $14\n\tfmv.w.x %s, $15\n\t"
+                    "mv %s, $8\n\tmv %s, $9\n\tmv %s, $10\n\t"
+                    "mv %s, $11\n\tmv %s, $12\n\tmv %s, $13\n\t"
+                    "mv %s, $14\n\tmv %s, $15\n\t"
                     "mv t4, $16\n\tmv t5, $17\n\t.word 0x%08x\n\t"
-                    "fmv.x.w $0, %s\n\tfmv.x.w $1, %s\n\tfmv.x.w $2, %s\n\t"
-                    "fmv.x.w $3, %s\n\tfmv.x.w $4, %s\n\tfmv.x.w $5, %s\n\t"
-                    "fmv.x.w $6, %s\n\tfmv.x.w $7, %s",
+                    "mv $0, %s\n\tmv $1, %s\n\tmv $2, %s\n\t"
+                    "mv $3, %s\n\tmv $4, %s\n\tmv $5, %s\n\t"
+                    "mv $6, %s\n\tmv $7, %s",
                     lgpu_trace_group_regs[gi][0], lgpu_trace_group_regs[gi][1],
                     lgpu_trace_group_regs[gi][2], lgpu_trace_group_regs[gi][3],
                     lgpu_trace_group_regs[gi][4], lgpu_trace_group_regs[gi][5],
@@ -750,11 +778,10 @@ emit_trace(struct lgpu_xlate *x, struct lgpu_query *q)
       return;
    }
    LLVMTypeRef i32 = int_type(x, 32);
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
    LLVMTypeRef out_elem[8] = { i32, i32, i32, i32, i32, i32, i32, i32 };
    LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 8, false);
    LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, i32, i32,
-                                i32, i32, i64, i64 };
+                                i32, i32, i32, i32 };
    LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
    char constraints[256];
    snprintf(constraints, sizeof(constraints),
@@ -787,30 +814,28 @@ static LLVMValueRef
 rq_node_load(struct lgpu_xlate *x, struct lgpu_query *q, uint32_t byte_off,
              bool is_float)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef addr = LLVMBuildAdd(
       x->bld, q->handle,
-      LLVMBuildAdd(x->bld,
-                   LLVMBuildZExt(x->bld, q->summary[7], i64, ""),
-                   LLVMConstInt(i64, byte_off, false), ""), "");
-   LLVMTypeRef ty = is_float ? f32_type(x) : int_type(x, 32);
+      LLVMBuildAdd(x->bld, q->summary[7],
+                   LLVMConstInt(i32, byte_off, false), ""), "");
    LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
-                                        LLVMPointerType(ty, 0), "");
-   LLVMValueRef v = LLVMBuildLoad2(x->bld, ty, ptr, "");
+                                        LLVMPointerType(i32, 0), "");
+   LLVMValueRef v = LLVMBuildLoad2(x->bld, i32, ptr, "");
    LLVMSetAlignment(v, 4);
-   return v;
+   return is_float ? LLVMBuildBitCast(x->bld, v, f32_type(x), "") : v;
 }
 
 static LLVMValueRef
-param_handle(struct lgpu_xlate *x, unsigned qword)
+param_handle(struct lgpu_xlate *x, unsigned w)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef addr = LLVMBuildAdd(x->bld, x->arg[0],
-                                    LLVMConstInt(i64, qword * 8, false), "");
+                                    LLVMConstInt(i32, w * 4, false), "");
    LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
-                                        LLVMPointerType(i64, 0), "");
-   LLVMValueRef v = LLVMBuildLoad2(x->bld, i64, ptr, "");
-   LLVMSetAlignment(v, 8);
+                                        LLVMPointerType(i32, 0), "");
+   LLVMValueRef v = LLVMBuildLoad2(x->bld, i32, ptr, "");
+   LLVMSetAlignment(v, 4);
    return v;
 }
 
@@ -845,7 +870,7 @@ emit_fence(struct lgpu_xlate *x, uint32_t funct7, uint32_t scope)
 
 /* csrr staged through t6 (x31), like the other register-named ops:
  * the encoding is a literal .word (csrrs rd=t6, csr, x0), so no
- * assembler CSR-name support is needed. Returns the i64 value. */
+ * assembler CSR-name support is needed. Returns the i32 value. */
 static LLVMValueRef
 emit_csrr(struct lgpu_xlate *x, uint32_t csr)
 {
@@ -853,8 +878,7 @@ emit_csrr(struct lgpu_xlate *x, uint32_t csr)
    char asm_text[96];
    snprintf(asm_text, sizeof(asm_text), ".word 0x%08x\n\tmv $0, t6", word);
    const char *constraints = "=r,~{x31}";
-   LLVMTypeRef asm_ty = LLVMFunctionType(LLVMInt64TypeInContext(x->ctx),
-                                         NULL, 0, false);
+   LLVMTypeRef asm_ty = LLVMFunctionType(int_type(x, 32), NULL, 0, false);
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
@@ -875,9 +899,8 @@ emit_ballot(struct lgpu_xlate *x, LLVMValueRef pred_i32)
    snprintf(asm_text, sizeof(asm_text),
             "mv t4, $1\n\t.word 0x%08x\n\tmv $0, t5", word);
    const char *constraints = "=r,r,~{x29},~{x30},~{memory}";
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
    LLVMTypeRef param_ty[1] = { int_type(x, 32) };
-   LLVMTypeRef asm_ty = LLVMFunctionType(i64, param_ty, 1, false);
+   LLVMTypeRef asm_ty = LLVMFunctionType(int_type(x, 32), param_ty, 1, false);
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
@@ -886,42 +909,27 @@ emit_ballot(struct lgpu_xlate *x, LLVMValueRef pred_i32)
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 1, "");
 }
 
-/* shfl.idx (M5, E-M5-3): value in t4 (x-form, i64) or ft8 (f-form,
- * i32 bits), absolute source lane in t5, result via t6 / ft8. */
+/* shfl.idx (M5, E-M5-3): value bits in t4 (x-form), absolute
+ * source lane in t5, result via t6. Under the RV32 pivot the
+ * interpreter reads the value from the x register named by rs1
+ * regardless of the F3 class bit, so float values ride the x-form
+ * on their bit pattern; 64-bit values shuffle as two 32-bit
+ * halves with the same source lane (a pure lane select, so the
+ * split is exact) -- see the shuffle intrinsic cases. */
 static LLVMValueRef
-emit_shfl_idx(struct lgpu_xlate *x, LLVMValueRef value, LLVMValueRef lane_i32,
-              bool fclass)
+emit_shfl_idx(struct lgpu_xlate *x, LLVMValueRef value, LLVMValueRef lane_i32)
 {
-   LLVMTypeRef i32 = int_type(x, 32);
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   char asm_text[160];
-   if (fclass) {
-      const uint32_t word = (LGPU_SHFL_IDX_FUNCT7 << 25) | (30 << 20) |
-                            (28 << 15) | (LGPU_SHFL_F3_F << 12) |
-                            (28 << 7) | LGPU_OP_CUSTOM0;
-      snprintf(asm_text, sizeof(asm_text),
-               "fmv.w.x ft8, $1\n\tmv t5, $2\n\t.word 0x%08x\n\t"
-               "fmv.x.w $0, ft8", word);
-      const char *constraints = "=r,r,r,~{f28},~{x30},~{memory}";
-      LLVMTypeRef param_ty[2] = { i32, i32 };
-      LLVMTypeRef asm_ty = LLVMFunctionType(i32, param_ty, 2, false);
-      LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
-                                              strlen(asm_text), constraints,
-                                              strlen(constraints), true,
-                                              false,
-                                              LLVMInlineAsmDialectATT, false);
-      LLVMValueRef args[2] = { value, lane_i32 };
-      return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
-   }
    const uint32_t word = (LGPU_SHFL_IDX_FUNCT7 << 25) | (30 << 20) |
                          (29 << 15) | (LGPU_SHFL_F3_X << 12) |
                          (31 << 7) | LGPU_OP_CUSTOM0;
+   char asm_text[160];
    snprintf(asm_text, sizeof(asm_text),
             "mv t4, $1\n\tmv t5, $2\n\t.word 0x%08x\n\tmv $0, t6",
             word);
    const char *constraints = "=r,r,r,~{x29},~{x30},~{x31},~{memory}";
-   LLVMTypeRef param_ty[2] = { i64, i32 };
-   LLVMTypeRef asm_ty = LLVMFunctionType(i64, param_ty, 2, false);
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef param_ty[2] = { i32, i32 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(i32, param_ty, 2, false);
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
@@ -1000,17 +1008,17 @@ emit_round32(struct lgpu_xlate *x, LLVMValueRef a)
 }
 
 /* One SFU instruction (custom-0, funct7 = op): stage the source in
- * ft11 (f31), emit the word with rs1 = rd = ft11, move the result
+ * t6 (x31), emit the word with rs1 = rd = t6, move the result
  * back out -- the same staging pattern as emit_interp. */
 static LLVMValueRef
 emit_sfu(struct lgpu_xlate *x, unsigned funct7, LLVMValueRef src)
 {
-   const uint32_t word = (funct7 << 25) | (31 << 15) /* rs1 = ft11 */ |
-                         (31 << 7) /* rd = ft11 */ | LGPU_OP_CUSTOM0;
+   const uint32_t word = (funct7 << 25) | (31 << 15) /* rs1 = t6 */ |
+                         (31 << 7) /* rd = t6 */ | LGPU_OP_CUSTOM0;
    char asm_text[96];
    snprintf(asm_text, sizeof(asm_text),
-            "fmv.w.x ft11, $1\n\t.word 0x%08x\n\tfmv.x.w $0, ft11", word);
-   const char *constraints = "=r,r,~{f31}";
+            "mv t6, $1\n\t.word 0x%08x\n\tmv $0, t6", word);
+   const char *constraints = "=r,r,~{x31}";
    LLVMTypeRef asm_ty = LLVMFunctionType(int_type(x, 32),
                                          (LLVMTypeRef[]){ int_type(x, 32) },
                                          1, false);
@@ -1077,13 +1085,34 @@ emit_fabs32(struct lgpu_xlate *x, LLVMValueRef a)
 static LLVMValueRef
 emit_ftrunc32(struct lgpu_xlate *x, LLVMValueRef a)
 {
-   LLVMValueRef i = LLVMBuildFPToSI(x->bld, a,
-                                    LLVMInt64TypeInContext(x->ctx), "");
-   LLVMValueRef t = LLVMBuildSIToFP(x->bld, i, f32_type(x), "");
-   LLVMValueRef in_range = LLVMBuildFCmp(
-      x->bld, LLVMRealOLT, emit_fabs32(x, a),
-      f32_const_bits(x, 0x5F000000u), ""); /* 2^63 */
-   return LLVMBuildSelect(x->bld, in_range, t, a, "");
+   /* ftrunc at 32 bits, exactly: |x| < 1 (biased exponent < 127,
+    * subnormals and zero included) truncates to signed zero;
+    * exponent >= 150 means no fractional bits and the value
+    * passes through unchanged (inf/NaN included); in between,
+    * the low (150 - exp) mantissa bits are masked off. This
+    * replaces the old f2i64/i2f64 round trip, which libcalls on
+    * RV32 (__fixsfdi / __floatdisf). */
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, a, i32, "");
+   LLVMValueRef exp = LLVMBuildAnd(
+      x->bld, LLVMBuildLShr(x->bld, bits, LLVMConstInt(i32, 23, false), ""),
+      LLVMConstInt(i32, 0xFF, false), "");
+   LLVMValueRef sign = LLVMBuildAnd(x->bld, bits,
+                                    LLVMConstInt(i32, 0x80000000u, false),
+                                    "");
+   LLVMValueRef clear = LLVMBuildSub(x->bld,
+                                     LLVMConstInt(i32, 150, false), exp, "");
+   LLVMValueRef masked = LLVMBuildAnd(
+      x->bld, bits,
+      LLVMBuildShl(x->bld, LLVMConstInt(i32, 0xFFFFFFFFu, false), clear,
+                   ""), "");
+   LLVMValueRef is_small = LLVMBuildICmp(x->bld, LLVMIntULT, exp,
+                                         LLVMConstInt(i32, 127, false), "");
+   LLVMValueRef is_big = LLVMBuildICmp(x->bld, LLVMIntUGE, exp,
+                                       LLVMConstInt(i32, 150, false), "");
+   LLVMValueRef r = LLVMBuildSelect(x->bld, is_small, sign, masked, "");
+   r = LLVMBuildSelect(x->bld, is_big, bits, r, "");
+   return LLVMBuildBitCast(x->bld, r, f32_type(x), "");
 }
 
 /* copysign(mag, sign_src) from integer bit ops. */
@@ -1101,13 +1130,102 @@ emit_copysign32(struct lgpu_xlate *x, LLVMValueRef mag, LLVMValueRef sign_src)
    return LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
 }
 
+/* i64 -> f32 with round-to-nearest-even, spelled out in IR:
+ * SIToFP/UIToFP on a 64-bit source lower to __floatdisf /
+ * __floatundisf libcalls on RV32, which the codegen relocation
+ * check rejects. This is the compiler-rt algorithm: take the
+ * magnitude, find its top bit, and round the significand to 24
+ * bits with the discarded bits compared against the half value
+ * (ties to even). The unselected arm of each select may hold
+ * poison shift amounts; that is the standard idiom and does not
+ * propagate. */
+static LLVMValueRef
+emit_i64_to_f32(struct lgpu_xlate *x, LLVMValueRef a, bool is_signed)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef zero64 = LLVMConstInt(i64, 0, false);
+   LLVMValueRef v = a;
+   LLVMValueRef sign32 = LLVMConstInt(i32, 0, false);
+   if (is_signed) {
+      LLVMValueRef neg = LLVMBuildICmp(x->bld, LLVMIntSLT, v, zero64, "");
+      v = LLVMBuildSelect(x->bld, neg, LLVMBuildNeg(x->bld, v, ""), v, "");
+      sign32 = LLVMBuildSelect(x->bld, neg,
+                               LLVMConstInt(i32, 0x80000000u, false),
+                               LLVMConstInt(i32, 0, false), "");
+   }
+   /* e = index of the top set bit of the magnitude. */
+   LLVMTypeRef clz_tys[1] = { i64 };
+   LLVMValueRef clz_fn = intrinsic_decl(x, "llvm.ctlz", clz_tys, 1);
+   LLVMTypeRef clz_pty[2] = { i64, LLVMInt1TypeInContext(x->ctx) };
+   LLVMValueRef clz_args[2] = { v, LLVMConstInt(LLVMInt1TypeInContext(x->ctx),
+                                                0, false) };
+   LLVMValueRef clz = LLVMBuildCall2(
+      x->bld, LLVMFunctionType(i64, clz_pty, 2, false), clz_fn, clz_args,
+      2, "");
+   LLVMValueRef e = LLVMBuildSub(x->bld, LLVMConstInt(i64, 63, false),
+                                 clz, "");
+   /* Small case (e <= 23): the significand is exact. */
+   LLVMValueRef small_mant = LLVMBuildShl(
+      x->bld, v, LLVMBuildSub(x->bld, LLVMConstInt(i64, 23, false), e, ""),
+      "");
+   /* Big case: shift = e - 23 >= 1; round the shifted-out bits. */
+   LLVMValueRef shift = LLVMBuildSub(x->bld, e,
+                                     LLVMConstInt(i64, 23, false), "");
+   LLVMValueRef mant = LLVMBuildLShr(x->bld, v, shift, "");
+   LLVMValueRef rem_mask = LLVMBuildSub(
+      x->bld, LLVMBuildShl(x->bld, LLVMConstInt(i64, 1, false), shift, ""),
+      LLVMConstInt(i64, 1, false), "");
+   LLVMValueRef rem = LLVMBuildAnd(x->bld, v, rem_mask, "");
+   LLVMValueRef half = LLVMBuildShl(
+      x->bld, LLVMConstInt(i64, 1, false),
+      LLVMBuildSub(x->bld, shift, LLVMConstInt(i64, 1, false), ""), "");
+   LLVMValueRef round_up = LLVMBuildOr(
+      x->bld,
+      LLVMBuildICmp(x->bld, LLVMIntUGT, rem, half, ""),
+      LLVMBuildAnd(
+         x->bld, LLVMBuildICmp(x->bld, LLVMIntEQ, rem, half, ""),
+         LLVMBuildICmp(x->bld, LLVMIntNE,
+                       LLVMBuildAnd(x->bld, mant,
+                                    LLVMConstInt(i64, 1, false), ""),
+                       zero64, ""), ""), "");
+   mant = LLVMBuildAdd(x->bld, mant,
+                       LLVMBuildZExt(x->bld, round_up, i64, ""), "");
+   /* A rounded-up significand of 2^24 renormalizes. */
+   LLVMValueRef overflow = LLVMBuildICmp(
+      x->bld, LLVMIntEQ, mant, LLVMConstInt(i64, 1 << 24, false), "");
+   mant = LLVMBuildSelect(x->bld, overflow,
+                          LLVMConstInt(i64, 1 << 23, false), mant, "");
+   LLVMValueRef e_big = LLVMBuildAdd(
+      x->bld, e, LLVMBuildZExt(x->bld, overflow, i64, ""), "");
+   LLVMValueRef is_big = LLVMBuildICmp(x->bld, LLVMIntUGT, e,
+                                       LLVMConstInt(i64, 23, false), "");
+   LLVMValueRef sig = LLVMBuildSelect(x->bld, is_big, mant, small_mant, "");
+   LLVMValueRef e_fin = LLVMBuildSelect(x->bld, is_big, e_big, e, "");
+   LLVMValueRef fbits = LLVMBuildOr(
+      x->bld, sign32,
+      LLVMBuildOr(
+         x->bld,
+         LLVMBuildShl(x->bld,
+                      LLVMBuildAdd(x->bld,
+                                   LLVMBuildTrunc(x->bld, e_fin, i32, ""),
+                                   LLVMConstInt(i32, 127, false), ""),
+                      LLVMConstInt(i32, 23, false), ""),
+         LLVMBuildAnd(x->bld, LLVMBuildTrunc(x->bld, sig, i32, ""),
+                      LLVMConstInt(i32, 0x7FFFFF, false), ""), ""), "");
+   LLVMValueRef is_zero = LLVMBuildICmp(x->bld, LLVMIntEQ, v, zero64, "");
+   fbits = LLVMBuildSelect(x->bld, is_zero,
+                           LLVMConstInt(i32, 0, false), fbits, "");
+   return LLVMBuildBitCast(x->bld, fbits, f32_type(x), "");
+}
+
 /* Load one f32 from the FS param block (a0 + byte offset). */
 static LLVMValueRef
 param_f32(struct lgpu_xlate *x, unsigned byte_off)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMValueRef addr = LLVMBuildAdd(x->bld, x->arg[0],
-                                    LLVMConstInt(i64, byte_off, false), "");
+   LLVMValueRef addr = LLVMBuildAdd(
+      x->bld, x->arg[0],
+      LLVMConstInt(int_type(x, 32), byte_off, false), "");
    LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
                                         LLVMPointerType(f32_type(x), 0), "");
    LLVMValueRef v = LLVMBuildLoad2(x->bld, f32_type(x), ptr, "");
@@ -1119,7 +1237,7 @@ param_f32(struct lgpu_xlate *x, unsigned byte_off)
  * chan 0/1 are the pixel coords + 0.5 (interp_attrib's pixoff form),
  * chan 2/3 are interp_attrib_linear over the position slot's z/w
  * plane coefficients -- NO perspective divide. The coefficients are
- * the six f32 at param byte offset LGPU_PARAM_FS_POS_QW*8, filled
+ * the six f32 at param byte offset LGPU_PARAM_FS_POS_W*4, filled
  * by the FS shim from the JIT a0/dadx/dady arrays (coefficient
  * indices 2 and 3). pxf/pyf are the fcvt'd pix.x/pix.y CSRs. */
 static void
@@ -1128,13 +1246,11 @@ xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    const unsigned comp0 = nir_intrinsic_component(instr);
    const unsigned ncomp = instr->def.num_components;
    LLVMTypeRef i32 = int_type(x, 32);
-   LLVMValueRef px = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_PIX_X),
-                                    i32, "");
-   LLVMValueRef py = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_PIX_Y),
-                                    i32, "");
+   LLVMValueRef px = emit_csrr(x, LGPU_CSR_PIX_X);
+   LLVMValueRef py = emit_csrr(x, LGPU_CSR_PIX_Y);
    LLVMValueRef pxf = LLVMBuildSIToFP(x->bld, px, f32_type(x), "");
    LLVMValueRef pyf = LLVMBuildSIToFP(x->bld, py, f32_type(x), "");
-   const unsigned base = LGPU_PARAM_FS_POS_QW * 8;
+   const unsigned base = LGPU_PARAM_FS_POS_W * 4;
    LLVMValueRef all[4];
    all[0] = LLVMBuildFAdd(x->bld, pxf,
                           LLVMConstReal(f32_type(x), 0.5), "");
@@ -1152,19 +1268,19 @@ xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    def_set(x, &instr->def, comps, ncomp, true);
 }
 
-/* Load param-block qword `qw` (the a0 pointer plus a qword index),
+/* Load param-block word `w` (the a0 pointer plus a word index),
  * with a dynamic index value. */
 static LLVMValueRef
-param_qword_dyn(struct lgpu_xlate *x, LLVMValueRef qw_i64)
+param_word_dyn(struct lgpu_xlate *x, LLVMValueRef w_i32)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef addr = LLVMBuildAdd(
-      x->bld, x->arg[0], LLVMBuildShl(x->bld, qw_i64,
-                                      LLVMConstInt(i64, 3, false), ""), "");
+      x->bld, x->arg[0], LLVMBuildShl(x->bld, w_i32,
+                                      LLVMConstInt(i32, 2, false), ""), "");
    LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
-                                        LLVMPointerType(i64, 0), "");
-   LLVMValueRef v = LLVMBuildLoad2(x->bld, i64, ptr, "");
-   LLVMSetAlignment(v, 8);
+                                        LLVMPointerType(i32, 0), "");
+   LLVMValueRef v = LLVMBuildLoad2(x->bld, i32, ptr, "");
+   LLVMSetAlignment(v, 4);
    return v;
 }
 
@@ -1174,10 +1290,10 @@ param_qword_dyn(struct lgpu_xlate *x, LLVMValueRef qw_i64)
  * publish through the shared builder (lp_lgpu_tex.c) at their
  * stage's base. */
 static unsigned
-handle_base_qw(struct lgpu_xlate *x)
+handle_base_w(struct lgpu_xlate *x)
 {
-   return x->stage == MESA_SHADER_COMPUTE ? LGPU_PARAM_CS_FIRST_HANDLE_QW
-                                          : LGPU_PARAM_FIRST_HANDLE_QW;
+   return x->stage == MESA_SHADER_COMPUTE ? LGPU_PARAM_CS_FIRST_HANDLE_W
+                                          : LGPU_PARAM_FIRST_HANDLE_W;
 }
 
 /* nir_texop_txs / nir_texop_query_levels / nir_texop_texture_samples
@@ -1217,8 +1333,7 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex size without a traced image handle slot");
       return;
    }
-   LLVMValueRef lod64 =
-      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+   LLVMValueRef lod = LLVMConstInt(int_type(x, 32), 0, false);
    if (!levels_only && !samples_only) {
       if (!lod_src) {
          xlate_fail(x, "tex size lod src missing");
@@ -1229,20 +1344,19 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
          xlate_fail(x, "tex size lod source missing");
          return;
       }
-      lod64 = LLVMBuildZExt(x->bld, v,
-                            LLVMInt64TypeInContext(x->ctx), "");
+      lod = v;
    }
    LLVMValueRef img_handle =
-      param_handle(x, handle_base_qw(x) +
+      param_handle(x, handle_base_w(x) +
                           x->handle_slot_img[img_def->index]);
    LLVMValueRef packed =
       emit_tex_size(x, samples_only ? LGPU_TEX_AUX_SAMPLES
                     : levels_only ? LGPU_TEX_AUX_LEVELS
                                   : LGPU_TEX_AUX_SIZE,
-                    lod64, img_handle);
+                    lod, img_handle);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    if (levels_only || samples_only) {
-      comps[0] = LLVMBuildTrunc(x->bld, packed, int_type(x, 32), "");
+      comps[0] = LLVMBuildExtractValue(x->bld, packed, 0, "");
    } else {
       for (unsigned c = 0; c < t->def.num_components; c++) {
          /* A 1D array's def is (width, layers), and the JIT fills
@@ -1445,7 +1559,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    }
    const int img_slot = x->handle_slot_img[img_def->index];
    LLVMValueRef img_handle =
-      param_handle(x, handle_base_qw(x) + img_slot);
+      param_handle(x, handle_base_w(x) + img_slot);
    LLVMValueRef samp_handle;
    if (samp_def) {
       if (samp_def->index >= LGPU_MAX_DEFS ||
@@ -1454,12 +1568,12 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          return;
       }
       samp_handle = param_handle(
-         x, handle_base_qw(x) +
+         x, handle_base_w(x) +
                x->handle_slot_samp[samp_def->index]);
    } else if (is_fetch) {
       /* nir_texop_txf needs no sampler: pass handle 0; the FS
        * callback never dereferences rs2 for fetch. */
-      samp_handle = LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+      samp_handle = LLVMConstInt(int_type(x, 32), 0, false);
    } else {
       xlate_fail(x, "tex without a sampler handle outside S3 subset");
       return;
@@ -1969,10 +2083,10 @@ static LLVMValueRef
 record_ptr(struct lgpu_xlate *x, LLVMValueRef base, LLVMValueRef stride,
            unsigned slot, unsigned comp)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef off = LLVMBuildMul(x->bld, stride,
-                                   LLVMConstInt(i64, slot, false), "");
-   off = LLVMBuildAdd(x->bld, off, LLVMConstInt(i64, comp * 4, false), "");
+                                   LLVMConstInt(i32, slot, false), "");
+   off = LLVMBuildAdd(x->bld, off, LLVMConstInt(i32, comp * 4, false), "");
    LLVMValueRef addr = LLVMBuildAdd(x->bld, base, off, "");
    return LLVMBuildIntToPtr(x->bld, addr,
                             LLVMPointerType(f32_type(x), 0), "");
@@ -2060,7 +2174,7 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       for (unsigned i = 0; i < ncomp; i++) {
          LLVMValueRef ptr = record_ptr(
             x, x->arg[1],
-            LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 16, false),
+            LLVMConstInt(int_type(x, 32), 16, false),
             slot, comp0 + i);
          comps[i] = LLVMBuildLoad2(x->bld, f32_type(x), ptr, "");
          LLVMSetAlignment(comps[i], 4);
@@ -2202,40 +2316,48 @@ cs_offset(struct lgpu_xlate *x, nir_src *src)
       xlate_fail(x, "memory offset missing");
       return NULL;
    }
-   return LLVMBuildZExt(x->bld, off, LLVMInt64TypeInContext(x->ctx), "");
+   const unsigned w = LLVMGetIntTypeWidth(LLVMTypeOf(off));
+   if (w > 32)
+      return LLVMBuildTrunc(x->bld, off, int_type(x, 32), "");
+   if (w < 32)
+      return LLVMBuildZExt(x->bld, off, int_type(x, 32), "");
+   return off;
 }
 
-/* i64 address of a UBO access.  Two source forms, discriminated by
- * the index source's bit size exactly as in cs_ssbo_base: a 32-bit
- * source is a buffer INDEX (base VA in param qword base_qw + index,
- * plus the access offset; index 0 is the push-constant form from
- * lvp_nir_lower_push_constants); a 64-bit source is the ADDRESS OF
- * an lp_buffer_descriptor in descriptor-set memory -- the def of
+/* i32 GPU address of a UBO access.  Two source forms,
+ * discriminated by the index source's bit size exactly as in
+ * cs_ssbo_base: a 32-bit source is a buffer INDEX (base VA in
+ * param word base_w + index, plus the access offset; index 0 is
+ * the push-constant form from lvp_nir_lower_push_constants); a
+ * 64-bit source is the ADDRESS OF an lp_buffer_descriptor in
+ * descriptor-set memory -- the def of
  * load_const_buf_base_addr_lvp plus the binding offset, the form
- * llvmpipe's Vulkan lowering emits -- and the data base is the
- * descriptor's first field.  Treating the 64-bit form as an index
- * emits a second param-qword load through the pointer value,
- * producing a wild address (param_qword(base_qw + descriptor VA))
- * that segfaults the interpreter's load path. */
+ * llvmpipe's Vulkan lowering emits -- whose low word is the
+ * descriptor's GPU address in the published shadow copy, and the
+ * data base is the descriptor's first field.  Treating the 64-bit
+ * form as an index emits a second param-word load through the
+ * pointer value, producing a wild address (param_word(base_w +
+ * descriptor VA)) that faults the interpreter's load path. */
 static LLVMValueRef
-cs_buffer_addr(struct lgpu_xlate *x, unsigned base_qw, nir_src *index_src,
+cs_buffer_addr(struct lgpu_xlate *x, unsigned base_w, nir_src *index_src,
                nir_src *offset_src)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef idx = def_comp_as(x, index_src->ssa, 0, false);
    LLVMValueRef off = cs_offset(x, offset_src);
    if (!idx || !off)
       return NULL;
    if (nir_src_bit_size(*index_src) == 64) {
+      LLVMValueRef desc = LLVMBuildTrunc(x->bld, idx, i32, "");
       LLVMValueRef ptr =
-         LLVMBuildIntToPtr(x->bld, idx, LLVMPointerType(i64, 0), "");
-      LLVMValueRef base = LLVMBuildLoad2(x->bld, i64, ptr, "");
-      LLVMSetAlignment(base, 8);
+         LLVMBuildIntToPtr(x->bld, desc, LLVMPointerType(i32, 0), "");
+      LLVMValueRef base = LLVMBuildLoad2(x->bld, i32, ptr, "");
+      LLVMSetAlignment(base, 4);
       return LLVMBuildAdd(x->bld, base, off, "");
    }
-   LLVMValueRef qw = LLVMBuildAdd(x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
-                                  LLVMConstInt(i64, base_qw, false), "");
-   LLVMValueRef base = param_qword_dyn(x, qw);
+   LLVMValueRef w = LLVMBuildAdd(x->bld, idx,
+                                 LLVMConstInt(i32, base_w, false), "");
+   LLVMValueRef base = param_word_dyn(x, w);
    return LLVMBuildAdd(x->bld, base, off, "");
 }
 
@@ -2247,17 +2369,18 @@ static LLVMValueRef
 cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
              unsigned addr_idx)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
    if (nir_src_bit_size(instr->src[addr_idx]) == 64) {
       LLVMValueRef desc = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
       if (!desc) {
          xlate_fail(x, "ssbo descriptor address missing");
          return NULL;
       }
+      LLVMValueRef d32 = LLVMBuildTrunc(x->bld, desc, i32, "");
       LLVMValueRef ptr =
-         LLVMBuildIntToPtr(x->bld, desc, LLVMPointerType(i64, 0), "");
-      LLVMValueRef base = LLVMBuildLoad2(x->bld, i64, ptr, "");
-      LLVMSetAlignment(base, 8);
+         LLVMBuildIntToPtr(x->bld, d32, LLVMPointerType(i32, 0), "");
+      LLVMValueRef base = LLVMBuildLoad2(x->bld, i32, ptr, "");
+      LLVMSetAlignment(base, 4);
       return base;
    }
    LLVMValueRef idx = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
@@ -2265,30 +2388,31 @@ cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       xlate_fail(x, "ssbo index missing");
       return NULL;
    }
-   LLVMValueRef qw = LLVMBuildAdd(
-      x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
-      LLVMConstInt(i64, LGPU_PARAM_CS_SSBO_BASE_QW, false), "");
-   return param_qword_dyn(x, qw);
+   LLVMValueRef w = LLVMBuildAdd(
+      x->bld, idx,
+      LLVMConstInt(i32, LGPU_PARAM_CS_SSBO_BASE_W, false), "");
+   return param_word_dyn(x, w);
 }
 
 /* FS form of cs_ssbo_base (M5, E-M5-2): identical descriptor
  * handling; the binding-index form reads the FS SSBO base area
- * (param qwords LGPU_PARAM_FS_SSBO_BASE_QW + binding). */
+ * (param qwords LGPU_PARAM_FS_SSBO_BASE_W + binding). */
 static LLVMValueRef
 fs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
              unsigned addr_idx)
 {
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMTypeRef i32 = int_type(x, 32);
    if (nir_src_bit_size(instr->src[addr_idx]) == 64) {
       LLVMValueRef desc = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
       if (!desc) {
          xlate_fail(x, "ssbo descriptor address missing");
          return NULL;
       }
+      LLVMValueRef d32 = LLVMBuildTrunc(x->bld, desc, i32, "");
       LLVMValueRef ptr =
-         LLVMBuildIntToPtr(x->bld, desc, LLVMPointerType(i64, 0), "");
-      LLVMValueRef base = LLVMBuildLoad2(x->bld, i64, ptr, "");
-      LLVMSetAlignment(base, 8);
+         LLVMBuildIntToPtr(x->bld, d32, LLVMPointerType(i32, 0), "");
+      LLVMValueRef base = LLVMBuildLoad2(x->bld, i32, ptr, "");
+      LLVMSetAlignment(base, 4);
       return base;
    }
    LLVMValueRef idx = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
@@ -2296,21 +2420,23 @@ fs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       xlate_fail(x, "ssbo index missing");
       return NULL;
    }
-   LLVMValueRef qw = LLVMBuildAdd(
-      x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
-      LLVMConstInt(i64, LGPU_PARAM_FS_SSBO_BASE_QW, false), "");
-   return param_qword_dyn(x, qw);
+   LLVMValueRef w = LLVMBuildAdd(
+      x->bld, idx,
+      LLVMConstInt(i32, LGPU_PARAM_FS_SSBO_BASE_W, false), "");
+   return param_word_dyn(x, w);
 }
 
 static void
 cs_load(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr)
 {
    const unsigned bs = instr->def.bit_size;
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(addr)) != 32)
+      addr = LLVMBuildTrunc(x->bld, addr, int_type(x, 32), "");
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < instr->def.num_components; c++) {
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, addr,
-         LLVMConstInt(LLVMInt64TypeInContext(x->ctx), c * (bs / 8), false),
+         LLVMConstInt(int_type(x, 32), c * (bs / 8), false),
          "");
       LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, a,
                                            LLVMPointerType(int_type(x, bs), 0),
@@ -2329,6 +2455,8 @@ cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
    const unsigned bs = nir_src_bit_size(*val_src);
    const unsigned nc = nir_src_num_components(*val_src);
    const unsigned mask = nir_intrinsic_write_mask(instr);
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(addr)) != 32)
+      addr = LLVMBuildTrunc(x->bld, addr, int_type(x, 32), "");
    for (unsigned c = 0; c < nc; c++) {
       if (!(mask & (1u << c)))
          continue;
@@ -2339,7 +2467,7 @@ cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
       }
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, addr,
-         LLVMConstInt(LLVMInt64TypeInContext(x->ctx), c * (bs / 8), false),
+         LLVMConstInt(int_type(x, 32), c * (bs / 8), false),
          "");
       LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, a,
                                            LLVMPointerType(int_type(x, bs), 0),
@@ -2355,8 +2483,7 @@ cs_sysval3(struct lgpu_xlate *x, nir_intrinsic_instr *instr, uint32_t csr0)
 {
    LLVMValueRef comps[3];
    for (unsigned c = 0; c < 3; c++) {
-      LLVMValueRef v = emit_csrr(x, csr0 + c);
-      comps[c] = LLVMBuildTrunc(x->bld, v, int_type(x, 32), "");
+      comps[c] = emit_csrr(x, csr0 + c);
    }
    def_set(x, &instr->def, comps, 3, false);
 }
@@ -2365,18 +2492,19 @@ cs_sysval3(struct lgpu_xlate *x, nir_intrinsic_instr *instr, uint32_t csr0)
 /* Bindless image ops: tex.load / tex.store / iatom.                 */
 /* ------------------------------------------------------------------ */
 
-/* tex.store staging: coords in fs8..fs11 (f24..f27), data in
- * ft8..ft11 (f28..f31 = f[base+4..base+7]), image handle in t4;
- * rs2 is unused by tex.store (t5 = 0). No result comes back. The
+/* tex.store staging: coords in s8..s11 (x24..x27), data in
+ * t3..t6 (x28..x31 = x[base+4..base+7]), image handle in t1;
+ * rs2 is unused by tex.store (t2 = 0). No result comes back. The
  * group registers are declared as clobbers so the allocator keeps
  * live values out of them, as in emit_tex.
  *
  * The instruction word carries no width (ruling (a), 2026-12-07,
  * applied to the store: the texel width is the image descriptor's
  * format, decided by the tex service at execution). Staging is
- * not width-free: a 64-bit single-channel value sits whole in
- * f[base+4], so it moves with fmv.d.x; the remaining data slots
- * are zero. 32-bit values keep the fmv.w.x staging. */
+ * not width-free: a 64-bit single-channel value sits as the pair
+ * at x[base+4] (low word) and x[base+5] (high word); the
+ * remaining data slots are zero. 32-bit values stage one word
+ * per slot. */
 static void
 emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
                LLVMValueRef data_bits[4], LLVMValueRef img_handle,
@@ -2384,27 +2512,40 @@ emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
 {
    const uint32_t word =
       ((LGPU_TEX_FUNCT5 & 0x7F) << 25) |
-      (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
-      ((LGPU_TEX_F3_STORE & 0x7) << 12) | (24 << 7) /* group = f24 */ |
+      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
+      ((LGPU_TEX_F3_STORE & 0x7) << 12) | (24 << 7) /* group = x24 */ |
       LGPU_OP_CUSTOM1;
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
+   LLVMValueRef data[4];
+   if (is64) {
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      data[0] = LLVMBuildTrunc(x->bld, data_bits[0], i32, "");
+      data[1] = LLVMBuildTrunc(
+         x->bld,
+         LLVMBuildLShr(x->bld, data_bits[0],
+                       LLVMConstInt(i64, 32, false), ""), i32, "");
+      data[2] = zero;
+      data[3] = zero;
+   } else {
+      for (unsigned i = 0; i < 4; i++)
+         data[i] = data_bits[i];
+   }
    char asm_text[512];
    snprintf(asm_text, sizeof(asm_text),
-            "fmv.w.x fs8, $0\n\tfmv.w.x fs9, $1\n\tfmv.w.x fs10, $2\n\t"
-            "fmv.w.x fs11, $3\n\t%s ft8, $4\n\tfmv.w.x ft9, $5\n\t"
-            "fmv.w.x ft10, $6\n\tfmv.w.x ft11, $7\n\tmv t4, $8\n\t"
-            "mv t5, $9\n\t.word 0x%08x",
-            is64 ? "fmv.d.x" : "fmv.w.x", word);
-   LLVMTypeRef i32 = int_type(x, 32);
-   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, is64 ? i64 : i32,
-                                i32, i32, i32, i64, i64 };
+            "mv s8, $0\n\tmv s9, $1\n\tmv s10, $2\n\tmv s11, $3\n\t"
+            "mv t3, $4\n\tmv t4, $5\n\tmv t5, $6\n\tmv t6, $7\n\t"
+            "mv t1, $8\n\tmv t2, $9\n\t.word 0x%08x", word);
+   LLVMTypeRef param_ty[10];
+   for (unsigned i = 0; i < 10; i++)
+      param_ty[i] = i32;
    LLVMTypeRef asm_ty =
       LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 10,
                        false);
    const char *constraints =
       "r,r,r,r,r,r,r,r,r,r,"
-      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
-      "~{x29},~{x30},~{memory}";
+      "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
+      "~{x6},~{x7},~{memory}";
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
@@ -2413,29 +2554,28 @@ emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
    for (unsigned i = 0; i < 4; i++)
       args[i] = coord_bits[i];
    for (unsigned i = 0; i < 4; i++)
-      args[4 + i] = data_bits[i];
+      args[4 + i] = data[i];
    args[8] = img_handle;
-   args[9] = LLVMConstInt(i64, 0, false);
+   args[9] = zero;
    LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
 }
 
 /* iatom staging (pinned 2026-12-07, ruling (a')): coords in
- * fs8..fs11 (f24..f27), the value operand in ft8 (f28 =
- * f[base+4]) and the compare operand in ft9 (f29 = f[base+5]),
- * image handle in t4; rs2 is unused by the iatom group (t5 = 0).
- * The old texel value comes back in fs8, like tex.load's group
- * result. The group registers are declared as clobbers so the
- * allocator keeps live values out of them, as in emit_tex.
+ * s8..s11 (x24..x27), the value operand in t3 (x28 =
+ * x[base+4]) and the compare operand in t4 (x29 = x[base+5]),
+ * image handle in t1; rs2 is unused by the iatom group (t2 = 0).
+ * The old texel value comes back in s8 (and s9 for 64-bit ops),
+ * like tex.load's group result. The group registers are declared
+ * as clobbers so the allocator keeps live values out of them, as
+ * in emit_tex.
  *
  * The instruction word carries no width (ruling (a),
  * 2026-12-07: the RMW width is the image descriptor's format,
  * decided by the tex service at execution). Staging is not
- * width-free: 64-bit operands move with fmv.d.x and the 64-bit
- * old value returns with fmv.x.d, so the full pattern reaches
- * f[base+4] / f[base+5] and comes back from f[base]; 32-bit
- * operands keep the fmv.w.x staging (the service NaN-boxes its
- * 32-bit result, which is what makes fmv.x.w's sign extension
- * read it correctly). */
+ * width-free: 64-bit operands stage as pairs -- value at
+ * x[base+4]/x[base+5], compare at x[base+6]/x[base+7], low word
+ * first -- and the 64-bit old value returns as the pair at
+ * x[base]/x[base+1]; 32-bit operands stage one word each. */
 static void
 emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
                 LLVMValueRef coord_bits[4], LLVMValueRef value_bits,
@@ -2444,42 +2584,69 @@ emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 {
    const uint32_t word =
       ((((aux << 5) | LGPU_IATOM_FUNCT5) & 0x7F) << 25) |
-      (30 << 20) /* rs2 = t5 (x30) */ | (29 << 15) /* rs1 = t4 (x29) */ |
-      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = f24 */ |
+      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
+      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = x24 */ |
       LGPU_OP_CUSTOM1;
-   char asm_text[512];
-   snprintf(asm_text, sizeof(asm_text),
-            "fmv.w.x fs8, $1\n\tfmv.w.x fs9, $2\n\tfmv.w.x fs10, $3\n\t"
-            "fmv.w.x fs11, $4\n\t%s ft8, $5\n\t%s ft9, $6\n\t"
-            "fmv.w.x ft10, $7\n\tfmv.w.x ft11, $8\n\tmv t4, $9\n\t"
-            "mv t5, $10\n\t.word 0x%08x\n\t%s $0, fs8",
-            is64 ? "fmv.d.x" : "fmv.w.x", is64 ? "fmv.d.x" : "fmv.w.x",
-            word, is64 ? "fmv.x.d" : "fmv.x.w");
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-   LLVMTypeRef op_ty = is64 ? i64 : i32;
-   LLVMTypeRef param_ty[10] = { i32, i32, i32, i32, op_ty,
-                                op_ty, i32, i32, i64, i64 };
-   LLVMTypeRef asm_ty = LLVMFunctionType(op_ty, param_ty, 10, false);
+   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
+   LLVMValueRef v = value_bits, c = compare_bits;
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(v)) == 32)
+      v = LLVMBuildZExt(x->bld, v, i64, "");
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(c)) == 32)
+      c = LLVMBuildZExt(x->bld, c, i64, "");
+   LLVMValueRef vlo = LLVMBuildTrunc(x->bld, v, i32, "");
+   LLVMValueRef vhi = LLVMBuildTrunc(
+      x->bld, LLVMBuildLShr(x->bld, v, LLVMConstInt(i64, 32, false), ""),
+      i32, "");
+   LLVMValueRef clo = LLVMBuildTrunc(x->bld, c, i32, "");
+   LLVMValueRef chi = LLVMBuildTrunc(
+      x->bld, LLVMBuildLShr(x->bld, c, LLVMConstInt(i64, 32, false), ""),
+      i32, "");
+   LLVMValueRef slot4 = vlo;
+   LLVMValueRef slot5 = is64 ? vhi : clo;
+   LLVMValueRef slot6 = is64 ? clo : zero;
+   LLVMValueRef slot7 = is64 ? chi : zero;
+   char asm_text[640];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv s8, $2\n\tmv s9, $3\n\tmv s10, $4\n\tmv s11, $5\n\t"
+            "mv t3, $6\n\tmv t4, $7\n\tmv t5, $8\n\tmv t6, $9\n\t"
+            "mv t1, $10\n\tmv t2, $11\n\t.word 0x%08x\n\t"
+            "mv $0, s8\n\tmv $1, s9", word);
+   LLVMTypeRef out_elem[2] = { i32, i32 };
+   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 2, false);
+   LLVMTypeRef param_ty[10];
+   for (unsigned i = 0; i < 10; i++)
+      param_ty[i] = i32;
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
    const char *constraints =
-      "=r,r,r,r,r,r,r,r,r,r,r,"
-      "~{f24},~{f25},~{f26},~{f27},~{f28},~{f29},~{f30},~{f31},"
-      "~{x29},~{x30},~{memory}";
+      "=r,=r,r,r,r,r,r,r,r,r,r,r,"
+      "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
+      "~{x6},~{x7},~{memory}";
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
                                            LLVMInlineAsmDialectATT, false);
-   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
    LLVMValueRef args[10];
    for (unsigned i = 0; i < 4; i++)
       args[i] = coord_bits[i];
-   args[4] = value_bits;
-   args[5] = compare_bits;
-   args[6] = zero;
-   args[7] = zero;
+   args[4] = slot4;
+   args[5] = slot5;
+   args[6] = slot6;
+   args[7] = slot7;
    args[8] = img_handle;
-   args[9] = LLVMConstInt(i64, 0, false);
-   out_bits[0] = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+   args[9] = zero;
+   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+   LLVMValueRef lo = LLVMBuildExtractValue(x->bld, call, 0, "");
+   if (is64) {
+      LLVMValueRef hi = LLVMBuildExtractValue(x->bld, call, 1, "");
+      out_bits[0] = LLVMBuildOr(
+         x->bld, LLVMBuildZExt(x->bld, lo, i64, ""),
+         LLVMBuildShl(x->bld, LLVMBuildZExt(x->bld, hi, i64, ""),
+                      LLVMConstInt(i64, 32, false), ""), "");
+   } else {
+      out_bits[0] = lo;
+   }
 }
 
 /* Shared gates for the bindless image family: FS/CS only (the VS
@@ -2569,26 +2736,24 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
       xlate_fail(x, "image size dest outside subset");
       return;
    }
-   LLVMValueRef lod64 =
-      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+   LLVMValueRef lod = LLVMConstInt(int_type(x, 32), 0, false);
    if (!levels_only && !samples_only) {
       LLVMValueRef v = def_comp_as(x, instr->src[1].ssa, 0, false);
       if (!v) {
          xlate_fail(x, "image size lod source missing");
          return;
       }
-      lod64 = LLVMBuildZExt(x->bld, v,
-                            LLVMInt64TypeInContext(x->ctx), "");
+      lod = v;
    }
-   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
+   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
    LLVMValueRef packed =
       emit_tex_size(x, samples_only ? LGPU_TEX_AUX_SAMPLES
                     : levels_only ? LGPU_TEX_AUX_LEVELS
                                   : LGPU_TEX_AUX_SIZE,
-                    lod64, img_handle);
+                    lod, img_handle);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    if (levels_only || samples_only) {
-      comps[0] = LLVMBuildTrunc(x->bld, packed, int_type(x, 32), "");
+      comps[0] = LLVMBuildExtractValue(x->bld, packed, 0, "");
    } else {
       const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
       for (unsigned c = 0; c < instr->def.num_components; c++) {
@@ -2659,9 +2824,8 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
       xlate_fail(x, "image load lod source missing");
       return;
    }
-   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
-   LLVMValueRef samp_handle =
-      LLVMConstInt(LLVMInt64TypeInContext(x->ctx), 0, false);
+   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef samp_handle = LLVMConstInt(int_type(x, 32), 0, false);
    LLVMValueRef zero_bits[3];
    for (unsigned c = 0; c < 3; c++)
       zero_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
@@ -2790,11 +2954,11 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
       }
    }
    LLVMValueRef coord_bits[4] = { cx, cy, cz, zero };
-   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
+   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
    if (lod_val) {
       img_handle = LLVMBuildAdd(
          x->bld, img_handle,
-         LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
+         LLVMConstInt(int_type(x, 32),
                       lod_val * LGPU_IMG_DESC_SIZE, false), "");
    }
    emit_tex_store(x, coord_bits, data_bits, img_handle, is64);
@@ -2953,7 +3117,7 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
       xlate_fail(x, "image atomic operand source missing");
       return;
    }
-   LLVMValueRef img_handle = param_handle(x, handle_base_qw(x) + slot);
+   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
    LLVMValueRef out_bits[1];
    emit_tex_atomic(x, funct3, aux, coord_bits, value_bits, compare_bits,
                    img_handle, is64, out_bits);
@@ -2965,6 +3129,262 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
                              : out_bits[0];
    def_set(x, &instr->def, &v, 1, is_float);
    x->uses_textures = true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Buffer / shared / global atomics. The 32-bit forms ride LLVM     */
+/* atomicrmw / cmpxchg, which the RV32+Zacas backend lowers to AMO  */
+/* instructions the interpreter's atomic provider executes. The     */
+/* 64-bit forms cannot use the LLVM ops (LLVM 20 does not expand    */
+/* i64 atomicrmw/cmpxchg on RV32 -- they libcall), so they are      */
+/* built on a hand-emitted amocas.d: the plain compare-exchange     */
+/* directly, and every other RMW as an IR CAS retry loop around     */
+/* it (design: 64-bit RMWs without a standard encoding are          */
+/* translator-lowered CAS retry loops). inc_wrap / dec_wrap have    */
+/* no LLVM atomic op and stay declined, as in the M5 global subset. */
+/* ------------------------------------------------------------------ */
+
+/* Float-ness of a buffer / shared / global atomic RMW.
+ * nir_intrinsic_instr_dest_type() is untyped (nir_type_invalid)
+ * for the atomic intrinsics, so it cannot drive the choice; the
+ * atomic op itself is the reliable signal -- the f* ops are the
+ * float ones, and their operand and result are float-typed. (The
+ * dest-type test made is_float always false, so the 32-bit float
+ * RMWs were built as atomicrmw on i32 bit patterns, which the
+ * RISC-V backend cannot select: "Cannot select: i32 = fadd".) */
+static bool
+atomic_op_is_float(unsigned nir_op)
+{
+   switch (nir_op) {
+   case nir_atomic_op_fadd:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+   case nir_atomic_op_fcmpxchg:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* One amocas.d: the i32 GPU address in t1 (x6), the comparand pair
+ * in t3/t4 (x28/x29) -- the rd operand, which receives the old
+ * value -- and the new-value pair in t5/t6 (x30/x31), the rs2
+ * operand. Returns the old value as an i64. */
+static LLVMValueRef
+emit_amocas_d(struct lgpu_xlate *x, LLVMValueRef addr, LLVMValueRef cmp,
+              LLVMValueRef val)
+{
+   const uint32_t word = (0x17 << 25) /* AMOCAS funct5 00101, aq+rl */ |
+                         (30 << 20) /* rs2 = t5 (x30) */ |
+                         (6 << 15) /* rs1 = t1 (x6) */ |
+                         (3 << 12) /* funct3 = .D */ |
+                         (28 << 7) /* rd = t3 (x28) */ | 0x2F;
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef clo = LLVMBuildTrunc(x->bld, cmp, i32, "");
+   LLVMValueRef chi = LLVMBuildTrunc(
+      x->bld, LLVMBuildLShr(x->bld, cmp, LLVMConstInt(i64, 32, false), ""),
+      i32, "");
+   LLVMValueRef vlo = LLVMBuildTrunc(x->bld, val, i32, "");
+   LLVMValueRef vhi = LLVMBuildTrunc(
+      x->bld, LLVMBuildLShr(x->bld, val, LLVMConstInt(i64, 32, false), ""),
+      i32, "");
+   char asm_text[256];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t3, $2\n\tmv t4, $3\n\tmv t5, $4\n\tmv t6, $5\n\t"
+            "mv t1, $6\n\t.word 0x%08x\n\tmv $0, t3\n\tmv $1, t4",
+            word);
+   LLVMTypeRef out_elem[2] = { i32, i32 };
+   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 2, false);
+   LLVMTypeRef param_ty[5] = { i32, i32, i32, i32, i32 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 5, false);
+   const char *constraints =
+      "=r,=r,r,r,r,r,r,~{x28},~{x29},~{x30},~{x31},~{x6},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[5] = { clo, chi, vlo, vhi, addr };
+   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 5, "");
+   LLVMValueRef lo = LLVMBuildExtractValue(x->bld, call, 0, "");
+   LLVMValueRef hi = LLVMBuildExtractValue(x->bld, call, 1, "");
+   return LLVMBuildOr(
+      x->bld, LLVMBuildZExt(x->bld, lo, i64, ""),
+      LLVMBuildShl(x->bld, LLVMBuildZExt(x->bld, hi, i64, ""),
+                   LLVMConstInt(i64, 32, false), ""), "");
+}
+
+/* The new value of a 64-bit RMW from the current value: integer
+ * ops on the bit pattern; the float ops work on the double the
+ * pattern names. NULL for ops outside the subset. */
+static LLVMValueRef
+atomic64_new_value(struct lgpu_xlate *x, unsigned nir_op, LLVMValueRef old,
+                   LLVMValueRef val, bool is_float)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   if (is_float) {
+      LLVMTypeRef dty = LLVMDoubleTypeInContext(x->ctx);
+      LLVMValueRef a = LLVMBuildBitCast(x->bld, old, dty, "");
+      LLVMValueRef b = LLVMBuildBitCast(x->bld, val, dty, "");
+      LLVMValueRef r;
+      switch (nir_op) {
+      case nir_atomic_op_fadd:
+         r = LLVMBuildFAdd(x->bld, a, b, "");
+         break;
+      case nir_atomic_op_fmin:
+      case nir_atomic_op_fmax: {
+         LLVMTypeRef tys[1] = { dty };
+         LLVMValueRef fn = intrinsic_decl(
+            x, nir_op == nir_atomic_op_fmin ? "llvm.minnum" : "llvm.maxnum",
+            tys, 1);
+         LLVMTypeRef pty[2] = { dty, dty };
+         LLVMValueRef args[2] = { a, b };
+         r = LLVMBuildCall2(x->bld, LLVMFunctionType(dty, pty, 2, false),
+                            fn, args, 2, "");
+         break;
+      }
+      default:
+         return NULL;
+      }
+      return LLVMBuildBitCast(x->bld, r, i64, "");
+   }
+   switch (nir_op) {
+   case nir_atomic_op_iadd: return LLVMBuildAdd(x->bld, old, val, "");
+   case nir_atomic_op_isub: return LLVMBuildSub(x->bld, old, val, "");
+   case nir_atomic_op_iand: return LLVMBuildAnd(x->bld, old, val, "");
+   case nir_atomic_op_ior:  return LLVMBuildOr(x->bld, old, val, "");
+   case nir_atomic_op_ixor: return LLVMBuildXor(x->bld, old, val, "");
+   case nir_atomic_op_xchg: return val;
+   case nir_atomic_op_imin:
+      return LLVMBuildSelect(
+         x->bld, LLVMBuildICmp(x->bld, LLVMIntSLT, old, val, ""), old,
+         val, "");
+   case nir_atomic_op_imax:
+      return LLVMBuildSelect(
+         x->bld, LLVMBuildICmp(x->bld, LLVMIntSGT, old, val, ""), old,
+         val, "");
+   case nir_atomic_op_umin:
+      return LLVMBuildSelect(
+         x->bld, LLVMBuildICmp(x->bld, LLVMIntULT, old, val, ""), old,
+         val, "");
+   case nir_atomic_op_umax:
+      return LLVMBuildSelect(
+         x->bld, LLVMBuildICmp(x->bld, LLVMIntUGT, old, val, ""), old,
+         val, "");
+   default: return NULL;
+   }
+}
+
+/* A 64-bit RMW as a CAS retry loop. Splits the current block: the
+ * loop blocks are appended to the function and the builder ends
+ * in the continuation block, which is exactly where the block
+ * walker continues (it emits the block terminator and the phi
+ * edge stores from the builder's current position). */
+static LLVMValueRef
+emit_atomic64_rmw(struct lgpu_xlate *x, LLVMValueRef addr, LLVMValueRef val,
+                  unsigned nir_op, bool is_float)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
+                                        LLVMPointerType(i64, 0), "");
+   LLVMValueRef guess = LLVMBuildLoad2(x->bld, i64, ptr, "");
+   LLVMSetAlignment(guess, 8);
+   LLVMBasicBlockRef cur = LLVMGetInsertBlock(x->bld);
+   LLVMBasicBlockRef head = LLVMAppendBasicBlockInContext(
+      x->ctx, x->func, "lgpu_atomic_head");
+   LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(
+      x->ctx, x->func, "lgpu_atomic_body");
+   LLVMBasicBlockRef cont = LLVMAppendBasicBlockInContext(
+      x->ctx, x->func, "lgpu_atomic_cont");
+   LLVMBuildBr(x->bld, head);
+   LLVMPositionBuilderAtEnd(x->bld, head);
+   LLVMValueRef old = LLVMBuildPhi(x->bld, i64, "");
+   LLVMValueRef guess_in[1] = { guess };
+   LLVMBasicBlockRef cur_in[1] = { cur };
+   LLVMAddIncoming(old, guess_in, cur_in, 1);
+   LLVMValueRef newv = atomic64_new_value(x, nir_op, old, val, is_float);
+   if (!newv) {
+      xlate_fail(x, "64-bit atomic op outside subset");
+      LLVMBuildBr(x->bld, cont);
+      LLVMPositionBuilderAtEnd(x->bld, cont);
+      return guess;
+   }
+   LLVMBuildBr(x->bld, body);
+   LLVMPositionBuilderAtEnd(x->bld, body);
+   LLVMValueRef cas_old = emit_amocas_d(x, addr, old, newv);
+   LLVMValueRef ok = LLVMBuildICmp(x->bld, LLVMIntEQ, cas_old, old, "");
+   LLVMValueRef cas_in[1] = { cas_old };
+   LLVMBasicBlockRef body_in[1] = { body };
+   LLVMAddIncoming(old, cas_in, body_in, 1);
+   LLVMBuildCondBr(x->bld, ok, cont, head);
+   LLVMPositionBuilderAtEnd(x->bld, cont);
+   return old;
+}
+
+/* One NIR atomic RMW against a 32-bit GPU address (buffer, shared
+ * or global form): returns the old value, or NULL with x->fail
+ * set for ops outside the subset. */
+static LLVMValueRef
+emit_atomic_rmw(struct lgpu_xlate *x, LLVMValueRef addr, LLVMValueRef val,
+                LLVMValueRef cmp, unsigned nir_op, unsigned bit_size,
+                bool is_float, bool is_swap)
+{
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(addr)) != 32)
+      addr = LLVMBuildTrunc(x->bld, addr, int_type(x, 32), "");
+   if (bit_size == 64) {
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      LLVMValueRef v64 = val, c64 = cmp;
+      if (is_float) {
+         v64 = LLVMBuildBitCast(x->bld, val, i64, "");
+         if (is_swap)
+            c64 = LLVMBuildBitCast(x->bld, cmp, i64, "");
+      }
+      LLVMValueRef old;
+      if (is_swap)
+         old = emit_amocas_d(x, addr, c64, v64);
+      else
+         old = emit_atomic64_rmw(x, addr, v64, nir_op, is_float);
+      if (x->fail)
+         return NULL;
+      return is_float
+                ? LLVMBuildBitCast(x->bld, old,
+                                   LLVMDoubleTypeInContext(x->ctx), "")
+                : old;
+   }
+   LLVMTypeRef ety = is_float ? f32_type(x) : int_type(x, 32);
+   LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
+                                        LLVMPointerType(ety, 0), "");
+   if (is_swap) {
+      LLVMValueRef r = LLVMBuildAtomicCmpXchg(
+         x->bld, ptr, cmp, val,
+         LLVMAtomicOrderingSequentiallyConsistent,
+         LLVMAtomicOrderingSequentiallyConsistent, false);
+      return LLVMBuildExtractValue(x->bld, r, 0, "");
+   }
+   LLVMAtomicRMWBinOp op;
+   switch (nir_op) {
+   case nir_atomic_op_iadd: op = LLVMAtomicRMWBinOpAdd; break;
+   case nir_atomic_op_isub: op = LLVMAtomicRMWBinOpSub; break;
+   case nir_atomic_op_imin: op = LLVMAtomicRMWBinOpMin; break;
+   case nir_atomic_op_imax: op = LLVMAtomicRMWBinOpMax; break;
+   case nir_atomic_op_umin: op = LLVMAtomicRMWBinOpUMin; break;
+   case nir_atomic_op_umax: op = LLVMAtomicRMWBinOpUMax; break;
+   case nir_atomic_op_iand: op = LLVMAtomicRMWBinOpAnd; break;
+   case nir_atomic_op_ior:  op = LLVMAtomicRMWBinOpOr; break;
+   case nir_atomic_op_ixor: op = LLVMAtomicRMWBinOpXor; break;
+   case nir_atomic_op_xchg: op = LLVMAtomicRMWBinOpXchg; break;
+   case nir_atomic_op_fadd: op = LLVMAtomicRMWBinOpFAdd; break;
+   case nir_atomic_op_fmin: op = LLVMAtomicRMWBinOpFMin; break;
+   case nir_atomic_op_fmax: op = LLVMAtomicRMWBinOpFMax; break;
+   default:
+      xlate_fail(x, "atomic op outside subset (inc/dec wrap)");
+      return NULL;
+   }
+   LLVMValueRef old = LLVMBuildAtomicRMW(
+      x->bld, op, ptr, val, LLVMAtomicOrderingSequentiallyConsistent,
+      false);
+   LLVMSetAlignment(old, bit_size / 8);
+   return old;
 }
 
 static void
@@ -3001,8 +3421,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * vertex elements), e.g. fullscreen-triangle VSes. */
       if (x->stage != MESA_SHADER_VERTEX)
          break;
-      LLVMValueRef v = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_VERTEXID),
-                                      int_type(x, 32), "");
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_VERTEXID);
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
@@ -3012,12 +3431,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       LLVMTypeRef i32 = int_type(x, 32);
       LLVMValueRef comps[3];
       for (unsigned c = 0; c < 3; c++) {
-         LLVMValueRef wg = LLVMBuildTrunc(
-            x->bld, emit_csrr(x, LGPU_CSR_WGID_X + c), i32, "");
-         LLVMValueRef ws = LLVMBuildTrunc(
-            x->bld, emit_csrr(x, LGPU_CSR_WGSIZE_X + c), i32, "");
-         LLVMValueRef tid = LLVMBuildTrunc(
-            x->bld, emit_csrr(x, LGPU_CSR_TID_X + c), i32, "");
+         LLVMValueRef wg = emit_csrr(x, LGPU_CSR_WGID_X + c);
+         LLVMValueRef ws = emit_csrr(x, LGPU_CSR_WGSIZE_X + c);
+         LLVMValueRef tid = emit_csrr(x, LGPU_CSR_TID_X + c);
          comps[c] = LLVMBuildAdd(x->bld, LLVMBuildMul(x->bld, wg, ws, ""),
                                  tid, "");
       }
@@ -3028,11 +3444,11 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       if (!cs_stage(x))
          break;
       LLVMTypeRef i32 = int_type(x, 32);
-      LLVMValueRef tx = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_TID_X), i32, "");
-      LLVMValueRef ty = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_TID_Y), i32, "");
-      LLVMValueRef tz = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_TID_Z), i32, "");
-      LLVMValueRef sx = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_WGSIZE_X), i32, "");
-      LLVMValueRef sy = LLVMBuildTrunc(x->bld, emit_csrr(x, LGPU_CSR_WGSIZE_Y), i32, "");
+      LLVMValueRef tx = emit_csrr(x, LGPU_CSR_TID_X);
+      LLVMValueRef ty = emit_csrr(x, LGPU_CSR_TID_Y);
+      LLVMValueRef tz = emit_csrr(x, LGPU_CSR_TID_Z);
+      LLVMValueRef sx = emit_csrr(x, LGPU_CSR_WGSIZE_X);
+      LLVMValueRef sy = emit_csrr(x, LGPU_CSR_WGSIZE_Y);
       LLVMValueRef idx = LLVMBuildAdd(
          x->bld, tx,
          LLVMBuildMul(x->bld, sx,
@@ -3045,43 +3461,55 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_const_buf_base_addr_lvp: {
       if (x->stage == MESA_SHADER_FRAGMENT) {
          /* M5: the FS SSBO/AS descriptor chains bottom out here;
-          * FS const bases live at param qwords 36 + idx. */
-         LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+          * FS const bases live at param words 36 + idx. */
          LLVMValueRef idx = def_comp_as(x, instr->src[0].ssa, 0, false);
          if (!idx) {
             xlate_fail(x, "const buf index missing");
             break;
          }
-         LLVMValueRef qw = LLVMBuildAdd(
-            x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
-            LLVMConstInt(i64, LGPU_PARAM_FS_CONST_BASE_QW, false), "");
-         LLVMValueRef base = param_qword_dyn(x, qw);
-         def_set(x, &instr->def, &base, 1, false);
+         LLVMValueRef w = LLVMBuildAdd(
+            x->bld, idx,
+            LLVMConstInt(int_type(x, 32), LGPU_PARAM_FS_CONST_BASE_W,
+                         false), "");
+         LLVMValueRef base = param_word_dyn(x, w);
+         /* The def is NIR's 64-bit address value: producers store
+          * comps at the def's own width (def_comp_as returns them
+          * raw), so the 32-bit GPU address is zero-extended into
+          * the def; the memory consumers truncate it back. */
+         LLVMValueRef base_w = instr->def.bit_size > 32
+            ? LLVMBuildZExt(x->bld, base,
+                            int_type(x, instr->def.bit_size), "")
+            : base;
+         def_set(x, &instr->def, &base_w, 1, false);
          break;
       }
       if (!cs_stage(x))
          break;
-      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
       LLVMValueRef idx = def_comp_as(x, instr->src[0].ssa, 0, false);
       if (!idx) {
          xlate_fail(x, "const buf index missing");
          break;
       }
-      LLVMValueRef qw = LLVMBuildAdd(
-         x->bld, LLVMBuildZExt(x->bld, idx, i64, ""),
-         LLVMConstInt(i64, LGPU_PARAM_CS_CONST_BASE_QW, false), "");
-      LLVMValueRef base = param_qword_dyn(x, qw);
-      def_set(x, &instr->def, &base, 1, false);
+      LLVMValueRef w = LLVMBuildAdd(
+         x->bld, idx,
+         LLVMConstInt(int_type(x, 32), LGPU_PARAM_CS_CONST_BASE_W,
+                      false), "");
+      LLVMValueRef base = param_word_dyn(x, w);
+      LLVMValueRef base_w = instr->def.bit_size > 32
+         ? LLVMBuildZExt(x->bld, base,
+                         int_type(x, instr->def.bit_size), "")
+         : base;
+      def_set(x, &instr->def, &base_w, 1, false);
       break;
    }
    case nir_intrinsic_load_ubo: {
       if (x->stage == MESA_SHADER_FRAGMENT) {
          /* FS (S5): llvmpipe carries the Vulkan push constants as
           * UBO 0; the FS shim publishes every constant buffer's base
-          * at param qwords LGPU_PARAM_FS_CONST_BASE_QW + idx.
+          * at param qwords LGPU_PARAM_FS_CONST_BASE_W + idx.
           * cs_buffer_addr discriminates the index form from the
           * 64-bit base-address form (load_const_buf_base_addr_lvp). */
-         LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_FS_CONST_BASE_QW,
+         LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_FS_CONST_BASE_W,
                                             &instr->src[0], &instr->src[1]);
          if (addr)
             cs_load(x, instr, addr);
@@ -3089,7 +3517,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       if (!cs_stage(x))
          break;
-      LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_CS_CONST_BASE_QW,
+      LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_CS_CONST_BASE_W,
                                          &instr->src[0], &instr->src[1]);
       if (addr)
          cs_load(x, instr, addr);
@@ -3136,8 +3564,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       if (off) {
          LLVMValueRef addr = LLVMBuildAdd(
             x->bld, off,
-            LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
-                         LGPU_SLM_APERTURE_BASE + nir_intrinsic_base(instr),
+            LLVMConstInt(int_type(x, 32),
+                         (uint32_t)LGPU_SLM_APERTURE_BASE +
+                            nir_intrinsic_base(instr),
                          false), "");
          cs_load(x, instr, addr);
       }
@@ -3150,8 +3579,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       if (off) {
          LLVMValueRef addr = LLVMBuildAdd(
             x->bld, off,
-            LLVMConstInt(LLVMInt64TypeInContext(x->ctx),
-                         LGPU_SLM_APERTURE_BASE + nir_intrinsic_base(instr),
+            LLVMConstInt(int_type(x, 32),
+                         (uint32_t)LGPU_SLM_APERTURE_BASE +
+                            nir_intrinsic_base(instr),
                          false), "");
          cs_store(x, instr, addr, 0);
       }
@@ -3289,42 +3719,95 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       break;
    }
-   case nir_intrinsic_global_atomic: {
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap: {
+      if (x->stage != MESA_SHADER_COMPUTE &&
+          x->stage != MESA_SHADER_FRAGMENT)
+         break;
+      const bool is_swap =
+         instr->intrinsic == nir_intrinsic_ssbo_atomic_swap;
+      LLVMValueRef base = x->stage == MESA_SHADER_FRAGMENT
+                             ? fs_ssbo_base(x, instr, 0)
+                             : cs_ssbo_base(x, instr, 0);
+      LLVMValueRef off = cs_offset(x, &instr->src[1]);
+      const bool is_float =
+         atomic_op_is_float(nir_intrinsic_atomic_op(instr));
+      /* NIR atomic_swap data srcs are ordered (comparand, value):
+       * the comparand is the first data src, the new value the
+       * second (nir_lower_atomics' reference CAS loop passes
+       * before/expected in that order, and the ssbo remap in
+       * nir_lower_atomics_to_ssbo preserves it). Reading them as
+       * (value, comparand) inverts every compare-exchange. */
+      LLVMValueRef val = def_comp_as(x, instr->src[is_swap ? 3 : 2].ssa, 0, is_float);
+      LLVMValueRef cmp = NULL;
+      if (is_swap)
+         cmp = def_comp_as(x, instr->src[2].ssa, 0, is_float);
+      if (!base || !off || !val || (is_swap && !cmp)) {
+         xlate_fail(x, "ssbo atomic operand missing");
+         break;
+      }
+      LLVMValueRef old = emit_atomic_rmw(
+         x, LLVMBuildAdd(x->bld, base, off, ""), val, cmp,
+         nir_intrinsic_atomic_op(instr), instr->def.bit_size, is_float,
+         is_swap);
+      if (old)
+         def_set(x, &instr->def, &old, 1, is_float);
+      break;
+   }
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap: {
       if (!cs_stage(x))
          break;
+      const bool is_swap =
+         instr->intrinsic == nir_intrinsic_shared_atomic_swap;
+      LLVMValueRef off = cs_offset(x, &instr->src[0]);
+      const bool is_float =
+         atomic_op_is_float(nir_intrinsic_atomic_op(instr));
+      /* (comparand, value) data src order: see ssbo_atomic above. */
+      LLVMValueRef val = def_comp_as(x, instr->src[is_swap ? 2 : 1].ssa, 0, is_float);
+      LLVMValueRef cmp = NULL;
+      if (is_swap)
+         cmp = def_comp_as(x, instr->src[1].ssa, 0, is_float);
+      if (!off || !val || (is_swap && !cmp)) {
+         xlate_fail(x, "shared atomic operand missing");
+         break;
+      }
+      LLVMValueRef addr = LLVMBuildAdd(
+         x->bld, off,
+         LLVMConstInt(int_type(x, 32),
+                      (uint32_t)LGPU_SLM_APERTURE_BASE +
+                         nir_intrinsic_base(instr),
+                      false), "");
+      LLVMValueRef old = emit_atomic_rmw(
+         x, addr, val, cmp, nir_intrinsic_atomic_op(instr),
+         instr->def.bit_size, is_float, is_swap);
+      if (old)
+         def_set(x, &instr->def, &old, 1, is_float);
+      break;
+   }
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap: {
+      if (!cs_stage(x))
+         break;
+      const bool is_swap =
+         instr->intrinsic == nir_intrinsic_global_atomic_swap;
+      const bool is_float =
+         atomic_op_is_float(nir_intrinsic_atomic_op(instr));
       LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
-      LLVMValueRef val = def_comp_as(x, instr->src[1].ssa, 0, false);
-      if (!addr || !val) {
+      /* (comparand, value) data src order: see ssbo_atomic above. */
+      LLVMValueRef val = def_comp_as(x, instr->src[is_swap ? 2 : 1].ssa, 0, is_float);
+      LLVMValueRef cmp = NULL;
+      if (is_swap)
+         cmp = def_comp_as(x, instr->src[1].ssa, 0, is_float);
+      if (!addr || !val || (is_swap && !cmp)) {
          xlate_fail(x, "global_atomic operand missing");
          break;
       }
-      LLVMAtomicRMWBinOp op;
-      switch (nir_intrinsic_atomic_op(instr)) {
-      case nir_atomic_op_iadd: op = LLVMAtomicRMWBinOpAdd; break;
-      case nir_atomic_op_imin: op = LLVMAtomicRMWBinOpMin; break;
-      case nir_atomic_op_imax: op = LLVMAtomicRMWBinOpMax; break;
-      case nir_atomic_op_umin: op = LLVMAtomicRMWBinOpUMin; break;
-      case nir_atomic_op_umax: op = LLVMAtomicRMWBinOpUMax; break;
-      case nir_atomic_op_iand: op = LLVMAtomicRMWBinOpAnd; break;
-      case nir_atomic_op_ior:  op = LLVMAtomicRMWBinOpOr; break;
-      case nir_atomic_op_ixor: op = LLVMAtomicRMWBinOpXor; break;
-      case nir_atomic_op_xchg: op = LLVMAtomicRMWBinOpXchg; break;
-      default:
-         xlate_fail(x, "global_atomic op outside M5 subset");
-         op = LLVMAtomicRMWBinOpAdd;
-         break;
-      }
-      if (x->fail)
-         break;
-      const unsigned bs = instr->def.bit_size;
-      LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
-                                           LLVMPointerType(int_type(x, bs), 0),
-                                           "");
-      LLVMValueRef old = LLVMBuildAtomicRMW(x->bld, op, ptr, val,
-                                            LLVMAtomicOrderingSequentiallyConsistent,
-                                            false);
-      LLVMSetAlignment(old, bs / 8);
-      def_set(x, &instr->def, &old, 1, false);
+      LLVMValueRef old = emit_atomic_rmw(
+         x, addr, val, cmp, nir_intrinsic_atomic_op(instr),
+         instr->def.bit_size, is_float, is_swap);
+      if (old)
+         def_set(x, &instr->def, &old, 1, is_float);
       break;
    }
    case nir_intrinsic_load_subgroup_invocation: {
@@ -3368,7 +3851,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       LLVMValueRef rel = LLVMBuildAnd(
          x->bld,
          LLVMBuildLShr(x->bld,
-                       LLVMBuildTrunc(x->bld, mask, int_type(x, 32), ""),
+                       mask,
                        base, ""),
          LLVMConstInt(int_type(x, 32), 0xFF, false), "");
       LLVMValueRef v = instr->def.bit_size == 64
@@ -3386,8 +3869,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       const uint32_t csr =
          instr->intrinsic == nir_intrinsic_load_front_face
             ? LGPU_CSR_FACING : LGPU_CSR_HELPER;
-      LLVMValueRef v = LLVMBuildTrunc(x->bld, emit_csrr(x, csr),
-                                      int_type(x, 32), "");
+      LLVMValueRef v = emit_csrr(x, csr);
       LLVMValueRef b = LLVMBuildICmp(
          x->bld, LLVMIntNE, v, LLVMConstInt(int_type(x, 32), 0, false), "");
       LLVMValueRef vi = LLVMBuildZExt(x->bld, b, int_type(x, 32), "");
@@ -3395,30 +3877,22 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_sample_id: {
-      LLVMValueRef v = LLVMBuildTrunc(x->bld,
-                                      emit_csrr(x, LGPU_CSR_SAMPLEID),
-                                      int_type(x, 32), "");
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_SAMPLEID);
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
    case nir_intrinsic_load_instance_id: {
-      LLVMValueRef v = LLVMBuildTrunc(x->bld,
-                                      emit_csrr(x, LGPU_CSR_INSTANCEID),
-                                      int_type(x, 32), "");
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_INSTANCEID);
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
    case nir_intrinsic_load_base_instance: {
-      LLVMValueRef v = LLVMBuildTrunc(x->bld,
-                                      emit_csrr(x, LGPU_CSR_BASEINSTANCE),
-                                      int_type(x, 32), "");
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_BASEINSTANCE);
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
    case nir_intrinsic_load_view_index: {
-      LLVMValueRef v = LLVMBuildTrunc(x->bld,
-                                      emit_csrr(x, LGPU_CSR_VIEWINDEX),
-                                      int_type(x, 32), "");
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_VIEWINDEX);
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
@@ -3442,9 +3916,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       LLVMValueRef val = def_comp_as(x, instr->src[0].ssa, 0, is_float);
       LLVMValueRef sel = def_comp_as(x, instr->src[1].ssa, 0, false);
       if (!val || !sel) { xlate_fail(x, "shuffle operand missing"); break; }
-      LLVMValueRef lane = LLVMBuildTrunc(x->bld,
-                                         emit_csrr(x, LGPU_CSR_LANEID),
-                                         int_type(x, 32), "");
+      LLVMValueRef lane = emit_csrr(x, LGPU_CSR_LANEID);
       LLVMValueRef abs_lane;
       switch (instr->intrinsic) {
       case nir_intrinsic_shuffle: {
@@ -3464,16 +3936,39 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          break;
       }
       LLVMValueRef r;
-      if (is_float) {
+      if (instr->def.bit_size == 64) {
+         /* A 64-bit value shuffles as two 32-bit halves with the
+          * same source lane (shfl is a pure lane select, so the
+          * split is exact); float64 rides the same path on its
+          * bit pattern. */
+         LLVMValueRef bits = def_comp_bits(x, instr->src[0].ssa, 0);
+         if (!bits) { xlate_fail(x, "shuffle operand missing"); break; }
+         LLVMTypeRef i64t = LLVMInt64TypeInContext(x->ctx);
+         LLVMValueRef lo = LLVMBuildTrunc(x->bld, bits,
+                                          int_type(x, 32), "");
+         LLVMValueRef hi = LLVMBuildTrunc(
+            x->bld, LLVMBuildLShr(x->bld, bits,
+                                  LLVMConstInt(i64t, 32, false), ""),
+            int_type(x, 32), "");
+         LLVMValueRef rlo = emit_shfl_idx(x, lo, abs_lane);
+         LLVMValueRef rhi = emit_shfl_idx(x, hi, abs_lane);
+         r = LLVMBuildOr(
+            x->bld, LLVMBuildZExt(x->bld, rlo, i64t, ""),
+            LLVMBuildShl(x->bld, LLVMBuildZExt(x->bld, rhi, i64t, ""),
+                         LLVMConstInt(i64t, 32, false), ""), "");
+         if (is_float)
+            r = LLVMBuildBitCast(x->bld, r,
+                                 LLVMDoubleTypeInContext(x->ctx), "");
+      } else if (is_float) {
          LLVMValueRef bits = LLVMBuildBitCast(x->bld, val,
                                               int_type(x, 32), "");
-         r = emit_shfl_idx(x, bits, abs_lane, true);
+         r = emit_shfl_idx(x, bits, abs_lane);
          r = LLVMBuildBitCast(x->bld, r, f32_type(x), "");
       } else {
-         LLVMValueRef v64 = LLVMBuildZExt(x->bld, val,
-                                          LLVMInt64TypeInContext(x->ctx),
-                                          "");
-         r = emit_shfl_idx(x, v64, abs_lane, false);
+         LLVMValueRef v32 = val;
+         if (LLVMGetIntTypeWidth(LLVMTypeOf(val)) < 32)
+            v32 = LLVMBuildZExt(x->bld, val, int_type(x, 32), "");
+         r = emit_shfl_idx(x, v32, abs_lane);
          r = LLVMBuildTrunc(x->bld, r, int_type(x, instr->def.bit_size),
                             "");
       }
@@ -3948,11 +4443,17 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          break;
       case nir_op_i2f32:
          /* M5: 64-bit sources occur in the BVH build kernels
-          * (emulated-float header fields); SIToFP is width-generic. */
-         r = LLVMBuildSIToFP(x->bld, a, f32_type(x), "");
+          * (emulated-float header fields). On RV32 the IR ops
+          * libcall for 64-bit sources, so those go through the
+          * spelled-out conversion; 32-bit sources keep SIToFP. */
+         r = alu->src[0].src.ssa->bit_size == 64
+                ? emit_i64_to_f32(x, a, true)
+                : LLVMBuildSIToFP(x->bld, a, f32_type(x), "");
          break;
       case nir_op_u2f32:
-         r = LLVMBuildUIToFP(x->bld, a, f32_type(x), "");
+         r = alu->src[0].src.ssa->bit_size == 64
+                ? emit_i64_to_f32(x, a, false)
+                : LLVMBuildUIToFP(x->bld, a, f32_type(x), "");
          break;
       case nir_op_f2i32:
          r = LLVMBuildFPToSI(x->bld, a, int_type(x, 32), "");
@@ -4077,7 +4578,11 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
           * SPIR-V frontend). */
          LLVMTypeRef f64 = LLVMDoubleTypeInContext(x->ctx);
          LLVMValueRef d = LLVMBuildFPExt(x->bld, a, f64, "");
-         LLVMValueRef magic = LLVMConstReal(f64, 6755399441055744.0);
+         /* The magic constant must not reach the fadd/fsub as a
+          * ConstantFP (the RV32 backend would pool it -- see
+          * fp64_unfold_const). */
+         LLVMValueRef magic = fp64_unfold_const(
+            x, LLVMConstReal(f64, 6755399441055744.0));
          LLVMValueRef t = LLVMBuildFSub(
             x->bld, LLVMBuildFAdd(x->bld, d, magic, ""), magic, "");
          LLVMValueRef in_range = LLVMBuildFCmp(
@@ -5188,7 +5693,7 @@ codegen(struct lgpu_xlate *x)
    }
 
    LLVMTargetRef target;
-   if (LLVMGetTargetFromTriple("riscv64-unknown-elf", &target, &err)) {
+   if (LLVMGetTargetFromTriple("riscv32-unknown-elf", &target, &err)) {
       if (lp_lgpu_debug_enabled())
          fprintf(stderr, "lp_lgpu: no RISC-V target: %s\n", err);
       return NULL;
@@ -5227,8 +5732,8 @@ codegen(struct lgpu_xlate *x)
    };
    for (unsigned attempt = 0; attempt < 2 && !prog; attempt++) {
    LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
-      target, "riscv64-unknown-elf", "generic-rv64",
-      "+m,+a,+f,+d,+zfh,-c",
+      target, "riscv32-unknown-elf", "generic-rv32",
+      "+m,+a,+zfinx,+zdinx,+zhinx,+zhinxmin,+zacas,-c",
       attempt_levels[attempt], LLVMRelocStatic, LLVMCodeModelSmall);
    if (!tm)
       return NULL;
@@ -5497,12 +6002,12 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
    x->defs = calloc(LGPU_MAX_DEFS, sizeof(struct lgpu_def));
    x->ctx = LLVMContextCreate();
    x->mod = LLVMModuleCreateWithNameInContext("lgpu_shader", x->ctx);
-   LLVMSetTarget(x->mod, "riscv64-unknown-elf");
+   LLVMSetTarget(x->mod, "riscv32-unknown-elf");
    x->bld = LLVMCreateBuilderInContext(x->ctx);
 
    {
-      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-      LLVMTypeRef param_ty[4] = { i64, i64, i64, i64 };
+      LLVMTypeRef i32 = int_type(x, 32);
+      LLVMTypeRef param_ty[4] = { i32, i32, i32, i32 };
       LLVMTypeRef fn_ty = LLVMFunctionType(
          LLVMVoidTypeInContext(x->ctx), param_ty, 4, false);
       x->func = LLVMAddFunction(x->mod, "lgpu_entry", fn_ty);
