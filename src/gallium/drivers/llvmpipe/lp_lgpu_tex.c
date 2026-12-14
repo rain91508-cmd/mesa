@@ -444,11 +444,31 @@ lp_lgpu_desc_format(enum pipe_format format)
  * x registers, converted by lp_lgpu_f32_from_bits /
  * lp_lgpu_bits_from_f32 below.) */
 
+/* Landing 2 SPR slot accessors: slot s of the bank span starting
+ * at bank b for lane l. Slots are numbered across the two-bank
+ * span (slot table section 0): slots 0..7 are bank b, 8..15 are
+ * bank b+1, so a single absolute index serves both banks. */
+static uint32_t
+lp_lgpu_spr_rd(struct lp_lgpu_warp_state *w, unsigned l,
+               unsigned bank, unsigned slot)
+{
+   return w->spr[l][bank * 8 + slot];
+}
+
+static void
+lp_lgpu_spr_wr(struct lp_lgpu_warp_state *w, unsigned l,
+               unsigned bank, unsigned slot, uint32_t v)
+{
+   w->spr[l][bank * 8 + slot] = v;
+}
+
 /* tex.store: a direct texel write through the level entry the
  * handle names (the translator offsets the handle by the store's
  * constant lod, so the entry IS the target level: its base_va,
- * strides and dims are that level's). The value components sit in
- * x[base+4..base+7] as raw bits; the pack follows the image
+ * strides and dims are that level's). Landing 2: the operands
+ * sit in the SOURCE SPR bank (slot table section 6: axis
+ * coordinates at slots 0..2, the value components anchored at
+ * slots 4..7) as raw bits; the pack follows the image
  * format's class (pure uint / pure sint / float) — the same choice
  * the native image op makes from the shader's src type, which
  * valid shaders keep in agreement with the format. Out-of-range
@@ -456,15 +476,14 @@ lp_lgpu_desc_format(enum pipe_format format)
  * (helper/killed) and exited lanes never write — a store is a
  * side effect, not data flow. The descriptor's base_va is a GPU
  * address; it is translated through the warp's region table to
- * the texel backing before the offset arithmetic. */
+ * the texel backing before the offset arithmetic. A store names
+ * no destination bank and creates no outstanding state. */
 static bool
 lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
                   struct lp_lgpu_warp_state *w,
                   const struct lp_lgpu_tex_op *op)
 {
-   const unsigned base = op->group_base;
-   if (base + 7 > 31)
-      return false;
+   const unsigned bank = op->src_bank;
    const uint32_t part = op->active & ~op->dead & ~op->exited;
    for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
       if (!(part & (1u << l)))
@@ -482,9 +501,9 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
          return false;
       const struct lp_lgpu_img_desc *desc =
          (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h);
-      const int32_t cx = (int32_t)w->x[l][base + 0];
-      const int32_t cy = (int32_t)w->x[l][base + 1];
-      const int32_t cz = (int32_t)w->x[l][base + 2];
+      const int32_t cx = (int32_t)lp_lgpu_spr_rd(w, l, bank, 0);
+      const int32_t cy = (int32_t)lp_lgpu_spr_rd(w, l, bank, 1);
+      const int32_t cz = (int32_t)lp_lgpu_spr_rd(w, l, bank, 2);
       if (cx < 0 || cy < 0 || cz < 0 ||
           (uint32_t)cx >= desc->width || (uint32_t)cy >= desc->height ||
           (uint32_t)cz >= desc->depth)
@@ -510,17 +529,17 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
           * the iatom path does. */
          if (fdesc->channel[0].shift % 8 != 0)
             return false;
-         const uint64_t v = (uint64_t)w->x[l][base + 4] |
-                            ((uint64_t)w->x[l][base + 5] << 32);
+         const uint64_t v = (uint64_t)lp_lgpu_spr_rd(w, l, bank, 4) |
+                            ((uint64_t)lp_lgpu_spr_rd(w, l, bank, 5) << 32);
          memcpy(dst + fdesc->channel[0].shift / 8, &v, sizeof(v));
       } else {
          /* util_format_pack_rgba dispatches on the format's class
           * (pure uint / pure sint / float) and reads the four raw
           * component words in that class — exactly the bits staged
-          * in the x-group. */
+          * in the source bank's data slots 4..7. */
          uint32_t v[4];
          for (unsigned c = 0; c < 4; c++)
-            v[c] = w->x[l][base + 4 + c];
+            v[c] = lp_lgpu_spr_rd(w, l, bank, 4 + c);
          util_format_pack_rgba(format, dst, v, 1);
       }
    }
@@ -770,33 +789,33 @@ lp_lgpu_iatom_rmw64(uint64_t *word, unsigned funct3, unsigned aux,
  * directly on the texel word with __atomic builtins.
  *
  * Addressing and lane discipline mirror tex.store: the handle
- * names the level entry itself (there is no lod operand), the
- * coords are the descriptor axes in x[base..base+2]; for a 32-bit
- * texel the value operand is in x[base+4] and the compare operand
- * in x[base+5], while a 64-bit texel takes the value pair at
- * x[base+4..base+5] and the compare pair at x[base+6..base+7]
- * (low word first); out-of-range lanes drop the RMW and read
- * back 0. The atomic applies to the FIRST component of the
- * texel. The RMW width is the descriptor format's first channel
- * -- 32 or 64 bits (ruling (a), 2026-12-07: width implied by the
- * descriptor's format; the encoding carries no width); the
- * translator gates the operand width to match, so anything else
- * here is a fault, as for a bad handle. Side effects are gated
- * like a store's (dead and exited lanes never write); a dead
- * lane's result is 0 -- data flow continues for dead lanes, but
- * a helper lane's atomic result is unobservable by construction.
- * The old value is written raw to x[base] (and x[base+1] for the
+ * names the level entry itself (there is no lod operand).
+ * Landing 2 (slot table section 8): the source bank carries the
+ * axis coords at slots 0..2; for a 32-bit texel the value
+ * operand is at slot 4 and the compare operand at slot 5, while
+ * a 64-bit texel takes the value pair at slots 4..5 and the
+ * compare pair at slots 6..7 (low word first); out-of-range
+ * lanes drop the RMW and read back 0. The atomic applies to the
+ * FIRST component of the texel. The RMW width is the descriptor
+ * format's first channel -- 32 or 64 bits (ruling (a),
+ * 2026-12-07: width implied by the descriptor's format; the
+ * encoding carries no width); the translator gates the operand
+ * width to match, so anything else here is a fault, as for a bad
+ * handle. Side effects are gated like a store's (dead and
+ * exited lanes never write); a dead lane's result is 0 -- data
+ * flow continues for dead lanes, but a helper lane's atomic
+ * result is unobservable by construction. The old value is
+ * written raw to destination bank slot 0 (and slot 1 for the
  * 64-bit form): the value is not a float and must not round-trip
- * through one. A writer lane whose coords are out of range drops
- * the RMW and reads back 0 in its width's form. */
+ * through one. A writer lane whose coords are out of range
+ * drops the RMW and reads back 0 in its width's form. */
 static bool
 lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
                   struct lp_lgpu_warp_state *w,
                   const struct lp_lgpu_tex_op *op)
 {
-   const unsigned base = op->group_base;
-   if (base + 5 > 31)
-      return false;
+   const unsigned bank = op->src_bank;
+   const unsigned dbank = op->dst_bank;
    switch (op->funct3) {
    case LGPU_IATOM_F3_ADD:
       if (op->aux > LGPU_IATOM_AUX_ADD_DEC_WRAP)
@@ -858,11 +877,9 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
              fdesc->channel[0].shift % 8 != 0)
             return false;
          old_is64 = fdesc->channel[0].size == 64;
-         if (old_is64 && base + 7 > 31)
-            return false;
-         const int32_t cx = (int32_t)w->x[l][base + 0];
-         const int32_t cy = (int32_t)w->x[l][base + 1];
-         const int32_t cz = (int32_t)w->x[l][base + 2];
+         const int32_t cx = (int32_t)lp_lgpu_spr_rd(w, l, bank, 0);
+         const int32_t cy = (int32_t)lp_lgpu_spr_rd(w, l, bank, 1);
+         const int32_t cz = (int32_t)lp_lgpu_spr_rd(w, l, bank, 2);
          if (cx >= 0 && cy >= 0 && cz >= 0 &&
              (uint32_t)cx < desc->width &&
              (uint32_t)cy < desc->height &&
@@ -877,51 +894,87 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
                (size_t)cx * util_format_get_blocksize(format) +
                fdesc->channel[0].shift / 8;
             if (old_is64) {
-               /* 64-bit operands are x pairs, low word first: the
-                * value at base+4/base+5, the comparand at
-                * base+6/base+7. */
+               /* 64-bit operands are SPR slot pairs, low word
+                * first: the value at slots 4/5, the comparand
+                * at slots 6/7. */
                uint64_t old64;
                if (!lp_lgpu_iatom_rmw64(
                       (uint64_t *)(void *)texel,
                       op->funct3, op->aux,
-                      (uint64_t)w->x[l][base + 4] |
-                         ((uint64_t)w->x[l][base + 5] << 32),
-                      (uint64_t)w->x[l][base + 6] |
-                         ((uint64_t)w->x[l][base + 7] << 32),
+                      (uint64_t)lp_lgpu_spr_rd(w, l, bank, 4) |
+                         ((uint64_t)lp_lgpu_spr_rd(w, l, bank, 5) << 32),
+                      (uint64_t)lp_lgpu_spr_rd(w, l, bank, 6) |
+                         ((uint64_t)lp_lgpu_spr_rd(w, l, bank, 7) << 32),
                       &old64))
                   return false;
                old_bits = old64;
             } else {
                old_bits = lp_lgpu_iatom_rmw(
                   (uint32_t *)(void *)texel, op->funct3, op->aux,
-                  w->x[l][base + 4],
-                  w->x[l][base + 5]);
+                  lp_lgpu_spr_rd(w, l, bank, 4),
+                  lp_lgpu_spr_rd(w, l, bank, 5));
             }
          }
       }
-      w->x[l][base] = (uint32_t)old_bits;
+      lp_lgpu_spr_wr(w, l, dbank, 0, (uint32_t)old_bits);
       if (old_is64)
-         w->x[l][base + 1] = (uint32_t)(old_bits >> 32);
+         lp_lgpu_spr_wr(w, l, dbank, 1, (uint32_t)(old_bits >> 32));
    }
    return true;
 }
 
-bool
-lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
-               const struct lp_lgpu_tex_op *op)
+/* One gallivm coord row's bits for one lane, read from the SPR
+ * source bank at the slot-table layout: rows 0..nspatial-1 are
+ * the spatial coordinates (SPR slots of the same numbers), the
+ * array layer sits in SPR slot nspatial and is presented in the
+ * gallivm layer row for the target, row 4 is the shadow
+ * comparator. Every other row is zero. */
+static uint32_t
+lp_lgpu_coord_row_bits(struct lp_lgpu_warp_state *w, unsigned l,
+                       unsigned bank, unsigned row,
+                       unsigned nspatial, bool is_array,
+                       unsigned layer_row, bool shadow,
+                       unsigned cmp_slot)
+{
+   if (row < nspatial)
+      return lp_lgpu_spr_rd(w, l, bank, row);
+   if (row == 4)
+      return shadow ? lp_lgpu_spr_rd(w, l, bank, cmp_slot) : 0;
+   if (is_array && row == layer_row)
+      return lp_lgpu_spr_rd(w, l, bank, nspatial);
+   return 0;
+}
+
+static bool
+lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
+                    const struct lp_lgpu_tex_op *op)
 {
    struct lp_lgpu_tex_ctx *ctx = opaque;
    if (op->group == LGPU_IATOM_FUNCT5)
       return lp_lgpu_tex_iatom(ctx, w, op);
    const unsigned f3 = op->funct3;
    const bool sparse = op->group == LGPU_STEX_FUNCT5;
-   if (!sparse && f3 == LGPU_TEX_F3_STORE)
+   if (!sparse && op->group == LGPU_TEX_FUNCT5 &&
+       f3 == LGPU_TEX_F3_STORE)
       return lp_lgpu_tex_store(ctx, w, op);
    const uint32_t part = op->active & ~op->exited;
    if (!part)
       return true;
 
-   if (!sparse && f3 == LGPU_TEX_F3_SIZE) {
+   if (op->group == LGPU_DQUERY_FUNCT5) {
+      /* Descriptor-query group (Landing 2): the size/levels/
+       * samples query that left the tex group under ruling 7(c).
+       * Register result by construction: rd names the result
+       * register (the packed pair base for size), rs1 the handle
+       * register, rs2 the lod register (size only). No texels,
+       * no SPR banks. The packed size result is the 64-bit value
+       * the retired tex SIZE form produced (width | height<<16 |
+       * depth<<32 | levels<<48), landed as the x pair at rd
+       * (low word) and rd+1 (high word) under the RV32 pair
+       * rule; the translator stages rd = x30, so the pair is
+       * x30/x31. aux must be 0. */
+      if (op->aux != 0)
+         return false;
       for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
          if (!(part & (1u << l)))
             continue;
@@ -931,14 +984,9 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
             return false;
          const struct lp_lgpu_img_desc *desc =
             (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h);
-         if (op->aux == LGPU_TEX_AUX_LEVELS) {
+         if (f3 == LGPU_DQUERY_F3_LEVELS) {
             w->x[l][op->rd] = desc->levels;
-         } else if (op->aux == LGPU_TEX_AUX_SIZE) {
-            /* The packed size result is a 64-bit value (width |
-             * height<<16 | depth<<32 | levels<<48); under the
-             * RV32 pair rule it lands in the x pair at rd (low
-             * word) and rd+1 (high word). The translator stages
-             * rd = x30, so the pair is x30/x31. */
+         } else if (f3 == LGPU_DQUERY_F3_SIZE) {
             if (op->rd + 1 > 31)
                return false;
             const uint64_t level = w->x[l][op->rs2];
@@ -956,7 +1004,7 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
             }
             w->x[l][op->rd] = (uint32_t)result;
             w->x[l][op->rd + 1] = (uint32_t)(result >> 32);
-         } else if (op->aux == LGPU_TEX_AUX_SAMPLES) {
+         } else if (f3 == LGPU_DQUERY_F3_SAMPLES) {
             const uint32_t img_entry =
                (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);
             if (img_entry >= ctx->nr_img_entries)
@@ -968,21 +1016,29 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       }
       return true;
    }
+   if (op->group != LGPU_TEX_FUNCT5 && !sparse)
+      return false;
 
    /* Sample-class ops (sample / sample.lod / sample.bias / gather /
     * fetch) and tex.load, which rides the fetch path: a storage
     * image load is a texel fetch at an explicit lod against the
-    * level-0 entry, the lod staged in x[base+4] exactly as for
-    * tex.fetch. In-place x-group at op->group_base. */
-   const unsigned base = op->group_base;
-   if (base + 3 > 31)
-      return false;
+    * level-0 entry. Landing 2: operands are read from the SOURCE
+    * SPR bank and results written to the DESTINATION SPR bank,
+    * at the slot-table positions (docs/LGPU_SPR_Slot_Table.md):
+    * spatial coords first, then the array layer, then the
+    * lod/bias or level/sample-index scalar, then the shadow
+    * comparator, then the texel offsets -- packed by presence in
+    * that canonical order. The per-group slot positions are
+    * computed in the group key resolution below from the form
+    * and the group's descriptor target. Results land at
+    * destination slots 0..3; stex forms also write the residency
+    * code at destination slot 4. */
+   const unsigned bank = op->src_bank;
+   const unsigned dbank = op->dst_bank;
    const bool is_fetch = f3 == LGPU_TEX_F3_FETCH ||
                          f3 == LGPU_TEX_F3_LOAD;
    const bool has_lod = f3 == LGPU_TEX_F3_SAMPLE_LOD ||
                         f3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch;
-   if ((has_lod || sparse) && base + 4 > 31)
-      return false;
    if (lp_lgpu_tex_vector_length() != 8)
       return false;
 
@@ -1035,8 +1091,12 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       bool ms;           /* group's texture is multisample */
       bool use_offsets;  /* some lane staged a nonzero texel offset */
       bool fill_resident; /* stex on an entry with no residency bitmap */
-      unsigned cmp_slot; /* x-slot of the shadow comparator */
-      unsigned off_slot; /* x-slot of offset component 0 */
+      unsigned nspatial; /* spatial coordinate count (descriptor target) */
+      bool is_array;     /* target carries an array layer */
+      unsigned layer_row; /* gallivm coord row carrying the layer */
+      unsigned lod_slot; /* SPR slot of the lod/level/sample scalar */
+      unsigned cmp_slot; /* SPR slot of the shadow comparator */
+      unsigned off_slot; /* SPR slot of offset component 0 */
    } groups[LP_LGPU_WARP_WIDTH];
    unsigned nr_groups = 0;
    for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
@@ -1055,7 +1115,10 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          return false;
       uint32_t samp_entry = 0;
       if (!is_fetch) {
-         const uint64_t samp_h = w->x[l][op->rs2];
+         /* The sampler handle rides the fixed staging register
+          * t2 (x7) by convention (Landing 2): the rs2 field of
+          * the tex word is the source SPR bank now. */
+         const uint64_t samp_h = w->x[l][7];
          if (samp_h % LGPU_SAMP_DESC_SIZE != 0 ||
              samp_h + LGPU_SAMP_DESC_SIZE > w->tex_samp_table_bytes)
             return false;
@@ -1077,14 +1140,15 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
       groups[g].lanes |= 1u << l;
    }
 
-   /* Per-group key resolution. The translator stages the shadow
-    * comparator and the texel offsets in the f-group extension slots
-    * (see emit_tex): the comparator at base+4 when the op carries no
-    * lod/bias operand (the lod slot is then free) and at base+5 when
-    * it does; the offsets start right after it. Shadow-ness is a
-    * property of the group's sampler (compare mode on), the same
-    * agreement the native path relies on between the NIR is_shadow
-    * flag and the sampler state. The service function is fetched for
+   /* Per-group key resolution. Slot positions follow the slot
+    * table's packed canonical order, computed from the form and
+    * the group's descriptor target: spatial coordinates (count
+    * by target), the array layer, the lod/bias or level/sample
+    * scalar (has_lod forms), the shadow comparator, then the
+    * texel offsets. Shadow-ness is a property of the group's
+    * sampler (compare mode on), the same agreement the native
+    * path relies on between the NIR is_shadow flag and the
+    * sampler state. The service function is fetched for
     * unit 0 and invoked with a local lp_jit_resources whose
     * textures[0]/samplers[0] carry this group's bindless state -- the
     * classic-path wrapper indexes the resources by its compile-time
@@ -1130,20 +1194,74 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          /* MS texture: llvmpipe encodes nr_samples in the dynamic
           * state's last_level (a level-zero-only view whose
           * last_level is not 0 can only be that encoding); fetch
-          * per-sample, the index staged in x[base+3]. */
+          * per-sample, the index staged in the level/sample slot
+          * (slot table section 4: one slot serves both roles,
+          * the descriptor decides which). */
          groups[g].ms = true;
          gkey |= LP_SAMPLER_FETCH_MS;
       }
-      const unsigned ext = (has_lod && groups[g].shadow) ? 1 : 0;
-      groups[g].cmp_slot = base + 4 + ext;
-      groups[g].off_slot = base + 5 + ext;
+      /* Slot positions from the entry's shader-visible target
+       * (slot table section 0; published by the table build from
+       * the translator's NIR dimensionality record -- the
+       * llvmpipe view target flattens array views and cannot be
+       * trusted to carry the layout): the coordinate block is
+       * the spatial coords
+       * plus the array layer when the target has one; the
+       * lod/level/sample scalar, the comparator and the offsets
+       * follow in canonical order. The gallivm layer row is the
+       * row the native path reads the layer from: 2 for 1D and
+       * 2D arrays, 3 for cube arrays. */
+      switch (ctx->img_entry_shader_target[groups[g].img_entry]) {
+      case PIPE_TEXTURE_1D:
+         groups[g].nspatial = 1; groups[g].is_array = false;
+         groups[g].layer_row = 2;
+         break;
+      case PIPE_TEXTURE_1D_ARRAY:
+         groups[g].nspatial = 1; groups[g].is_array = true;
+         groups[g].layer_row = 2;
+         break;
+      case PIPE_TEXTURE_2D:
+      case PIPE_TEXTURE_RECT:
+         /* Multisample textures carry these same targets in
+          * this gallium version; the ms flag comes from the
+          * dynamic-state heuristic above, not the target. */
+         groups[g].nspatial = 2; groups[g].is_array = false;
+         groups[g].layer_row = 2;
+         break;
+      case PIPE_TEXTURE_2D_ARRAY:
+         groups[g].nspatial = 2; groups[g].is_array = true;
+         groups[g].layer_row = 2;
+         break;
+      case PIPE_TEXTURE_3D:
+      case PIPE_TEXTURE_CUBE:
+         groups[g].nspatial = 3; groups[g].is_array = false;
+         groups[g].layer_row = 3;
+         break;
+      case PIPE_TEXTURE_CUBE_ARRAY:
+         groups[g].nspatial = 3; groups[g].is_array = true;
+         groups[g].layer_row = 3;
+         break;
+      case PIPE_BUFFER:
+         groups[g].nspatial = 1; groups[g].is_array = false;
+         groups[g].layer_row = 2;
+         break;
+      default:
+         return false;
+      }
+      const unsigned ncoord =
+         groups[g].nspatial + (groups[g].is_array ? 1 : 0);
+      groups[g].lod_slot = ncoord;
+      groups[g].cmp_slot = ncoord + (has_lod ? 1 : 0);
+      groups[g].off_slot =
+         groups[g].cmp_slot + (groups[g].shadow ? 1 : 0);
       groups[g].use_offsets = false;
       for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH && !groups[g].use_offsets;
            l++) {
          if (!(groups[g].lanes & (1u << l)))
             continue;
          for (unsigned c = 0; c < 3; c++)
-            if ((int32_t)w->x[l][groups[g].off_slot + c] != 0) {
+            if ((int32_t)lp_lgpu_spr_rd(w, l, bank,
+                                        groups[g].off_slot + c) != 0) {
                groups[g].use_offsets = true;
                break;
             }
@@ -1186,37 +1304,48 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
          _Alignas(32) float out[5][8];
          for (unsigned c = 0; c < 5; c++)
             for (unsigned i = 0; i < 8; i++) {
-               const uint32_t bits = c < 4
-                  ? w->x[first][base + c]
-                  : groups[g].shadow
-                       ? w->x[first][groups[g].cmp_slot]
-                       : 0;
+               const uint32_t bits = lp_lgpu_coord_row_bits(
+                  w, first, bank, c, groups[g].nspatial,
+                  groups[g].is_array, groups[g].layer_row,
+                  groups[g].shadow, groups[g].cmp_slot);
                memcpy(&coords[c][i], &bits, 4);
             }
          for (unsigned i = 0; i < 8; i++) {
-            lod[i] = lp_lgpu_f32_from_bits(w->x[first][base + 4]);
-            ms_index[i] = (int32_t)w->x[first][base + 3];
+            lod[i] = groups[g].ms || !has_lod
+               ? 0.0f
+               : lp_lgpu_f32_from_bits(
+                    lp_lgpu_spr_rd(w, first, bank, groups[g].lod_slot));
+            ms_index[i] = groups[g].ms
+               ? (int32_t)lp_lgpu_spr_rd(w, first, bank,
+                                         groups[g].lod_slot)
+               : 0;
             for (unsigned c = 0; c < 3; c++)
                offsets[c][i] =
-                  (int32_t)w->x[first][groups[g].off_slot + c];
+                  (int32_t)lp_lgpu_spr_rd(w, first, bank,
+                                          groups[g].off_slot + c);
          }
          for (unsigned i = 0; i < 8; i++) {
             if (!(block_lanes & (1u << i)))
                continue;
             const unsigned l = block * 8 + i;
             for (unsigned c = 0; c < 5; c++) {
-               const uint32_t bits = c < 4
-                  ? w->x[l][base + c]
-                  : groups[g].shadow
-                       ? w->x[l][groups[g].cmp_slot]
-                       : 0;
+               const uint32_t bits = lp_lgpu_coord_row_bits(
+                  w, l, bank, c, groups[g].nspatial,
+                  groups[g].is_array, groups[g].layer_row,
+                  groups[g].shadow, groups[g].cmp_slot);
                memcpy(&coords[c][i], &bits, 4);
             }
-            lod[i] = lp_lgpu_f32_from_bits(w->x[l][base + 4]);
-            ms_index[i] = (int32_t)w->x[l][base + 3];
+            lod[i] = groups[g].ms || !has_lod
+               ? 0.0f
+               : lp_lgpu_f32_from_bits(
+                    lp_lgpu_spr_rd(w, l, bank, groups[g].lod_slot));
+            ms_index[i] = groups[g].ms
+               ? (int32_t)lp_lgpu_spr_rd(w, l, bank, groups[g].lod_slot)
+               : 0;
             for (unsigned c = 0; c < 3; c++)
                offsets[c][i] =
-                  (int32_t)w->x[l][groups[g].off_slot + c];
+                  (int32_t)lp_lgpu_spr_rd(w, l, bank,
+                                          groups[g].off_slot + c);
          }
          groups[g].fn(&groups[g].local_res, &coords[0][0], lod,
                       groups[g].use_offsets ? &offsets[0][0] : NULL,
@@ -1226,30 +1355,56 @@ lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                continue;
             const unsigned l = block * 8 + i;
             for (unsigned c = 0; c < 4; c++)
-               w->x[l][base + c] = lp_lgpu_bits_from_f32(out[c][i]);
+               lp_lgpu_spr_wr(w, l, dbank, c,
+                              lp_lgpu_bits_from_f32(out[c][i]));
             if (sparse) {
-               /* The residency code lands at x[base+4], after
-                * the op's inputs (the lod/bias/level scalar, or
-                * the shadow comparator staged in that slot) have
-                * been consumed above. Row 4 of the out buffer
-                * holds the code as i32 bits; box_f32 moves the
-                * bits unchanged. When the group's entry has no
-                * residency bitmap the service function was fetched
-                * without LP_SAMPLER_RESIDENCY and never wrote
-                * row 4: the code is the resident constant 1. */
+               /* The residency code lands at destination slot
+                * 4 (slot table section 5). Row 4 of the out
+                * buffer holds the code as i32 bits, moved
+                * unchanged. When the group's entry has no
+                * residency bitmap the service function was
+                * fetched without LP_SAMPLER_RESIDENCY and never
+                * wrote row 4: the code is the resident
+                * constant 1. */
                if (groups[g].fill_resident) {
-                  const uint32_t one = 1;
-                  float bits;
-                  memcpy(&bits, &one, 4);
-                  w->x[l][base + 4] = lp_lgpu_bits_from_f32(bits);
+                  lp_lgpu_spr_wr(w, l, dbank, 4, 1);
                } else {
-                  w->x[l][base + 4] = lp_lgpu_bits_from_f32(out[4][i]);
+                  lp_lgpu_spr_wr(w, l, dbank, 4,
+                                 lp_lgpu_bits_from_f32(out[4][i]));
                }
             }
          }
       }
    }
    return true;
+}
+
+bool
+lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
+               const struct lp_lgpu_tex_op *op)
+{
+   /* Outstanding-operation bookkeeping (design section 1.4):
+    * the destination bank is busy for the duration of the op --
+    * a tex launch whose destination bank is busy waits at
+    * launch, and the sync transfer form waits on the bank.
+    * Execution here is synchronous (the op completes before the
+    * callback returns), so the bit is always clear again at the
+    * next instruction boundary; it exists so the state model is
+    * the architectural one, and so a sync form's wait is the
+    * "operation completed" outcome by construction. tex.store
+    * names no destination and creates no outstanding state;
+    * dquery touches no banks. */
+   const bool has_dst =
+      (op->group == LGPU_TEX_FUNCT5 &&
+       op->funct3 != LGPU_TEX_F3_STORE) ||
+      op->group == LGPU_STEX_FUNCT5 ||
+      op->group == LGPU_IATOM_FUNCT5;
+   if (has_dst)
+      w->spr_busy |= 1u << op->dst_bank;
+   const bool ok = lp_lgpu_tex_op_impl(opaque, w, op);
+   if (has_dst)
+      w->spr_busy &= ~(1u << op->dst_bank);
+   return ok;
 }
 
 /* Resolve prog's tex slots against one launch's resources and
@@ -1368,9 +1523,12 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             d->height = ji->height ? ji->height : 1;
             d->depth = ji->depth ? ji->depth : 1;
             d->format = lp_lgpu_desc_format(st->format);
-            d->target = (uint8_t)st->target;
+            d->target = slot->shader_target
+               ? slot->shader_target : (uint8_t)st->target;
             d->tiling = 0;
             d->levels = 1;
+            ctx->img_entry_shader_target[ctx->nr_img_entries] =
+               d->target;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_samples[ctx->nr_img_entries] =
                ji->num_samples;
@@ -1410,6 +1568,12 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             continue;
          const unsigned levels = last - first + 1;
          const enum pipe_texture_target target = st->target;
+         /* The published target is the shader-visible one when
+          * the program recorded it (see lp_lgpu_tex_slot):
+          * the (form, descriptor) slot layout follows the
+          * dimensionality the shader addresses. */
+         const uint8_t entry_target = slot->shader_target
+            ? slot->shader_target : (uint8_t)target;
          const unsigned img_entry_of = ctx->nr_img_entries;
          if (st->level_zero_only && jt->last_level >= 2) {
             /* MS texture: llvmpipe encodes nr_samples in the dynamic
@@ -1431,9 +1595,11 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             d->height = jt->height ? jt->height : 1;
             d->depth = jt->depth;
             d->format = lp_lgpu_desc_format(st->format);
-            d->target = (uint8_t)target;
+            d->target = entry_target;
             d->tiling = 0;
             d->levels = 1;
+            ctx->img_entry_shader_target[ctx->nr_img_entries] =
+               entry_target;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_samples[ctx->nr_img_entries] =
                (uint32_t)jt->last_level;
@@ -1468,9 +1634,11 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                           ? (jt->depth >> l ? jt->depth >> l : 1)
                           : jt->depth;
             d->format = lp_lgpu_desc_format(st->format);
-            d->target = (uint8_t)target;
+            d->target = entry_target;
             d->tiling = 0;
             d->levels = (uint8_t)levels;
+            ctx->img_entry_shader_target[ctx->nr_img_entries] =
+               entry_target;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_samples[ctx->nr_img_entries] = 1;
             ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;

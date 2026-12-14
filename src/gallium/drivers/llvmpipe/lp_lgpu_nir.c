@@ -530,135 +530,264 @@ emit_endpgm(struct lgpu_xlate *x)
    LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
 }
 
-/* Tex (S3): stage the group in the pinned in-place x-group
- * x24..x31 (s8..s11, t3..t6): coords in x24..x27, lod/bias in
- * x28 (t3), the extension slots in x29..x31 (t4..t6) -- the op's
- * texel offsets (and, for shadow ops with a lod/bias operand, the
- * depth comparator at x29 -- see xlate_tex for the slot assignment
- * the interpreter callback mirrors). The extension slots are
- * staged unconditionally (zeros when the op has neither) so the
- * callback can read them without a presence flag in the tex word.
- * The image/sampler handles ride OUTSIDE the group in t1/t2
- * (x6/x7): the group's slots 5/6 are staged data now. The texel
- * result comes back in x24..x27 (and, for the stex forms, the
- * residency code in x28). The group registers are declared as
- * clobbers so the allocator keeps live values out of them. */
-static void
-emit_tex_group(struct lgpu_xlate *x, uint32_t word,
-               LLVMValueRef coord_bits[4], LLVMValueRef lod_bits,
-               LLVMValueRef extra_bits[3], LLVMValueRef img_handle,
-               LLVMValueRef samp_handle, LLVMValueRef out_bits[4],
-               LLVMValueRef *residency_bits)
+/* Tex (S3), Landing 2 bank operand model
+ * (docs/LGPU_SPR_RV32_Design.md section 2, docs/LGPU_SPR_Slot_
+ * Table.md): operands are staged into SPR banks with spr.st
+ * transfers and results read back with spr.ld.sync, through the
+ * transfer window x24..x31 (s8..s11, t3..t6) -- the window
+ * registers are staging only now, declared as clobbers so the
+ * allocator keeps live values out of them. The bank assignment
+ * is the translator's convention: source bank 0 (and bank 1
+ * when the slot layout crosses slot 7, flagged in the tex
+ * word's aux source-second-bank bit), destination bank 2. The
+ * image handle rides in t1 (x6, named by the word's rs1 field);
+ * the sampler handle rides in t2 (x7) by the fixed staging
+ * convention the executors mirror. Slot layouts are the slot
+ * table's, built by the callers. */
+#define LGPU_SPR_SRC_BANK 0
+#define LGPU_SPR_DST_BANK 2
+
+static const char *const lgpu_spr_window[8] = {
+   "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"
+};
+
+/* One spr transfer word: funct7 = (aux<<5)|LGPU_SPRX_FUNCT5,
+ * rs2 field = mask[4:0], rs1 field = bank, funct3 position =
+ * mask[7:5], rd field = GPR base. */
+static uint32_t
+sprx_word(unsigned aux, unsigned bank, unsigned base, unsigned mask)
 {
-   const unsigned nout = residency_bits ? 5 : 4;
-   char asm_text[768];
-   int n = snprintf(asm_text, sizeof(asm_text),
-                    "mv s8, $%u\n\tmv s9, $%u\n\tmv s10, $%u\n\t"
-                    "mv s11, $%u\n\tmv t3, $%u\n\tmv t4, $%u\n\t"
-                    "mv t5, $%u\n\tmv t6, $%u\n\tmv t1, $%u\n\t"
-                    "mv t2, $%u\n\t.word 0x%08x\n\t"
-                    "mv $0, s8\n\tmv $1, s9\n\tmv $2, s10\n\t"
-                    "mv $3, s11%s",
-                    nout + 0, nout + 1, nout + 2, nout + 3, nout + 4,
-                    nout + 5, nout + 6, nout + 7, nout + 8, nout + 9,
-                    word, residency_bits ? "\n\tmv $4, t3" : "");
-   if (n < 0 || (size_t)n >= sizeof(asm_text)) {
-      xlate_fail(x, "tex asm overflow");
-      return;
+   return ((((aux << 5) | LGPU_SPRX_FUNCT5) & 0x7F) << 25) |
+          ((mask & 0x1F) << 20) | (bank << 15) |
+          (((mask >> 5) & 0x7) << 12) | (base << 7) |
+          LGPU_OP_CUSTOM1;
+}
+
+/* Stage slots[0..nslots) into the source bank span starting at
+ * LGPU_SPR_SRC_BANK, emit the tex-class word, and read back
+ * nout destination slots from LGPU_SPR_DST_BANK (nout = 0 for
+ * tex.store: no readback, and the word's rd field is 0 there --
+ * the caller builds the word). outs[] receives the readback
+ * values (slots 0..nout-1; slot 4, when requested, is the stex
+ * residency code). The asm inputs are the slot values followed
+ * by the image and sampler handles. */
+static void
+emit_tex_bank(struct lgpu_xlate *x, uint32_t word,
+              LLVMValueRef slots[16], unsigned nslots,
+              LLVMValueRef img_handle, LLVMValueRef samp_handle,
+              LLVMValueRef outs[5], unsigned nout)
+{
+   char asm_text[4096];
+   int n = 0;
+   /* Stage: per 8-slot chunk, move the chunk's values into the
+    * window and issue two spr.st transfers (slots 0..3 of the
+    * chunk from window base x24, slots 4..7 from x28), each
+    * masked to the slots the chunk actually carries. */
+   for (unsigned chunk = 0; chunk * 8 < nslots; chunk++) {
+      const unsigned cbase = chunk * 8;
+      const unsigned cn = nslots - cbase < 8 ? nslots - cbase : 8;
+      for (unsigned j = 0; j < cn; j++) {
+         const int m = snprintf(asm_text + n, sizeof(asm_text) - n,
+                                "mv %s, $%u\n\t",
+                                lgpu_spr_window[j], nout + cbase + j);
+         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
+            xlate_fail(x, "tex asm overflow");
+            return;
+         }
+         n += m;
+      }
+      for (unsigned half = 0; half < 2; half++) {
+         unsigned mask = 0;
+         for (unsigned j = half * 4; j < cn && j < half * 4 + 4; j++)
+            mask |= 1u << (cbase % 8 + j);
+         if (!mask)
+            continue;
+         const uint32_t tw = sprx_word(LGPU_SPRX_AUX_ST,
+                                       LGPU_SPR_SRC_BANK + chunk,
+                                       24 + half * 4, mask);
+         const int m = snprintf(asm_text + n, sizeof(asm_text) - n,
+                                ".word 0x%08x\n\t", tw);
+         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
+            xlate_fail(x, "tex asm overflow");
+            return;
+         }
+         n += m;
+      }
+   }
+   {
+      const int m = snprintf(asm_text + n, sizeof(asm_text) - n,
+                             "mv t1, $%u\n\tmv t2, $%u\n\t"
+                             ".word 0x%08x",
+                             nout + nslots, nout + nslots + 1, word);
+      if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
+         xlate_fail(x, "tex asm overflow");
+         return;
+      }
+      n += m;
+   }
+   /* Readback: spr.ld.sync (the ordered read path for a bank
+    * with an outstanding tex op) into the window, then out. */
+   if (nout) {
+      unsigned mask = 0;
+      for (unsigned j = 0; j < nout && j < 4; j++)
+         mask |= 1u << j;
+      const uint32_t tw = sprx_word(LGPU_SPRX_AUX_LD_SYNC,
+                                    LGPU_SPR_DST_BANK, 24, mask);
+      int m = snprintf(asm_text + n, sizeof(asm_text) - n,
+                       "\n\t.word 0x%08x", tw);
+      if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
+         xlate_fail(x, "tex asm overflow");
+         return;
+      }
+      n += m;
+      if (nout > 4) {
+         const uint32_t tw2 = sprx_word(LGPU_SPRX_AUX_LD_SYNC,
+                                        LGPU_SPR_DST_BANK, 28, 0x10);
+         m = snprintf(asm_text + n, sizeof(asm_text) - n,
+                      "\n\t.word 0x%08x", tw2);
+         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
+            xlate_fail(x, "tex asm overflow");
+            return;
+         }
+         n += m;
+      }
+      for (unsigned j = 0; j < nout; j++) {
+         m = snprintf(asm_text + n, sizeof(asm_text) - n,
+                      "\n\tmv $%u, %s", j,
+                      lgpu_spr_window[j < 4 ? j : 4]);
+         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
+            xlate_fail(x, "tex asm overflow");
+            return;
+         }
+         n += m;
+      }
    }
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef out_elem[5] = { i32, i32, i32, i32, i32 };
-   LLVMTypeRef ret_ty =
-      LLVMStructTypeInContext(x->ctx, out_elem, nout, false);
-   LLVMTypeRef param_ty[10];
-   for (unsigned i = 0; i < 10; i++)
+   LLVMTypeRef ret_ty = nout
+      ? LLVMStructTypeInContext(x->ctx, out_elem, nout, false)
+      : LLVMVoidTypeInContext(x->ctx);
+   LLVMTypeRef param_ty[18];
+   for (unsigned i = 0; i < nslots + 2; i++)
       param_ty[i] = i32;
-   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
-   char constraints[256];
-   snprintf(constraints, sizeof(constraints),
-            "=r,=r,=r,=r%s,r,r,r,r,r,r,r,r,r,r,"
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(ret_ty, param_ty, nslots + 2, false);
+   char constraints[512];
+   int cn2 = 0;
+   for (unsigned j = 0; j < nout; j++) {
+      const int m = snprintf(constraints + cn2,
+                             sizeof(constraints) - cn2, "=r,");
+      if (m < 0 || (size_t)m >= sizeof(constraints) - cn2) {
+         xlate_fail(x, "tex asm overflow");
+         return;
+      }
+      cn2 += m;
+   }
+   for (unsigned i = 0; i < nslots + 2; i++) {
+      const int m = snprintf(constraints + cn2,
+                             sizeof(constraints) - cn2, "r,");
+      if (m < 0 || (size_t)m >= sizeof(constraints) - cn2) {
+         xlate_fail(x, "tex asm overflow");
+         return;
+      }
+      cn2 += m;
+   }
+   snprintf(constraints + cn2, sizeof(constraints) - cn2,
             "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
-            "~{x6},~{x7},~{memory}",
-            residency_bits ? ",=r" : "");
+            "~{x6},~{x7},~{memory}");
    LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
                                            strlen(asm_text), constraints,
                                            strlen(constraints), true, false,
                                            LLVMInlineAsmDialectATT, false);
-   LLVMValueRef args[10];
-   for (unsigned i = 0; i < 4; i++)
-      args[i] = coord_bits[i];
-   args[4] = lod_bits;
-   for (unsigned i = 0; i < 3; i++)
-      args[5 + i] = extra_bits[i];
-   args[8] = img_handle;
-   args[9] = samp_handle;
-   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
-   for (unsigned i = 0; i < 4; i++)
-      out_bits[i] = LLVMBuildExtractValue(x->bld, call, i, "");
-   if (residency_bits)
-      *residency_bits = LLVMBuildExtractValue(x->bld, call, 4, "");
+   LLVMValueRef args[18];
+   for (unsigned i = 0; i < nslots; i++)
+      args[i] = slots[i];
+   args[nslots] = img_handle;
+   args[nslots + 1] = samp_handle;
+   LLVMValueRef call =
+      LLVMBuildCall2(x->bld, asm_ty, asm_val, args, nslots + 2, "");
+   for (unsigned j = 0; j < nout; j++)
+      outs[j] = LLVMBuildExtractValue(x->bld, call, j, "");
+}
+
+/* The tex word for the bank model: funct7 = (aux<<5)|tag with
+ * aux carrying the source-second-bank flag when the layout
+ * crosses slot 7 (never for gather, whose aux is the component
+ * and whose implemented layouts fit one bank); rs1 = t1 (x6),
+ * rs2 field = source bank, rd field = destination bank. */
+static uint32_t
+tex_bank_word(unsigned tag, unsigned funct3, unsigned aux,
+              unsigned nslots, bool is_gather)
+{
+   unsigned f7aux = aux;
+   if (!is_gather && nslots > 8)
+      f7aux |= LGPU_TEX_AUX_SRC2;
+   return ((((f7aux << 5) | tag) & 0x7F) << 25) |
+          (LGPU_SPR_SRC_BANK << 20) | (6 << 15) |
+          ((funct3 & 0x7) << 12) | (LGPU_SPR_DST_BANK << 7) |
+          LGPU_OP_CUSTOM1;
 }
 
 static void
 emit_tex(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
-         LLVMValueRef coord_bits[4], LLVMValueRef lod_bits,
-         LLVMValueRef extra_bits[3],
+         LLVMValueRef slots[16], unsigned nslots,
          LLVMValueRef img_handle, LLVMValueRef samp_handle,
          LLVMValueRef out_bits[4])
 {
-   const uint32_t word =
-      ((((aux << 5) | LGPU_TEX_FUNCT5) & 0x7F) << 25) |
-      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
-      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = x24 */ |
-      LGPU_OP_CUSTOM1;
-   emit_tex_group(x, word, coord_bits, lod_bits, extra_bits,
-                  img_handle, samp_handle, out_bits, NULL);
+   const uint32_t word = tex_bank_word(LGPU_TEX_FUNCT5, funct3, aux,
+                                       nslots,
+                                       funct3 == LGPU_TEX_F3_GATHER);
+   LLVMValueRef outs[5];
+   emit_tex_bank(x, word, slots, nslots, img_handle, samp_handle,
+                 outs, 4);
+   for (unsigned i = 0; i < 4; i++)
+      out_bits[i] = outs[i];
 }
 
 /* Sparse tex (stex group, pinned 2026-12-07): exactly emit_tex's
- * staging, but the word carries the LGPU_STEX_FUNCT5 group tag and
- * the residency code is read back out of x28 (t3) -- x[base+4],
- * the slot that carried the lod/bias/comparator input -- into a
- * fifth result. funct3/aux values are the tex-mirrored ones the
- * caller selected (the two groups' funct3 spaces agree on the
- * forms that have sparse variants). */
+ * staging, but the word carries the LGPU_STEX_FUNCT5 group tag
+ * and the residency code is read back from destination slot 4
+ * into a fifth result. funct3/aux values are the tex-mirrored
+ * ones the caller selected (the two groups' funct3 spaces agree
+ * on the forms that have sparse variants). */
 static void
 emit_tex_sparse(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
-                LLVMValueRef coord_bits[4], LLVMValueRef lod_bits,
-                LLVMValueRef extra_bits[3],
+                LLVMValueRef slots[16], unsigned nslots,
                 LLVMValueRef img_handle, LLVMValueRef samp_handle,
                 LLVMValueRef out_bits[4], LLVMValueRef *residency_bits)
 {
-   const uint32_t word =
-      ((((aux << 5) | LGPU_STEX_FUNCT5) & 0x7F) << 25) |
-      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
-      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = x24 */ |
-      LGPU_OP_CUSTOM1;
-   emit_tex_group(x, word, coord_bits, lod_bits, extra_bits,
-                  img_handle, samp_handle, out_bits, residency_bits);
+   const uint32_t word = tex_bank_word(LGPU_STEX_FUNCT5, funct3, aux,
+                                       nslots,
+                                       funct3 == LGPU_STEX_F3_GATHER);
+   LLVMValueRef outs[5];
+   emit_tex_bank(x, word, slots, nslots, img_handle, samp_handle,
+                 outs, 5);
+   for (unsigned i = 0; i < 4; i++)
+      out_bits[i] = outs[i];
+   *residency_bits = outs[4];
 }
 
 static LLVMValueRef param_handle(struct lgpu_xlate *x, unsigned qword);
 
-/* Tex size/levels (S3): the x-register-result form of the tex
- * group (pinned: tex.size / tex.levels, funct3 =
- * LGPU_TEX_F3_SIZE). Stage the image handle in t1 (x6) and the
- * integer lod in t3 (x28), emit the word with rd = t5 (x30), and
- * move the result pair out: for tex.size the packed result
- * (width | height<<16 in the low word, depth | levels<<16 in the
- * high word), for tex.levels / tex.samples the single count in
- * the low word. The interpreter's SIZE arm writes the pair at
+/* Descriptor query (Landing 2): the dquery group (tag 0x08)
+ * that replaced the tex group's SIZE form under ruling 7(c).
+ * Stage the image handle in t1 (x6) and the integer lod in t3
+ * (x28), emit the word with rd = t5 (x30), and move the result
+ * pair out: for dquery.size the packed result (width |
+ * height<<16 in the low word, depth | levels<<16 in the high
+ * word), for dquery.levels / dquery.samples the single count in
+ * the low word. The interpreter's dquery arm writes the pair at
  * rd/rd+1 (the translator stages rd = x30, so the pair is
  * x30/x31). Returns the {low, high} struct value. */
 static LLVMValueRef
-emit_tex_size(struct lgpu_xlate *x, unsigned aux, LLVMValueRef lod_val,
-              LLVMValueRef img_handle)
+emit_dquery(struct lgpu_xlate *x, unsigned funct3, LLVMValueRef lod_val,
+            LLVMValueRef img_handle)
 {
    const uint32_t word =
-      ((((aux << 5) | LGPU_TEX_FUNCT5) & 0x7F) << 25) |
+      (((0 << 5) | LGPU_DQUERY_FUNCT5) << 25) |
       (28 << 20) /* rs2 = t3 (x28): the lod register */ |
       (6 << 15) /* rs1 = t1 (x6) */ |
-      ((LGPU_TEX_F3_SIZE & 0x7) << 12) |
+      ((funct3 & 0x7) << 12) |
       (30 << 7) /* rd = t5 (x30); the result pair is x30/x31 */ |
       LGPU_OP_CUSTOM1;
    char asm_text[256];
@@ -680,7 +809,7 @@ emit_tex_size(struct lgpu_xlate *x, unsigned aux, LLVMValueRef lod_val,
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
 }
 
-/* One 16-bit field of the packed tex.size result pair. */
+/* One 16-bit field of the packed dquery.size result pair. */
 static LLVMValueRef
 tex_size_comp(struct lgpu_xlate *x, LLVMValueRef packed, unsigned c)
 {
@@ -1357,11 +1486,41 @@ handle_base_w(struct lgpu_xlate *x)
 }
 
 /* nir_texop_txs / nir_texop_query_levels / nir_texop_texture_samples
- * -> tex.size / tex.levels / tex.samples.
+ * -> dquery.size / dquery.levels / dquery.samples.
  * The packed result's depth field is the descriptor's depth: for
  * array textures that is the layer count, except cube arrays, whose
  * depth counts faces (6 per array slice) and is divided back here --
  * the same convention the native size query applies. */
+/* The shader-visible pipe target for a tex instruction's
+ * sampler dimensionality, recorded on the image handle slot
+ * (see lp_lgpu_tex_slot.shader_target): the resident
+ * descriptor and the interpreter's slot-layout derivation
+ * follow the dimensionality the shader addresses, which the
+ * llvmpipe view state does not reliably carry. Returns 0
+ * (leave unrecorded) for dimensionalities with no pipe target
+ * in the model. */
+static uint8_t
+tex_shader_target(const nir_tex_instr *t)
+{
+   switch (t->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      return t->is_array ? PIPE_TEXTURE_1D_ARRAY : PIPE_TEXTURE_1D;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_MS:
+      return t->is_array ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+   case GLSL_SAMPLER_DIM_3D:
+      return PIPE_TEXTURE_3D;
+   case GLSL_SAMPLER_DIM_CUBE:
+      return t->is_array ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
+   case GLSL_SAMPLER_DIM_RECT:
+      return PIPE_TEXTURE_RECT;
+   case GLSL_SAMPLER_DIM_BUF:
+      return PIPE_BUFFER;
+   default:
+      return 0;
+   }
+}
+
 static void
 xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
 {
@@ -1406,13 +1565,17 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
       }
       lod = v;
    }
+   const uint8_t shtgt = tex_shader_target(t);
+   if (shtgt)
+      x->tex_slots[x->handle_slot_img[img_def->index]].shader_target =
+         shtgt;
    LLVMValueRef img_handle =
       param_handle(x, handle_base_w(x) +
                           x->handle_slot_img[img_def->index]);
    LLVMValueRef packed =
-      emit_tex_size(x, samples_only ? LGPU_TEX_AUX_SAMPLES
-                    : levels_only ? LGPU_TEX_AUX_LEVELS
-                                  : LGPU_TEX_AUX_SIZE,
+      emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
+                    : levels_only ? LGPU_DQUERY_F3_LEVELS
+                                  : LGPU_DQUERY_F3_SIZE,
                     lod, img_handle);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    if (levels_only || samples_only) {
@@ -1439,6 +1602,7 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
    def_set(x, &t->def, comps, t->def.num_components, false);
    x->uses_textures = true;
 }
+
 
 static void
 xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
@@ -1554,32 +1718,39 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       return;
    }
    const bool is_fetch = funct3 == LGPU_TEX_F3_FETCH;
-   LLVMValueRef coord_bits[4];
-   for (unsigned c = 0; c < 4; c++) {
-      if (c < t->coord_components) {
-         LLVMValueRef v = def_comp_as(x, coord_src->ssa, c, !is_fetch);
-         if (!v) {
-            xlate_fail(x, "tex coord source missing");
-            return;
-         }
-         coord_bits[c] = is_fetch ? v
-                                  : LLVMBuildBitCast(x->bld, v,
-                                                     int_type(x, 32), "");
-      } else {
-         coord_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
+   /* SPR source-slot layout (slot table sections 0..4), packed
+    * by presence in canonical order: spatial coordinates in
+    * dimension order, the array layer immediately after them
+    * (NIR's coord components are already in exactly that
+    * order), then the lod/bias scalar (sample_lod/sample_bias)
+    * or the level/sample-index scalar (fetch), then the shadow
+    * comparator, then the texel offsets. The interpreter
+    * callback computes the same positions from the form and
+    * the descriptor target. The 1D-array layer move the old
+    * x-group staging needed is the callback's business now: the
+    * SPR layout carries NIR's order verbatim. */
+   LLVMValueRef slots[16];
+   LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
+   for (unsigned c = 0; c < 16; c++)
+      slots[c] = zero;
+   unsigned pos = 0;
+   for (unsigned c = 0; c < t->coord_components; c++) {
+      LLVMValueRef v = def_comp_as(x, coord_src->ssa, c, !is_fetch);
+      if (!v) {
+         xlate_fail(x, "tex coord source missing");
+         return;
       }
+      slots[pos++] = is_fetch ? v
+                              : LLVMBuildBitCast(x->bld, v,
+                                                 int_type(x, 32), "");
    }
-   if (t->sampler_dim == GLSL_SAMPLER_DIM_1D && t->is_array) {
-      /* gallivm expects the layer in coord slot 2 for 1D arrays
-       * (the native NIR path does the same move); NIR puts it in
-       * slot 1. */
-      coord_bits[2] = coord_bits[1];
-      coord_bits[1] = LLVMConstInt(int_type(x, 32), 0, false);
-   }
+   const bool lod_operand = funct3 == LGPU_TEX_F3_SAMPLE_LOD ||
+                            funct3 == LGPU_TEX_F3_SAMPLE_BIAS ||
+                            is_fetch;
    if (t->op == nir_texop_txf_ms) {
-      /* The sample index rides coord slot 3 (past every MS coord
-       * form: x, y[, layer]); the callback reads it back from
-       * f[base+3] for groups whose texture is MS. */
+      /* The sample index rides the level/sample slot (slot
+       * table section 4: one slot serves both post-coordinate
+       * roles; the descriptor decides which it is). */
       if (!ms_src) {
          xlate_fail(x, "tex ms index src missing");
          return;
@@ -1589,28 +1760,54 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          xlate_fail(x, "tex ms index source missing");
          return;
       }
-      coord_bits[3] = v;
-   }
-   LLVMValueRef lod_bits = LLVMConstInt(int_type(x, 32), 0, false);
-   if (funct3 == LGPU_TEX_F3_SAMPLE_LOD ||
-       funct3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch) {
+      slots[pos++] = v;
+   } else if (lod_operand) {
       if (!lod_src) {
-         /* txf_ms may carry no lod src; an MS texture has a single
-          * level, so the zero already staged is the level. */
-         if (t->op != nir_texop_txf_ms) {
-            xlate_fail(x, "tex lod/bias src missing");
-            return;
-         }
-      } else {
-         LLVMValueRef v = def_comp_as(x, lod_src->ssa, 0, !is_fetch);
-         if (!v) {
-            xlate_fail(x, "tex lod source missing");
-            return;
-         }
-         lod_bits = is_fetch ? v
-                             : LLVMBuildBitCast(x->bld, v,
-                                                int_type(x, 32), "");
+         xlate_fail(x, "tex lod/bias src missing");
+         return;
       }
+      LLVMValueRef v = def_comp_as(x, lod_src->ssa, 0, !is_fetch);
+      if (!v) {
+         xlate_fail(x, "tex lod source missing");
+         return;
+      }
+      slots[pos++] = is_fetch ? v
+                              : LLVMBuildBitCast(x->bld, v,
+                                                 int_type(x, 32), "");
+   }
+   if (cmp_src) {
+      LLVMValueRef cv = def_comp_as(x, cmp_src->ssa, 0, true);
+      if (!cv) {
+         xlate_fail(x, "tex comparator source missing");
+         return;
+      }
+      slots[pos++] =
+         LLVMBuildBitCast(x->bld, cv, int_type(x, 32), "");
+   }
+   const unsigned off_pos = pos;
+   if (off_src) {
+      if (off_src->ssa->bit_size != 32 ||
+          off_src->ssa->num_components > 3) {
+         xlate_fail(x, "tex offset outside S3 subset");
+         return;
+      }
+      for (unsigned c = 0; c < off_src->ssa->num_components; c++) {
+         LLVMValueRef v = def_comp_as(x, off_src->ssa, c, false);
+         if (!v) {
+            xlate_fail(x, "tex offset source missing");
+            return;
+         }
+         slots[pos++] = v;
+      }
+   }
+   /* Stage through off_pos+2 (zeros where the op carries no
+    * offset component): the callback probes three offset slots
+    * at the computed position to decide the OFFSETS key, so
+    * those slots must carry defined values. */
+   unsigned nslots = pos < off_pos + 3 ? off_pos + 3 : pos;
+   if (nslots > 16) {
+      xlate_fail(x, "tex slot layout over two banks");
+      return;
    }
    if (!img_def || img_def->index >= LGPU_MAX_DEFS ||
        x->handle_slot_img[img_def->index] < 0) {
@@ -1618,6 +1815,9 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       return;
    }
    const int img_slot = x->handle_slot_img[img_def->index];
+   const uint8_t shtgt = tex_shader_target(t);
+   if (shtgt)
+      x->tex_slots[img_slot].shader_target = shtgt;
    LLVMValueRef img_handle =
       param_handle(x, handle_base_w(x) + img_slot);
    LLVMValueRef samp_handle;
@@ -1631,66 +1831,21 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          x, handle_base_w(x) +
                x->handle_slot_samp[samp_def->index]);
    } else if (is_fetch) {
-      /* nir_texop_txf needs no sampler: pass handle 0; the FS
-       * callback never dereferences rs2 for fetch. */
+      /* nir_texop_txf needs no sampler: pass handle 0; the
+       * callback never dereferences the sampler staging
+       * register for fetch. */
       samp_handle = LLVMConstInt(int_type(x, 32), 0, false);
    } else {
       xlate_fail(x, "tex without a sampler handle outside S3 subset");
       return;
    }
-   /* Extension slots f29..f31 (the callback mirrors this
-    * assignment): a shadow op's comparator rides the lod slot f28
-    * when the op carries no lod/bias operand (staged there through
-    * lod_bits), else f29 with the texel offsets shifted one slot up;
-    * otherwise the offsets occupy f29..f31 in order. The callback
-    * scans the offset slots and passes them to the sampler service
-    * only when some lane's are nonzero, so ops with neither stage
-    * zeros. The offset def carries one component per coordinate
-    * dimension (the array layer is not offset). */
-   LLVMValueRef extra_bits[3];
-   for (unsigned c = 0; c < 3; c++)
-      extra_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
-   const bool lod_operand = funct3 == LGPU_TEX_F3_SAMPLE_LOD ||
-                            funct3 == LGPU_TEX_F3_SAMPLE_BIAS ||
-                            is_fetch;
-   unsigned off_base = 0;
-   if (cmp_src) {
-      LLVMValueRef cv = def_comp_as(x, cmp_src->ssa, 0, true);
-      if (!cv) {
-         xlate_fail(x, "tex comparator source missing");
-         return;
-      }
-      LLVMValueRef cbits =
-         LLVMBuildBitCast(x->bld, cv, int_type(x, 32), "");
-      if (lod_operand) {
-         extra_bits[0] = cbits;
-         off_base = 1;
-      } else {
-         lod_bits = cbits;
-      }
-   }
-   if (off_src) {
-      if (off_src->ssa->bit_size != 32 ||
-          off_base + off_src->ssa->num_components > 3) {
-         xlate_fail(x, "tex offset outside S3 subset");
-         return;
-      }
-      for (unsigned c = 0; c < off_src->ssa->num_components; c++) {
-         LLVMValueRef v = def_comp_as(x, off_src->ssa, c, false);
-         if (!v) {
-            xlate_fail(x, "tex offset source missing");
-            return;
-         }
-         extra_bits[off_base + c] = v;
-      }
-   }
    LLVMValueRef out_bits[4];
    LLVMValueRef residency_bits = NULL;
    if (sparse)
-      emit_tex_sparse(x, funct3, aux, coord_bits, lod_bits, extra_bits,
+      emit_tex_sparse(x, funct3, aux, slots, nslots,
                       img_handle, samp_handle, out_bits, &residency_bits);
    else
-      emit_tex(x, funct3, aux, coord_bits, lod_bits, extra_bits,
+      emit_tex(x, funct3, aux, slots, nslots,
                img_handle, samp_handle, out_bits);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < ntexel; c++)
@@ -1700,7 +1855,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    if (sparse)
       /* The residency code is the def's last component (the NIR
        * sparse layout): an integer value, delivered as the raw
-       * bits read back from f[base+4]. */
+       * bits read back from destination bank slot 4. */
       comps[ntexel] = residency_bits;
    def_set(x, &t->def, comps, t->def.num_components, !is_fetch);
    x->uses_textures = true;
@@ -2552,19 +2707,19 @@ cs_sysval3(struct lgpu_xlate *x, nir_intrinsic_instr *instr, uint32_t csr0)
 /* Bindless image ops: tex.load / tex.store / iatom.                 */
 /* ------------------------------------------------------------------ */
 
-/* tex.store staging: coords in s8..s11 (x24..x27), data in
- * t3..t6 (x28..x31 = x[base+4..base+7]), image handle in t1;
- * rs2 is unused by tex.store (t2 = 0). No result comes back. The
- * group registers are declared as clobbers so the allocator keeps
- * live values out of them, as in emit_tex.
+/* tex.store staging (Landing 2, slot table section 6): axis
+ * coords in source bank slots 0..2, slot 3 zero, the data
+ * anchored at slots 4..7; image handle in t1; the word's rd
+ * field is 0 (a store names no destination bank and creates no
+ * outstanding state) and its rs2 field is the source bank.
+ * No result comes back.
  *
  * The instruction word carries no width (ruling (a), 2026-12-07,
  * applied to the store: the texel width is the image descriptor's
  * format, decided by the tex service at execution). Staging is
  * not width-free: a 64-bit single-channel value sits as the pair
- * at x[base+4] (low word) and x[base+5] (high word); the
- * remaining data slots are zero. 32-bit values stage one word
- * per slot. */
+ * at slot 4 (low word) and slot 5 (high word); the remaining
+ * data slots are zero. 32-bit values stage one word per slot. */
 static void
 emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
                LLVMValueRef data_bits[4], LLVMValueRef img_handle,
@@ -2572,8 +2727,10 @@ emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
 {
    const uint32_t word =
       ((LGPU_TEX_FUNCT5 & 0x7F) << 25) |
-      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
-      ((LGPU_TEX_F3_STORE & 0x7) << 12) | (24 << 7) /* group = x24 */ |
+      (LGPU_SPR_SRC_BANK << 20) /* rs2 field = source bank */ |
+      (6 << 15) /* rs1 = t1 (x6) */ |
+      ((LGPU_TEX_F3_STORE & 0x7) << 12) |
+      (0 << 7) /* rd field = 0: no destination bank */ |
       LGPU_OP_CUSTOM1;
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef zero = LLVMConstInt(i32, 0, false);
@@ -2591,51 +2748,28 @@ emit_tex_store(struct lgpu_xlate *x, LLVMValueRef coord_bits[4],
       for (unsigned i = 0; i < 4; i++)
          data[i] = data_bits[i];
    }
-   char asm_text[512];
-   snprintf(asm_text, sizeof(asm_text),
-            "mv s8, $0\n\tmv s9, $1\n\tmv s10, $2\n\tmv s11, $3\n\t"
-            "mv t3, $4\n\tmv t4, $5\n\tmv t5, $6\n\tmv t6, $7\n\t"
-            "mv t1, $8\n\tmv t2, $9\n\t.word 0x%08x", word);
-   LLVMTypeRef param_ty[10];
-   for (unsigned i = 0; i < 10; i++)
-      param_ty[i] = i32;
-   LLVMTypeRef asm_ty =
-      LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 10,
-                       false);
-   const char *constraints =
-      "r,r,r,r,r,r,r,r,r,r,"
-      "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
-      "~{x6},~{x7},~{memory}";
-   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
-                                           strlen(asm_text), constraints,
-                                           strlen(constraints), true, false,
-                                           LLVMInlineAsmDialectATT, false);
-   LLVMValueRef args[10];
+   LLVMValueRef slots[16];
    for (unsigned i = 0; i < 4; i++)
-      args[i] = coord_bits[i];
+      slots[i] = coord_bits[i];
    for (unsigned i = 0; i < 4; i++)
-      args[4 + i] = data[i];
-   args[8] = img_handle;
-   args[9] = zero;
-   LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
+      slots[4 + i] = data[i];
+   LLVMValueRef outs[5];
+   emit_tex_bank(x, word, slots, 8, img_handle, zero, outs, 0);
 }
 
-/* iatom staging (pinned 2026-12-07, ruling (a')): coords in
- * s8..s11 (x24..x27), the value operand in t3 (x28 =
- * x[base+4]) and the compare operand in t4 (x29 = x[base+5]),
- * image handle in t1; rs2 is unused by the iatom group (t2 = 0).
- * The old texel value comes back in s8 (and s9 for 64-bit ops),
- * like tex.load's group result. The group registers are declared
- * as clobbers so the allocator keeps live values out of them, as
- * in emit_tex.
+/* iatom staging (pinned 2026-12-07, ruling (a'); Landing 2
+ * bank model): axis coords in source bank slots 0..2, the value
+ * operand in slot 4 and the compare operand in slot 5, image
+ * handle in t1. The old texel value comes back in destination
+ * bank slot 0 (and slot 1 for 64-bit ops).
  *
  * The instruction word carries no width (ruling (a),
  * 2026-12-07: the RMW width is the image descriptor's format,
  * decided by the tex service at execution). Staging is not
  * width-free: 64-bit operands stage as pairs -- value at
- * x[base+4]/x[base+5], compare at x[base+6]/x[base+7], low word
- * first -- and the 64-bit old value returns as the pair at
- * x[base]/x[base+1]; 32-bit operands stage one word each. */
+ * slots 4/5, compare at slots 6/7, low word first -- and the
+ * 64-bit old value returns as the pair at slots 0/1; 32-bit
+ * operands stage one word each. */
 static void
 emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
                 LLVMValueRef coord_bits[4], LLVMValueRef value_bits,
@@ -2644,8 +2778,10 @@ emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 {
    const uint32_t word =
       ((((aux << 5) | LGPU_IATOM_FUNCT5) & 0x7F) << 25) |
-      (7 << 20) /* rs2 = t2 (x7) */ | (6 << 15) /* rs1 = t1 (x6) */ |
-      ((funct3 & 0x7) << 12) | (24 << 7) /* group base = x24 */ |
+      (LGPU_SPR_SRC_BANK << 20) /* rs2 field = source bank */ |
+      (6 << 15) /* rs1 = t1 (x6) */ |
+      ((funct3 & 0x7) << 12) |
+      (LGPU_SPR_DST_BANK << 7) /* rd field = destination bank */ |
       LGPU_OP_CUSTOM1;
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
@@ -2663,43 +2799,18 @@ emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
    LLVMValueRef chi = LLVMBuildTrunc(
       x->bld, LLVMBuildLShr(x->bld, c, LLVMConstInt(i64, 32, false), ""),
       i32, "");
-   LLVMValueRef slot4 = vlo;
-   LLVMValueRef slot5 = is64 ? vhi : clo;
-   LLVMValueRef slot6 = is64 ? clo : zero;
-   LLVMValueRef slot7 = is64 ? chi : zero;
-   char asm_text[640];
-   snprintf(asm_text, sizeof(asm_text),
-            "mv s8, $2\n\tmv s9, $3\n\tmv s10, $4\n\tmv s11, $5\n\t"
-            "mv t3, $6\n\tmv t4, $7\n\tmv t5, $8\n\tmv t6, $9\n\t"
-            "mv t1, $10\n\tmv t2, $11\n\t.word 0x%08x\n\t"
-            "mv $0, s8\n\tmv $1, s9", word);
-   LLVMTypeRef out_elem[2] = { i32, i32 };
-   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 2, false);
-   LLVMTypeRef param_ty[10];
-   for (unsigned i = 0; i < 10; i++)
-      param_ty[i] = i32;
-   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 10, false);
-   const char *constraints =
-      "=r,=r,r,r,r,r,r,r,r,r,r,r,"
-      "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
-      "~{x6},~{x7},~{memory}";
-   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
-                                           strlen(asm_text), constraints,
-                                           strlen(constraints), true, false,
-                                           LLVMInlineAsmDialectATT, false);
-   LLVMValueRef args[10];
+   LLVMValueRef slots[16];
    for (unsigned i = 0; i < 4; i++)
-      args[i] = coord_bits[i];
-   args[4] = slot4;
-   args[5] = slot5;
-   args[6] = slot6;
-   args[7] = slot7;
-   args[8] = img_handle;
-   args[9] = zero;
-   LLVMValueRef call = LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 10, "");
-   LLVMValueRef lo = LLVMBuildExtractValue(x->bld, call, 0, "");
+      slots[i] = coord_bits[i];
+   slots[4] = vlo;
+   slots[5] = is64 ? vhi : clo;
+   slots[6] = is64 ? clo : zero;
+   slots[7] = is64 ? chi : zero;
+   LLVMValueRef outs[5];
+   emit_tex_bank(x, word, slots, 8, img_handle, zero, outs, 2);
+   LLVMValueRef lo = outs[0];
    if (is64) {
-      LLVMValueRef hi = LLVMBuildExtractValue(x->bld, call, 1, "");
+      LLVMValueRef hi = outs[1];
       out_bits[0] = LLVMBuildOr(
          x->bld, LLVMBuildZExt(x->bld, lo, i64, ""),
          LLVMBuildShl(x->bld, LLVMBuildZExt(x->bld, hi, i64, ""),
@@ -2778,7 +2889,7 @@ image_size_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
 }
 
 /* bindless_image_size / bindless_image_levels /
- * bindless_image_samples -> tex.size / tex.levels / tex.samples
+ * bindless_image_samples -> dquery.size / .levels / .samples
  * against the image slot's resident entry (the packed
  * result convention is xlate_tex_size's). */
 static void
@@ -2807,9 +2918,9 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
    }
    LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
    LLVMValueRef packed =
-      emit_tex_size(x, samples_only ? LGPU_TEX_AUX_SAMPLES
-                    : levels_only ? LGPU_TEX_AUX_LEVELS
-                                  : LGPU_TEX_AUX_SIZE,
+      emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
+                    : levels_only ? LGPU_DQUERY_F3_LEVELS
+                                  : LGPU_DQUERY_F3_SIZE,
                     lod, img_handle);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    if (levels_only || samples_only) {
@@ -2838,12 +2949,12 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
 }
 
 /* bindless_image_load -> tex.load, riding the callback's fetch
- * path: integer coords in the gallivm layout (as for tex.fetch,
- * including the 1D-array layer remap), the lod staged in
- * f[base+4], the level-0 handle in t4. The sparse variant
+ * path: integer coords in NIR's packed order (spatial, then
+ * layer), the lod in the post-coordinate level slot (slot table
+ * section 4), the level-0 handle in t1. The sparse variant
  * (bindless_image_sparse_load) emits stex.load instead: its def
  * carries the residency code as a fifth component, which comes
- * back at f[base+4]. */
+ * back at destination bank slot 4. */
 static void
 xlate_bindless_image_load(struct lgpu_xlate *x,
                             nir_intrinsic_instr *instr, bool sparse)
@@ -2859,44 +2970,38 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
    const unsigned ntexel = instr->def.num_components - (sparse ? 1 : 0);
    nir_def *coord_def = instr->src[1].ssa;
    const unsigned ncoord = nir_image_intrinsic_coord_components(instr);
-   LLVMValueRef coord_bits[4];
-   for (unsigned c = 0; c < 4; c++) {
-      if (c < ncoord) {
-         LLVMValueRef v = def_comp_as(x, coord_def, c, false);
-         if (!v) {
-            xlate_fail(x, "image load coord source missing");
-            return;
-         }
-         coord_bits[c] = v;
-      } else {
-         coord_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
+   LLVMValueRef slots[16];
+   LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
+   for (unsigned c = 0; c < 16; c++)
+      slots[c] = zero;
+   for (unsigned c = 0; c < ncoord; c++) {
+      LLVMValueRef v = def_comp_as(x, coord_def, c, false);
+      if (!v) {
+         xlate_fail(x, "image load coord source missing");
+         return;
       }
-   }
-   if (nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_1D &&
-       nir_intrinsic_image_array(instr)) {
-      /* As in xlate_tex: gallivm expects the layer in coord slot 2
-       * for 1D arrays; NIR puts it in slot 1. */
-      coord_bits[2] = coord_bits[1];
-      coord_bits[1] = LLVMConstInt(int_type(x, 32), 0, false);
+      slots[c] = v;
    }
    LLVMValueRef lod_bits = def_comp_as(x, instr->src[3].ssa, 0, false);
    if (!lod_bits) {
       xlate_fail(x, "image load lod source missing");
       return;
    }
+   slots[ncoord] = lod_bits;
+   /* The callback probes three offset slots past the level
+    * slot; stage zeros through them (image loads carry no
+    * offset operand). */
+   const unsigned nslots = ncoord + 1 + 3;
    LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
-   LLVMValueRef samp_handle = LLVMConstInt(int_type(x, 32), 0, false);
-   LLVMValueRef zero_bits[3];
-   for (unsigned c = 0; c < 3; c++)
-      zero_bits[c] = LLVMConstInt(int_type(x, 32), 0, false);
+   LLVMValueRef samp_handle = zero;
    LLVMValueRef out_bits[4];
    LLVMValueRef residency_bits = NULL;
    if (sparse)
-      emit_tex_sparse(x, LGPU_STEX_F3_LOAD, 0, coord_bits, lod_bits,
-                      zero_bits, img_handle, samp_handle, out_bits,
+      emit_tex_sparse(x, LGPU_STEX_F3_LOAD, 0, slots, nslots,
+                      img_handle, samp_handle, out_bits,
                       &residency_bits);
    else
-      emit_tex(x, LGPU_TEX_F3_LOAD, 0, coord_bits, lod_bits, zero_bits,
+      emit_tex(x, LGPU_TEX_F3_LOAD, 0, slots, nslots,
                img_handle, samp_handle, out_bits);
    const bool is_float =
       nir_alu_type_get_base_type(

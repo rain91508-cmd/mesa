@@ -1733,23 +1733,117 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
             break;
          }
+         if ((f7 & 0x1F) == LGPU_SPRX_FUNCT5) {
+            /* spr transfer group (Landing 2): funct7 =
+             * (aux<<5)|0x06; aux bit0 = direction (0 = spr.st
+             * GPR->SPR, 1 = spr.ld SPR->GPR), aux bit1 = sync
+             * form. rs1 field = bank, rd field = GPR base; the
+             * 8-bit slot mask rides in rs2 (mask[4:0]) and the
+             * funct3 position (mask[7:5]). Rank-order pairing:
+             * the k-th set mask bit pairs with GPR[base+k].
+             * popcount > 4, or a dense GPR group running off the
+             * register file, is an illegal encoding. The sync
+             * form waits for the bank's outstanding tex op: this
+             * interpreter completes tex ops synchronously, so
+             * the busy bit is never set at an instruction
+             * boundary and the wait is satisfied by construction
+             * (the bit is cleared defensively). Masked-off lanes
+             * do not participate; data flow continues for dead
+             * lanes, as for the other move-class instructions. */
+            const unsigned bank = rs1;
+            const unsigned base = rd;
+            const unsigned mask = rs2 | (f3 << 5);
+            const unsigned aux = f7 >> 5;
+            unsigned cnt = 0;
+            for (unsigned s = 0; s < 8; s++)
+               if (mask & (1u << s))
+                  cnt++;
+            if (cnt > 4 || base + cnt > 32)
+               FAULT();
+            if (aux & 2)
+               w->spr_busy &= ~(1u << bank);
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)))
+                  continue;
+               unsigned k = 0;
+               for (unsigned s = 0; s < 8; s++) {
+                  if (!(mask & (1u << s)))
+                     continue;
+                  if (aux & 1)
+                     w->x[l][base + k] = w->spr[l][bank * 8 + s];
+                  else
+                     w->spr[l][bank * 8 + s] = w->x[l][base + k];
+                  k++;
+               }
+            }
+            break;
+         }
+         if ((f7 & 0x1F) == LGPU_SPRPP_FUNCT5) {
+            /* spr push/pop group (Landing 2): funct7 =
+             * (aux<<5)|0x07; funct3 0 = push, 1 = pop; aux =
+             * banks-1 (0 = one bank, 1 = two consecutive banks;
+             * 2/3 reserved); rs1 field = first bank; rs2/rd = 0.
+             * The banks move through the lane's ordinary stack
+             * (x2): push decrements the pointer by 32 bytes per
+             * bank and stores the banks in slot order starting
+             * at the new pointer; pop is the exact inverse.
+             * Lanes outside the participating set (inactive,
+             * dead, exited) neither move data nor their pointer:
+             * a push/pop is a memory side effect. */
+            const unsigned bank = rs1;
+            const unsigned nbanks = (f7 >> 5) + 1;
+            if (f3 > LGPU_SPRPP_F3_POP || (f7 >> 5) > 1 ||
+                rd != 0 || rs2 != 0 || bank + nbanks > 32)
+               FAULT();
+            const uint32_t part = active & ~dead & ~exited;
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(part & (1u << l)))
+                  continue;
+               uint32_t sp = w->x[l][2];
+               if (f3 == LGPU_SPRPP_F3_PUSH) {
+                  sp -= 32 * nbanks;
+                  uint32_t addr = sp;
+                  for (unsigned b = 0; b < nbanks; b++)
+                     for (unsigned s = 0; s < 8; s++, addr += 4)
+                        if (!store_mem(w, addr,
+                                       w->spr[l][(bank + b) * 8 + s], 4))
+                           FAULT();
+                  w->x[l][2] = sp;
+               } else {
+                  uint32_t addr = sp;
+                  for (unsigned b = 0; b < nbanks; b++)
+                     for (unsigned s = 0; s < 8; s++, addr += 4) {
+                        uint32_t v;
+                        if (!load_mem(w, addr, 4, false, &v))
+                           FAULT();
+                        w->spr[l][(bank + b) * 8 + s] = v;
+                     }
+                  w->x[l][2] = sp + 32 * nbanks;
+               }
+            }
+            break;
+         }
          if ((f7 & 0x1F) == LGPU_TEX_FUNCT5 ||
              (f7 & 0x1F) == LGPU_IATOM_FUNCT5 ||
-             (f7 & 0x1F) == LGPU_STEX_FUNCT5) {
+             (f7 & 0x1F) == LGPU_STEX_FUNCT5 ||
+             (f7 & 0x1F) == LGPU_DQUERY_FUNCT5) {
             /* tex group (S3): funct7 = (aux<<5)|0x03; iatom group
              * (2026-12-07, ruling (a')): funct7 = (aux<<5)|0x04;
-             * stex group (2026-12-07): funct7 = (aux<<5)|0x05.
+             * stex group (2026-12-07): funct7 = (aux<<5)|0x05;
+             * dquery group (Landing 2): funct7 = 0x08.
              * All go to the tex callback, which switches on
-             * op.group. tex.store is dispatched like the rest; the
-             * callback performs the texel write / atomic RMW (a
-             * callback returning false faults the warp). */
+             * op.group. Landing 2 bank model: the rd field is
+             * the destination SPR bank and the rs2 field the
+             * source SPR bank for tex/stex/iatom; for dquery
+             * rd/rs1/rs2 are the result/handle/lod registers. */
             if (!w->tex_op)
                FAULT();
             struct lp_lgpu_tex_op op;
             op.group = f7 & 0x1F;
             op.funct3 = f3;
             op.aux = f7 >> 5;
-            op.group_base = rd;
+            op.dst_bank = rd;
+            op.src_bank = rs2;
             op.rs1 = rs1;
             op.rs2 = rs2;
             op.rd = rd;

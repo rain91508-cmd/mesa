@@ -41,7 +41,10 @@
 #define LGPU_RTWRITE_FUNCT3 0u
 #define LGPU_ZWRITE_FUNCT3 1u
 
-/* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op). */
+/* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op;
+ * Landing 2 bank model: rd = destination SPR bank, rs2 = source SPR
+ * bank, rs1 = image-handle register; aux = second-bank flags
+ * (gather: component selector). funct3 7 freed (dquery group). */
 #define LGPU_TEX_FUNCT5 0x03u
 #define LGPU_TEX_F3_SAMPLE 0u
 #define LGPU_TEX_F3_SAMPLE_LOD 1u
@@ -50,10 +53,8 @@
 #define LGPU_TEX_F3_FETCH 4u
 #define LGPU_TEX_F3_LOAD 5u
 #define LGPU_TEX_F3_STORE 6u
-#define LGPU_TEX_F3_SIZE 7u
-#define LGPU_TEX_AUX_SIZE 0u
-#define LGPU_TEX_AUX_LEVELS 1u
-#define LGPU_TEX_AUX_SAMPLES 2u
+#define LGPU_TEX_AUX_SRC2 1u
+#define LGPU_TEX_AUX_DST2 2u
 
 /* iatom group (custom-1, funct7 = (aux<<5)|LGPU_IATOM_FUNCT5;
  * funct3 = op family, aux = form within the family;
@@ -86,9 +87,9 @@
 /* stex group (custom-1, funct7 = (aux<<5)|LGPU_STEX_FUNCT5;
  * funct3 mirrors tex for the forms that have sparse
  * variants (no store/size); aux mirrors tex per funct3;
- * every form writes the residency code to f[base+4];
- * pinned 2026-12-07, user rulings: residency at f[base+4]
- * on the sparse forms only, sibling group tag. */
+ * every form writes the residency code to destination
+ * bank slot 4; pinned 2026-12-07, sibling group tag;
+ * bank operand model from Landing 2. */
 #define LGPU_STEX_FUNCT5 0x05u
 #define LGPU_STEX_F3_SAMPLE 0u
 #define LGPU_STEX_F3_SAMPLE_LOD 1u
@@ -103,8 +104,8 @@
  * rs2 (mask[4:0]) and funct3 (mask[7:5]); rs1 = bank, rd = GPR
  * base; popcount(mask) <= 4 required, mask = 0 legal (a pure
  * wait in the sync form); pinned 2026-12-08 ahead of Landing 2
- * of the SPR redesign (docs/LGPU_SPR_RV32_Design.md), execution
- * reserved. */
+ * of the SPR redesign (docs/LGPU_SPR_RV32_Design.md); Landing 2
+ * executes the group in every executor. */
 #define LGPU_SPRX_FUNCT5 0x06u
 #define LGPU_SPRX_AUX_ST 0u
 #define LGPU_SPRX_AUX_LD 1u
@@ -116,13 +117,23 @@
 /* spr push/pop group (custom-1, funct7 = (aux<<5)|LGPU_SPRPP_FUNCT5;
  * funct3 selects push/pop, aux = banks - 1 (0 = one bank, 1 = two
  * consecutive banks; aux 2/3 reserved); rs1 = first bank,
- * rs2/rd = 0; pinned 2026-12-08 with the transfer group,
- * execution reserved. */
+ * rs2/rd = 0; pinned 2026-12-08 with the transfer group;
+ * Landing 2 executes the group in every executor. */
 #define LGPU_SPRPP_FUNCT5 0x07u
 #define LGPU_SPRPP_F3_PUSH 0u
 #define LGPU_SPRPP_F3_POP 1u
 #define LGPU_SPRPP_AUX_ONE_BANK 0u
 #define LGPU_SPRPP_AUX_TWO_BANKS 1u
+
+/* dquery group (custom-1, funct7 = (aux<<5)|LGPU_DQUERY_FUNCT5, aux = 0;
+ * funct3 = query; rs1 = image-handle register, rs2 = lod register
+ * (size only), rd = result register (packed pair at rd/rd+1 for
+ * size). The descriptor query that left the tex group under
+ * ruling 7(c); encoding pinned in Landing 2 preparation. */
+#define LGPU_DQUERY_FUNCT5 0x08u
+#define LGPU_DQUERY_F3_SIZE 0u
+#define LGPU_DQUERY_F3_LEVELS 1u
+#define LGPU_DQUERY_F3_SAMPLES 2u
 
 /* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;
  * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query

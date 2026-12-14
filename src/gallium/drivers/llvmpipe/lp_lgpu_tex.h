@@ -111,6 +111,14 @@ struct lp_lgpu_tex_ctx {
     * dynamic state (last_level under a level-zero-only view),
     * else 1. */
    uint32_t img_entry_samples[LP_LGPU_MAX_IMG_ENTRIES];
+   /* Shader-visible texture target per entry (PIPE_TEXTURE_*),
+    * published by the table build from the program's tex-slot
+    * record (the translator's NIR dimensionality), falling back
+    * to the llvmpipe static-state target when the program did
+    * not record one. The interpreter's SPR slot-layout
+    * derivation reads this, never the view target: see
+    * lp_lgpu_tex_slot.shader_target. */
+   uint8_t img_entry_shader_target[LP_LGPU_MAX_IMG_ENTRIES];
    struct lp_static_sampler_state
       samp_entry_static[LP_LGPU_MAX_SAMP_ENTRIES];
    struct lp_jit_sampler samp_entry_jit[LP_LGPU_MAX_SAMP_ENTRIES];

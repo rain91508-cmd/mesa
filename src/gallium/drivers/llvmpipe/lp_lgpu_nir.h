@@ -41,6 +41,18 @@ struct lp_lgpu_tex_slot {
     * addressing). Set by the prepass resolution; the table
     * builder in lp_lgpu_tex.c reads the two kinds differently. */
    bool is_storage;
+   /* The shader-visible texture target for an image slot,
+    * synthesized by the translator from the NIR sampler
+    * dimensionality of the tex/image ops that reference the
+    * slot (PIPE_TEXTURE_*); 0 = not recorded. The resident
+    * descriptor published for the entry carries this target:
+    * the (form, descriptor) slot layout of the SPR slot table
+    * is a function of the dimensionality the shader addresses,
+    * and the llvmpipe view state cannot be trusted to carry it
+    * (lavapipe flattens array views -- an array texture sampled
+    * through a layer-count-1 view publishes a non-array view
+    * target, while the shader still stages a layer coordinate). */
+   uint8_t shader_target;
 };
 
 #define LP_LGPU_MAX_AS_SLOTS 8

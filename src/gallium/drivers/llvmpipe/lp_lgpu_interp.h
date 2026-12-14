@@ -58,18 +58,29 @@ typedef bool (*lp_lgpu_csr_read_fn)(void *opaque, unsigned lane,
 struct lp_lgpu_warp_state;
 
 /* Tex op descriptor handed to the shim's tex callback (S3). The run
- * loop fills the masks from its locals at dispatch; group_base is the
- * x-register group base (sample-class staging and results, and the
- * tex.size/tex.levels destination). group is the
+ * loop fills the masks from its locals at dispatch. group is the
  * funct7 low-5 group tag: LGPU_TEX_FUNCT5 for the tex group,
  * LGPU_IATOM_FUNCT5 for the iatom group (image atomics; pinned
  * 2026-12-07, ruling (a')), LGPU_STEX_FUNCT5 for the stex group
- * (sparse tex/image forms; pinned 2026-12-07). */
+ * (sparse tex/image forms; pinned 2026-12-07), LGPU_DQUERY_FUNCT5
+ * for the descriptor-query group (Landing 2).
+ *
+ * Landing 2 bank operand model (docs/LGPU_SPR_RV32_Design.md
+ * section 2.1, docs/LGPU_SPR_Slot_Table.md): for tex/stex/iatom,
+ * dst_bank is the rd field (destination SPR bank), src_bank is
+ * the rs2 field (source SPR bank), aux is the raw funct7 aux
+ * (second-bank flags for the tex/stex forms with a free aux,
+ * the component selector for gather, the form selector for
+ * iatom), and rs1 is the image-handle register field. The
+ * sampler handle rides the fixed staging register x7 (t2) by
+ * convention. For dquery, rd is the result register, rs1 the
+ * handle register and rs2 the lod register (size only). */
 struct lp_lgpu_tex_op {
    unsigned group;
    unsigned funct3;
    unsigned aux;
-   unsigned group_base;
+   unsigned dst_bank;
+   unsigned src_bank;
    unsigned rs1;
    unsigned rs2;
    unsigned rd;
@@ -77,6 +88,12 @@ struct lp_lgpu_tex_op {
    uint32_t dead;
    uint32_t exited;
 };
+
+/* SPR geometry (lgpu_enc.h LGPU_SPR_BANKS / LGPU_SPR_BANK_SLOTS):
+ * 32 banks of 8 slots, 256 strictly-32-bit registers per lane. */
+#define LP_LGPU_SPR_BANKS 32
+#define LP_LGPU_SPR_BANK_SLOTS 8
+#define LP_LGPU_SPR_REGS (LP_LGPU_SPR_BANKS * LP_LGPU_SPR_BANK_SLOTS)
 
 typedef bool (*lp_lgpu_tex_fn)(void *opaque, struct lp_lgpu_warp_state *w,
                                const struct lp_lgpu_tex_op *op);
@@ -144,6 +161,22 @@ struct lp_lgpu_warp_state {
     * double in an even-odd register pair, a half in the low 16
     * bits of a register, NaN-boxed). There is no F register file. */
    uint32_t x[LP_LGPU_WARP_WIDTH][32];
+
+   /* SPR scratchpad register space (Landing 2): 256 strictly
+    * 32-bit registers per lane, 32 banks of 8 slots, indexed
+    * [lane][bank * 8 + slot]. Only spr transfers, spr push/pop
+    * and texture-unit instructions touch it; no ALU operates on
+    * it. spr_busy is the per-bank outstanding-operation bitmask
+    * (design section 1.4: one outstanding op per bank): a bit is
+    * set for the duration of a tex/stex/iatom execution naming
+    * that destination bank and cleared when it completes. This
+    * interpreter executes texture ops synchronously, so no bit
+    * is ever set at an instruction boundary; the sync transfer
+    * form therefore always finds the named bank's operation
+    * complete -- the "tex result" of the design's two legal
+    * outcomes for a racy plain read (section 1.3). */
+   uint32_t spr[LP_LGPU_WARP_WIDTH][LP_LGPU_SPR_REGS];
+   uint32_t spr_busy;
 
    uint32_t initial_mask;          /**< lanes active at warp launch */
    uint32_t initial_dead;          /**< lanes born dead (helpers): they
