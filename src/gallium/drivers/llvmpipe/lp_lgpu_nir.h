@@ -66,10 +66,23 @@ struct lp_lgpu_as_slot {
  * construction. A program past the cap declines at translation
  * time (native fallback) instead of corrupting a neighbour lane.
  *
+ * LP_LGPU_CS_FRAME_MAX is the CS-specific bound.  The CS shim
+ * provisions by the program's measured frame (lp_lgpu_cs.c), so a
+ * larger CS cap costs nothing for ordinary programs; the cap only
+ * gates acceptance.  The giant unrolled cooperative-matrix
+ * tensor-layout programs measure up to ~345 KiB (their cross-block
+ * SSA slots dominate), so the CS bound is 512 KiB -- a 512 MiB
+ * theoretical worst-case arena at 1024 lanes, with actual
+ * provisioning always the measured frame times the workgroup's
+ * lane count (the tensor-layout workgroups are small).  FS keeps
+ * LP_LGPU_FRAME_MAX: its shim's fixed 256 KiB per-lane allocation
+ * is the binding constraint there.
+ *
  * LP_LGPU_VS_FRAME_MAX is the VS shim's fixed per-lane stack
  * (lp_lgpu_vs.c provisions exactly this); VS programs past it
  * decline at translation time for the same reason. */
 #define LP_LGPU_FRAME_MAX (256 * 1024)
+#define LP_LGPU_CS_FRAME_MAX (512 * 1024)
 #define LP_LGPU_VS_FRAME_MAX 2048
 
 struct lp_lgpu_program {
@@ -78,10 +91,11 @@ struct lp_lgpu_program {
    unsigned stage;           /**< MESA_SHADER_VERTEX / FRAGMENT / COMPUTE */
    /** Entry frame size in bytes: the total sp adjustment of the
     * compiled entry prologue, measured at codegen (see
-    * lp_lgpu_nir.c). Bounded by LP_LGPU_FRAME_MAX (and, for VS, by
-    * LP_LGPU_VS_FRAME_MAX); translation declines past the bound, so
-    * a translated program's frame always fits the per-lane stack
-    * its shim provisions for it. */
+    * lp_lgpu_nir.c). Bounded by LP_LGPU_CS_FRAME_MAX for CS,
+    * LP_LGPU_FRAME_MAX for FS, and LP_LGPU_VS_FRAME_MAX for VS;
+    * translation declines past the bound, so a translated
+    * program's frame always fits the per-lane stack its shim
+    * provisions for it. */
    unsigned frame_size;
    /** FS: number of flat interp channels (attr space) referenced. */
    unsigned interp_channels;

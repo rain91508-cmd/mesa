@@ -271,9 +271,11 @@ f16_of_f32(float f)
    const uint32_t sign = (x >> 16) & 0x8000u;
    const int exp = (int)((x >> 23) & 0xFFu) - 112; /* half-biased */
    uint32_t frac = x & 0x7FFFFFu;
-   if (exp >= 31)
+   if ((x & 0x7F800000u) == 0x7F800000u)
       return (uint16_t)(sign | 0x7C00u |
                         (frac ? (0x200u | (frac >> 13)) : 0u));
+   if (exp >= 31)
+      return (uint16_t)(sign | 0x7C00u); /* finite overflow -> inf */
    if (exp <= 0) {
       if (exp < -10)
          return (uint16_t)sign; /* underflows to signed zero */
