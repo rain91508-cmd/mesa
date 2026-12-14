@@ -98,19 +98,22 @@
 #define LGPU_STEX_F3_FETCH 4u
 #define LGPU_STEX_F3_LOAD 5u
 
-/* spr transfer group (custom-1, funct7 = (aux<<5)|LGPU_SPRX_FUNCT5;
- * aux = form (bit0 direction: 0 = spr.st GPR->SPR, 1 = spr.ld
- * SPR->GPR; bit1 = sync form); the 8-bit slot mask rides in
- * rs2 (mask[4:0]) and funct3 (mask[7:5]); rs1 = bank, rd = GPR
- * base; popcount(mask) <= 4 required, mask = 0 legal (a pure
- * wait in the sync form); pinned 2026-12-08 ahead of Landing 2
- * of the SPR redesign (docs/LGPU_SPR_RV32_Design.md); Landing 2
- * executes the group in every executor. */
-#define LGPU_SPRX_FUNCT5 0x06u
-#define LGPU_SPRX_AUX_ST 0u
-#define LGPU_SPRX_AUX_LD 1u
-#define LGPU_SPRX_AUX_ST_SYNC 2u
-#define LGPU_SPRX_AUX_LD_SYNC 3u
+/* spr window switch group (custom-1, funct7 = (aux<<5)|LGPU_SPRS_FUNCT5;
+ * aux bit0 = wait (1 = spr.map.sync: stall until the target
+ * triple is idle, then remap; a pure wait when the target is
+ * the current mapping), aux bit1 = divergent-context marker
+ * (translator elimination pass only; executors ignore it);
+ * rs1 = target base bank (0..29 legal, 30/31 trap), funct3 /
+ * rs2 / rd = 0. Landing 3 (user ruling 2026-12-14): replaces
+ * and retires the spr transfer group pinned 2026-12-08;
+ * spr0..spr23 alias x8..x31, the window base is CSR
+ * LGPU_CSR_SPRMAP (0x8DA). */
+#define LGPU_SPRS_FUNCT5 0x06u
+#define LGPU_SPRS_AUX_PLAIN 0u
+#define LGPU_SPRS_AUX_WAIT 1u
+#define LGPU_SPRS_AUX_DIVERGENT 2u
+#define LGPU_SPR_MAP_BASE_MAX 29u
+#define LGPU_SPR_WINDOW_BANKS 3u
 #define LGPU_SPR_BANKS 32u
 #define LGPU_SPR_BANK_SLOTS 8u
 
@@ -219,6 +222,7 @@
 #define LGPU_CSR_INSTANCEID 0x8D7u
 #define LGPU_CSR_BASEINSTANCE 0x8D8u
 #define LGPU_CSR_VIEWINDEX 0x8D9u
+#define LGPU_CSR_SPRMAP 0x8DAu
 #define LGPU_CSR_WARPWIDTH 0x8E0u
 #define LGPU_CSR_STAGE 0x8E1u
 #define LGPU_CSR_SLMSIZE 0x8E2u

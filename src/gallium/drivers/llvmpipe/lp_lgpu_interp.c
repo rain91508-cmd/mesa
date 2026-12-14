@@ -743,6 +743,55 @@ arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active, uint32_t exi
    *done = true;
 }
 
+/* Landing 3 window discipline (swap-on-switch): spr[][] is
+ * the canonical SPR storage and x[l][8..31] is the mapped
+ * triple's cache. Flush a lane's window into spr before every
+ * centralized spr read path (the tex callback's source reads,
+ * spr.push), reload or sync after every spr write path (the
+ * tex callback's destination writes, spr.pop), and flush +
+ * load across a switch. Ordinary instructions only ever
+ * touch x, so between flush points the cache is the value of
+ * the mapped banks and spr is the value of every other bank.
+ * Flushing or loading a lane that is not executing is
+ * value-preserving (its cache and its spr agree by the same
+ * invariant), which is what makes the warp-wide forms safe. */
+static void
+spr_flush_lane(struct lp_lgpu_warp_state *w, unsigned l)
+{
+   const unsigned b = w->spr_base[l];
+   for (unsigned i = 0; i < 24; i++)
+      w->spr[l][b * 8 + i] = w->x[l][8 + i];
+}
+
+static void
+spr_load_lane(struct lp_lgpu_warp_state *w, unsigned l)
+{
+   const unsigned b = w->spr_base[l];
+   for (unsigned i = 0; i < 24; i++)
+      w->x[l][8 + i] = w->spr[l][b * 8 + i];
+}
+
+static void
+spr_flush_warp(struct lp_lgpu_warp_state *w)
+{
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++)
+      spr_flush_lane(w, l);
+}
+
+static void
+spr_sync_bank(struct lp_lgpu_warp_state *w, unsigned bank)
+{
+   if (bank >= LP_LGPU_SPR_BANKS)
+      return;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      const unsigned b = w->spr_base[l];
+      if (bank < b || bank > b + 2)
+         continue;
+      for (unsigned s = 0; s < 8; s++)
+         w->x[l][8 + (bank - b) * 8 + s] = w->spr[l][bank * 8 + s];
+   }
+}
+
 static int
 lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                             const uint32_t *prog, unsigned prog_words)
@@ -1538,8 +1587,16 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (!(active & (1u << l)))
                continue;
             uint64_t v;
-            if (!w->csr_read(w->csr_opaque, l, csr, &v))
-               FAULT();
+            if (csr == LGPU_CSR_SPRMAP) {
+               /* Landing 3: the mapping CSR is warp state, not
+                * launch state -- the csr_read callback cannot
+                * see it, so it is served here. (Writing forms
+                * faulted above, as for every Xlgpu CSR.) */
+               v = w->spr_base[l];
+            } else {
+               if (!w->csr_read(w->csr_opaque, l, csr, &v))
+                  FAULT();
+            }
             w->x[l][rd] = v;
          }
          break;
@@ -1733,48 +1790,38 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
             break;
          }
-         if ((f7 & 0x1F) == LGPU_SPRX_FUNCT5) {
-            /* spr transfer group (Landing 2): funct7 =
-             * (aux<<5)|0x06; aux bit0 = direction (0 = spr.st
-             * GPR->SPR, 1 = spr.ld SPR->GPR), aux bit1 = sync
-             * form. rs1 field = bank, rd field = GPR base; the
-             * 8-bit slot mask rides in rs2 (mask[4:0]) and the
-             * funct3 position (mask[7:5]). Rank-order pairing:
-             * the k-th set mask bit pairs with GPR[base+k].
-             * popcount > 4, or a dense GPR group running off the
-             * register file, is an illegal encoding. The sync
-             * form waits for the bank's outstanding tex op: this
-             * interpreter completes tex ops synchronously, so
-             * the busy bit is never set at an instruction
-             * boundary and the wait is satisfied by construction
-             * (the bit is cleared defensively). Masked-off lanes
-             * do not participate; data flow continues for dead
-             * lanes, as for the other move-class instructions. */
-            const unsigned bank = rs1;
-            const unsigned base = rd;
-            const unsigned mask = rs2 | (f3 << 5);
+         if ((f7 & 0x1F) == LGPU_SPRS_FUNCT5) {
+            /* spr window switch group (Landing 3): funct7 =
+             * (aux<<5)|0x06; aux bit0 = wait form, aux bit1 =
+             * divergent-context marker (translator
+             * elimination-pass metadata, ignored here). The
+             * rs1 field names the target base bank (0..29;
+             * 30/31 are illegal -- the triple base..base+2
+             * must fit the 32 banks). This group replaces the
+             * retired Landing-2 transfer group on the same
+             * tag. The wait form stalls until the target
+             * triple's banks are idle: this interpreter
+             * completes tex ops synchronously, so no busy bit
+             * is ever set at an instruction boundary and the
+             * wait is satisfied by construction (the bits are
+             * cleared defensively). A wait switch to the
+             * current base is a pure wait. Per active lane:
+             * flush the old window, set the base, load the new
+             * window; CSR lgpu.sprmap reads the base back
+             * (SYSTEM arm). */
+            const unsigned base = rs1;
             const unsigned aux = f7 >> 5;
-            unsigned cnt = 0;
-            for (unsigned s = 0; s < 8; s++)
-               if (mask & (1u << s))
-                  cnt++;
-            if (cnt > 4 || base + cnt > 32)
+            if (base > LGPU_SPR_MAP_BASE_MAX)
                FAULT();
-            if (aux & 2)
-               w->spr_busy &= ~(1u << bank);
+            if (aux & LGPU_SPRS_AUX_WAIT)
+               for (unsigned b = base; b < base + 3; b++)
+                  w->spr_busy &= ~(1u << b);
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)))
                   continue;
-               unsigned k = 0;
-               for (unsigned s = 0; s < 8; s++) {
-                  if (!(mask & (1u << s)))
-                     continue;
-                  if (aux & 1)
-                     w->x[l][base + k] = w->spr[l][bank * 8 + s];
-                  else
-                     w->spr[l][bank * 8 + s] = w->x[l][base + k];
-                  k++;
-               }
+               spr_flush_lane(w, l);
+               w->spr_base[l] = (uint8_t)base;
+               spr_load_lane(w, l);
             }
             break;
          }
@@ -1795,6 +1842,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (f3 > LGPU_SPRPP_F3_POP || (f7 >> 5) > 1 ||
                 rd != 0 || rs2 != 0 || bank + nbanks > 32)
                FAULT();
+            /* Landing 3: push reads canonical spr and pop
+             * overwrites it; reconcile the window caches on
+             * both sides (flush warp-wide, reload the
+             * participating lanes). */
+            spr_flush_warp(w);
             const uint32_t part = active & ~dead & ~exited;
             for (unsigned l = 0; l < 32; l++) {
                if (!(part & (1u << l)))
@@ -1820,6 +1872,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                      }
                   w->x[l][2] = sp + 32 * nbanks;
                }
+            }
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(part & (1u << l)))
+                  continue;
+               spr_load_lane(w, l);
             }
             break;
          }
@@ -1850,8 +1907,22 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             op.active = active;
             op.dead = dead;
             op.exited = exited;
+            /* Landing 3: the tex callback reads source banks
+             * and writes destination banks in canonical spr
+             * (lp_lgpu_spr_rd / lp_lgpu_spr_wr); reconcile the
+             * window caches on both sides of the call. The
+             * second sync covers the two-bank destination
+             * forms. dquery is excluded: it writes x registers
+             * (its dst_bank field carries the result register
+             * number, not a bank), and a bank sync could
+             * overwrite a just-written result pair. */
+            spr_flush_warp(w);
             if (!w->tex_op(w->tex_opaque, w, &op))
                FAULT();
+            if (op.group != LGPU_DQUERY_FUNCT5) {
+               spr_sync_bank(w, op.dst_bank);
+               spr_sync_bank(w, op.dst_bank + 1);
+            }
             break;
          }
          if (f7 == LGPU_TRACE_FUNCT7) {

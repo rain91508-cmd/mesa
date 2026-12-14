@@ -17,6 +17,7 @@
 
 #include "lp_lgpu_nir.h"
 #include "lgpu_enc.h"
+#include "lp_lgpu_sprmap_elim.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -202,6 +203,7 @@ struct lgpu_xlate {
    LLVMBasicBlockRef exit_bb;
    bool *def_slotted;              /* [LGPU_MAX_DEFS] */
    LLVMValueRef *def_slots;        /* [LGPU_MAX_DEFS * 4] i64 allocas */
+   LLVMValueRef tex_stage;         /* [24 x i32] Landing 3 tex staging alloca */
    /* M5: array registers. nir_lower_reg_intrinsics_to_ssa lowers
     * only scalar registers (num_array_elems == 0); array registers
     * (the BVH build kernels' local arrays, indexed dynamically)
@@ -530,37 +532,83 @@ emit_endpgm(struct lgpu_xlate *x)
    LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
 }
 
-/* Tex (S3), Landing 2 bank operand model
+/* Tex (S3), Landing 2 bank operand model, Landing 3 staging
  * (docs/LGPU_SPR_RV32_Design.md section 2, docs/LGPU_SPR_Slot_
- * Table.md): operands are staged into SPR banks with spr.st
- * transfers and results read back with spr.ld.sync, through the
- * transfer window x24..x31 (s8..s11, t3..t6) -- the window
- * registers are staging only now, declared as clobbers so the
- * allocator keeps live values out of them. The bank assignment
- * is the translator's convention: source bank 0 (and bank 1
- * when the slot layout crosses slot 7, flagged in the tex
- * word's aux source-second-bank bit), destination bank 2. The
- * image handle rides in t1 (x6, named by the word's rs1 field);
- * the sampler handle rides in t2 (x7) by the fixed staging
- * convention the executors mirror. Slot layouts are the slot
- * table's, built by the callers. */
-#define LGPU_SPR_SRC_BANK 0
-#define LGPU_SPR_DST_BANK 2
+ * Table.md): operands are staged into SPR banks through the
+ * mapped window and results read back the same way. The bank
+ * assignment is the translator's convention: source bank 3
+ * (and bank 4 when the slot layout crosses slot 7, flagged in
+ * the tex word's aux source-second-bank bit), destination
+ * bank 5 -- one spr.map to base 3 maps source, second source
+ * and destination simultaneously (x8..x15 = bank 3,
+ * x16..x23 = bank 4, x24..x31 = bank 5), and the home banks
+ * 0..2 are never tex banks. The image handle rides in t1
+ * (x6, named by the word's rs1 field); the sampler handle
+ * rides in t2 (x7) -- pinned architecturally (grill item 3,
+ * 2026-12-14). Slot layouts are the slot table's, built by
+ * the callers. */
+#define LGPU_SPR_SRC_BANK 3
+#define LGPU_SPR_DST_BANK 5
 
+/* Window position register names at base 3: position 0 backs
+ * bank 3, position 1 bank 4, position 2 bank 5. */
+static const char *const lgpu_spr_pos0[8] = {
+   "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5"
+};
+static const char *const lgpu_spr_pos1[8] = {
+   "a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7"
+};
 static const char *const lgpu_spr_window[8] = {
    "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6"
 };
 
-/* One spr transfer word: funct7 = (aux<<5)|LGPU_SPRX_FUNCT5,
- * rs2 field = mask[4:0], rs1 field = bank, funct3 position =
- * mask[7:5], rd field = GPR base. */
+/* One spr window switch word (Landing 3): funct7 =
+ * (aux<<5)|LGPU_SPRS_FUNCT5, rs1 field = target base bank,
+ * funct3 / rs2 / rd = 0. */
 static uint32_t
-sprx_word(unsigned aux, unsigned bank, unsigned base, unsigned mask)
+sprmap_word(unsigned base, bool wait, bool divergent)
 {
-   return ((((aux << 5) | LGPU_SPRX_FUNCT5) & 0x7F) << 25) |
-          ((mask & 0x1F) << 20) | (bank << 15) |
-          (((mask >> 5) & 0x7) << 12) | (base << 7) |
-          LGPU_OP_CUSTOM1;
+   const unsigned aux = (wait ? LGPU_SPRS_AUX_WAIT : 0) |
+                        (divergent ? LGPU_SPRS_AUX_DIVERGENT : 0);
+   return ((((aux << 5) | LGPU_SPRS_FUNCT5) & 0x7F) << 25) |
+          ((base & 0x1F) << 15) | LGPU_OP_CUSTOM1;
+}
+
+/* Clobber set of a switch: the switch rewrites the whole
+ * window, so every window register is clobbered -- the
+ * barrier that keeps LLVM values out of the window across a
+ * mapping change. */
+static const char lgpu_sprmap_clobbers[] =
+   "~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},"
+   "~{x16},~{x17},~{x18},~{x19},~{x20},~{x21},~{x22},~{x23},"
+   "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
+   "~{memory}";
+
+/* One staging asm call: nout struct outputs (0 = void), nargs
+ * i32 inputs. */
+static LLVMValueRef
+emit_tex_asm(struct lgpu_xlate *x, const char *asm_text,
+             const char *constraints, LLVMValueRef *args,
+             unsigned nargs, unsigned nout)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef out_elem[5] = { i32, i32, i32, i32, i32 };
+   LLVMTypeRef ret_ty = nout
+      ? LLVMStructTypeInContext(x->ctx, out_elem, nout, false)
+      : LLVMVoidTypeInContext(x->ctx);
+   LLVMTypeRef param_ty[18];
+   for (unsigned i = 0; i < nargs; i++)
+      param_ty[i] = i32;
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(ret_ty, param_ty, nargs, false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text),
+                                           constraints,
+                                           strlen(constraints),
+                                           true, false,
+                                           LLVMInlineAsmDialectATT,
+                                           false);
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, nargs, "");
 }
 
 /* Stage slots[0..nslots) into the source bank span starting at
@@ -570,144 +618,126 @@ sprx_word(unsigned aux, unsigned bank, unsigned base, unsigned mask)
  * the caller builds the word). outs[] receives the readback
  * values (slots 0..nout-1; slot 4, when requested, is the stex
  * residency code). The asm inputs are the slot values followed
- * by the image and sampler handles. */
+ * by the image and sampler handles.
+ *
+ * Landing 3 staging form: ONE clobber-declared asm block does
+ * the whole sequence -- spr.map to the source base, load the
+ * slot values from the staging alloca into the window
+ * positions, load the handles into t1/t2, the tex word,
+ * spr.map.sync at the same base (the readback wait), store
+ * the destination position back to the alloca, spr.map home.
+ * The slot values and handles reach the block through the
+ * per-function staging alloca (x->tex_stage: slots at words
+ * 0..15, handles at 16/17, readback at 18..22), written by
+ * ordinary LLVM stores before the block and read by ordinary
+ * LLVM loads after it; the block's only register input is the
+ * alloca address, allocated outside its full-window clobber
+ * set.
+ *
+ * Why not move the values register-to-register across a
+ * sequence of smaller blocks (the form this replaced)? Any
+ * LLVM instruction materialized BETWEEN two blocks of the
+ * sequence may use a window register as scratch, because to
+ * the allocator a staged slot in a window register is a
+ * clobbered, dead value. That is exactly what the first
+ * Landing 3 build did wrong: in the min-lod texelFetch
+ * shaders the image-handle reload between the staging block
+ * and the tex block reused a0 -- bank 3's slot 2, holding the
+ * staged lod -- and every fetch read lod 0 (8 CTS cases,
+ * Pass->Fail, found in the Stage 6 differential; the L2
+ * bisect and the executor-side traces are in the landing
+ * record). A single block has no inter-block gap, and the
+ * values cross it through memory, where the ~{memory}
+ * clobber plus the block's side-effect flag keep the stores
+ * and loads ordered around it. The single block also keeps
+ * the ruled form literally: switch and use inside the same
+ * clobber-declared asm block; the operand-exhaustion
+ * objection to a single block applied to carrying the slot
+ * values as register operands, which the alloca removes.
+ * Switches emitted at nonzero divergent depth carry the
+ * divergent marker for the elimination pass. */
+static LLVMValueRef
+tex_stage_ptr(struct lgpu_xlate *x, unsigned idx)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef arr = LLVMArrayType2(i32, 24);
+   LLVMValueRef indices[2] = {
+      LLVMConstInt(LLVMInt32TypeInContext(x->ctx), 0, false),
+      LLVMConstInt(LLVMInt32TypeInContext(x->ctx), idx, false)
+   };
+   return LLVMBuildGEP2(x->bld, arr, x->tex_stage, indices, 2, "");
+}
+
 static void
 emit_tex_bank(struct lgpu_xlate *x, uint32_t word,
               LLVMValueRef slots[16], unsigned nslots,
               LLVMValueRef img_handle, LLVMValueRef samp_handle,
               LLVMValueRef outs[5], unsigned nout)
 {
-   char asm_text[4096];
-   int n = 0;
-   /* Stage: per 8-slot chunk, move the chunk's values into the
-    * window and issue two spr.st transfers (slots 0..3 of the
-    * chunk from window base x24, slots 4..7 from x28), each
-    * masked to the slots the chunk actually carries. */
-   for (unsigned chunk = 0; chunk * 8 < nslots; chunk++) {
-      const unsigned cbase = chunk * 8;
-      const unsigned cn = nslots - cbase < 8 ? nslots - cbase : 8;
-      for (unsigned j = 0; j < cn; j++) {
-         const int m = snprintf(asm_text + n, sizeof(asm_text) - n,
-                                "mv %s, $%u\n\t",
-                                lgpu_spr_window[j], nout + cbase + j);
-         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
-            xlate_fail(x, "tex asm overflow");
-            return;
-         }
-         n += m;
-      }
-      for (unsigned half = 0; half < 2; half++) {
-         unsigned mask = 0;
-         for (unsigned j = half * 4; j < cn && j < half * 4 + 4; j++)
-            mask |= 1u << (cbase % 8 + j);
-         if (!mask)
-            continue;
-         const uint32_t tw = sprx_word(LGPU_SPRX_AUX_ST,
-                                       LGPU_SPR_SRC_BANK + chunk,
-                                       24 + half * 4, mask);
-         const int m = snprintf(asm_text + n, sizeof(asm_text) - n,
-                                ".word 0x%08x\n\t", tw);
-         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
-            xlate_fail(x, "tex asm overflow");
-            return;
-         }
-         n += m;
-      }
-   }
-   {
-      const int m = snprintf(asm_text + n, sizeof(asm_text) - n,
-                             "mv t1, $%u\n\tmv t2, $%u\n\t"
-                             ".word 0x%08x",
-                             nout + nslots, nout + nslots + 1, word);
-      if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
-         xlate_fail(x, "tex asm overflow");
-         return;
-      }
-      n += m;
-   }
-   /* Readback: spr.ld.sync (the ordered read path for a bank
-    * with an outstanding tex op) into the window, then out. */
-   if (nout) {
-      unsigned mask = 0;
-      for (unsigned j = 0; j < nout && j < 4; j++)
-         mask |= 1u << j;
-      const uint32_t tw = sprx_word(LGPU_SPRX_AUX_LD_SYNC,
-                                    LGPU_SPR_DST_BANK, 24, mask);
-      int m = snprintf(asm_text + n, sizeof(asm_text) - n,
-                       "\n\t.word 0x%08x", tw);
-      if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
-         xlate_fail(x, "tex asm overflow");
-         return;
-      }
-      n += m;
-      if (nout > 4) {
-         const uint32_t tw2 = sprx_word(LGPU_SPRX_AUX_LD_SYNC,
-                                        LGPU_SPR_DST_BANK, 28, 0x10);
-         m = snprintf(asm_text + n, sizeof(asm_text) - n,
-                      "\n\t.word 0x%08x", tw2);
-         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
-            xlate_fail(x, "tex asm overflow");
-            return;
-         }
-         n += m;
-      }
-      for (unsigned j = 0; j < nout; j++) {
-         m = snprintf(asm_text + n, sizeof(asm_text) - n,
-                      "\n\tmv $%u, %s", j,
-                      lgpu_spr_window[j < 4 ? j : 4]);
-         if (m < 0 || (size_t)m >= sizeof(asm_text) - n) {
-            xlate_fail(x, "tex asm overflow");
-            return;
-         }
-         n += m;
-      }
-   }
+   const bool divergent = x->divergent_depth != 0;
    LLVMTypeRef i32 = int_type(x, 32);
-   LLVMTypeRef out_elem[5] = { i32, i32, i32, i32, i32 };
-   LLVMTypeRef ret_ty = nout
-      ? LLVMStructTypeInContext(x->ctx, out_elem, nout, false)
-      : LLVMVoidTypeInContext(x->ctx);
-   LLVMTypeRef param_ty[18];
-   for (unsigned i = 0; i < nslots + 2; i++)
-      param_ty[i] = i32;
-   LLVMTypeRef asm_ty =
-      LLVMFunctionType(ret_ty, param_ty, nslots + 2, false);
-   char constraints[512];
-   int cn2 = 0;
-   for (unsigned j = 0; j < nout; j++) {
-      const int m = snprintf(constraints + cn2,
-                             sizeof(constraints) - cn2, "=r,");
-      if (m < 0 || (size_t)m >= sizeof(constraints) - cn2) {
-         xlate_fail(x, "tex asm overflow");
-         return;
-      }
-      cn2 += m;
+   char asm_text[2048];
+   char constraints[640];
+   int n = 0;
+
+   for (unsigned j = 0; j < nslots; j++)
+      LLVMBuildStore(x->bld, slots[j], tex_stage_ptr(x, j));
+   LLVMBuildStore(x->bld, img_handle, tex_stage_ptr(x, 16));
+   LLVMBuildStore(x->bld, samp_handle, tex_stage_ptr(x, 17));
+
+   /* Switch to the staging triple (always-switch form). */
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 ".word 0x%08x",
+                 sprmap_word(LGPU_SPR_SRC_BANK, false, divergent));
+   /* Load the staged slots into their window positions:
+    * slots 0..7 to position 0 (bank 3), 8..15 to position 1
+    * (bank 4). */
+   for (unsigned j = 0; j < nslots; j++) {
+      const char *reg = j < 8 ? lgpu_spr_pos0[j] : lgpu_spr_pos1[j - 8];
+      n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                    "\n\tlw %s, %u($0)", reg, j * 4);
    }
-   for (unsigned i = 0; i < nslots + 2; i++) {
-      const int m = snprintf(constraints + cn2,
-                             sizeof(constraints) - cn2, "r,");
-      if (m < 0 || (size_t)m >= sizeof(constraints) - cn2) {
-         xlate_fail(x, "tex asm overflow");
-         return;
-      }
-      cn2 += m;
+   /* Handles: image in t1, sampler in t2 (grill item 3 pin). */
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 "\n\tlw t1, 64($0)\n\tlw t2, 68($0)");
+   /* The tex-class word. */
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 "\n\t.word 0x%08x", word);
+   /* Readback: spr.map.sync at the same base is the wait for
+    * the destination bank (the successor of spr.ld.sync's
+    * ordered read), then store the destination position to
+    * the alloca's readback words. */
+   if (nout) {
+      n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                    "\n\t.word 0x%08x",
+                    sprmap_word(LGPU_SPR_SRC_BANK, true, divergent));
+      for (unsigned j = 0; j < nout; j++)
+         n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                       "\n\tsw %s, %u($0)",
+                       lgpu_spr_window[j < 4 ? j : 4], 72 + j * 4);
    }
-   snprintf(constraints + cn2, sizeof(constraints) - cn2,
-            "~{x24},~{x25},~{x26},~{x27},~{x28},~{x29},~{x30},~{x31},"
-            "~{x6},~{x7},~{memory}");
-   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
-                                           strlen(asm_text), constraints,
-                                           strlen(constraints), true, false,
-                                           LLVMInlineAsmDialectATT, false);
-   LLVMValueRef args[18];
-   for (unsigned i = 0; i < nslots; i++)
-      args[i] = slots[i];
-   args[nslots] = img_handle;
-   args[nslots + 1] = samp_handle;
-   LLVMValueRef call =
-      LLVMBuildCall2(x->bld, asm_ty, asm_val, args, nslots + 2, "");
+   /* Switch back home: every staging sequence leaves the
+    * mapping at base 0, the translator's standing invariant
+    * for all other emission. */
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 "\n\t.word 0x%08x", sprmap_word(0, false, divergent));
+   if (n < 0 || (size_t)n >= sizeof(asm_text)) {
+      xlate_fail(x, "tex asm overflow");
+      return;
+   }
+   /* The block writes t1/t2 (the handle registers) as well as
+    * the whole window: x6/x7 must be in the clobber set, or
+    * the allocator may keep a live value in t1 across the
+    * block -- or allocate the staging base itself to t2,
+    * which the sampler load then destroys before the
+    * readback stores use it as their base. */
+   snprintf(constraints, sizeof(constraints), "r,~{x6},~{x7},%s",
+            lgpu_sprmap_clobbers);
+   LLVMValueRef base = LLVMBuildPtrToInt(x->bld, x->tex_stage, i32, "");
+   emit_tex_asm(x, asm_text, constraints, &base, 1, 0);
+
    for (unsigned j = 0; j < nout; j++)
-      outs[j] = LLVMBuildExtractValue(x->bld, call, j, "");
+      outs[j] = LLVMBuildLoad2(x->bld, i32, tex_stage_ptr(x, 18 + j), "");
 }
 
 /* The tex word for the bank model: funct7 = (aux<<5)|tag with
@@ -5799,6 +5829,9 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
             x->def_slots[i * NIR_MAX_VEC_COMPONENTS + c] =
                LLVMBuildAlloca(x->bld, LLVMInt64TypeInContext(x->ctx), "");
       }
+      x->tex_stage = LLVMBuildArrayAlloca(
+         x->bld, LLVMInt32TypeInContext(x->ctx),
+         LLVMConstInt(LLVMInt32TypeInContext(x->ctx), 24, false), "");
       if (x->regs) {
          for (unsigned i = 0; i < LGPU_MAX_DEFS; i++) {
             if (!x->regs[i].present)
@@ -6649,6 +6682,9 @@ codegen(struct lgpu_xlate *x)
          prog = NULL;
       }
    }
+
+   if (prog)
+      lgpu_sprmap_eliminate(prog->words, prog->n_words);
 
    next_attempt:;
    } /* codegen attempt loop */

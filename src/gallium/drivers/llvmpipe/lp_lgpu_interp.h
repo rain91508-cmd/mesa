@@ -164,19 +164,30 @@ struct lp_lgpu_warp_state {
 
    /* SPR scratchpad register space (Landing 2): 256 strictly
     * 32-bit registers per lane, 32 banks of 8 slots, indexed
-    * [lane][bank * 8 + slot]. Only spr transfers, spr push/pop
-    * and texture-unit instructions touch it; no ALU operates on
-    * it. spr_busy is the per-bank outstanding-operation bitmask
-    * (design section 1.4: one outstanding op per bank): a bit is
-    * set for the duration of a tex/stex/iatom execution naming
-    * that destination bank and cleared when it completes. This
-    * interpreter executes texture ops synchronously, so no bit
-    * is ever set at an instruction boundary; the sync transfer
-    * form therefore always finds the named bank's operation
+    * [lane][bank * 8 + slot]. Landing 3 access model: ordinary
+    * instructions reach it through the GPR window (x8..x31
+    * alias the mapped triple, below); spr push/pop and
+    * texture-unit instructions address it directly; no ALU
+    * operates on spr storage itself. spr_busy is the per-bank
+    * outstanding-operation bitmask (design section 1.4: one
+    * outstanding op per bank): a bit is set for the duration
+    * of a tex/stex/iatom execution naming that destination
+    * bank and cleared when it completes. This interpreter
+    * executes texture ops synchronously, so no bit is ever
+    * set at an instruction boundary; the sync switch form
+    * therefore always finds the named banks' operations
     * complete -- the "tex result" of the design's two legal
     * outcomes for a racy plain read (section 1.3). */
    uint32_t spr[LP_LGPU_WARP_WIDTH][LP_LGPU_SPR_REGS];
    uint32_t spr_busy;
+
+   /* Landing 3: per-lane window base bank (CSR lgpu.sprmap,
+    * 0x8DA); reset 0, as the whole state is zero-initialized.
+    * x[l][8..31] is the mapped triple's cache and spr[][] is
+    * the canonical storage; the flush / load / sync discipline
+    * at the tex, push/pop and switch points lives in
+    * lp_lgpu_interp.c (spr_flush_lane and friends). */
+   uint8_t spr_base[LP_LGPU_WARP_WIDTH];
 
    uint32_t initial_mask;          /**< lanes active at warp launch */
    uint32_t initial_dead;          /**< lanes born dead (helpers): they
