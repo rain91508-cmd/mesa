@@ -2901,9 +2901,13 @@ emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 }
 
 /* Shared gates for the bindless image family: FS/CS only (the VS
- * param block has no handle area), no MS/subpass images (the tex
- * paths carry no sample index), and the handle src must have been
- * traced to a slot by the prepass. */
+ * param block has no handle area), no subpass images, and the
+ * handle src must have been traced to a slot by the prepass.
+ * Multisample images are in scope since the sample-stride
+ * landing (gates item 2): the per-sample stride is published in
+ * the tex service's side table and each form stages the sample
+ * index (load: the level/sample slot, slot table section 4;
+ * store/atomic: source-bank slot 3). */
 static bool
 image_op_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
                 int *out_slot)
@@ -2917,16 +2921,6 @@ image_op_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
    if (dim == GLSL_SAMPLER_DIM_SUBPASS ||
        dim == GLSL_SAMPLER_DIM_SUBPASS_MS) {
       xlate_fail(x, "image op on subpass image outside subset");
-      return false;
-   }
-   if (dim == GLSL_SAMPLER_DIM_MS) {
-      /* Per-sample image ops are parked: the load/store execution
-       * addresses texels from the 32-byte descriptor, which carries
-       * no sample stride (llvmpipe keeps it in the JIT image state's
-       * sample_stride, unpublished), so a translated load would
-       * read sample 0's plane for every index.  txf_ms is the
-       * landed MS form; it rides the tex fetch path instead. */
-      xlate_fail(x, "image op on MS image outside subset");
       return false;
    }
    nir_def *hdef = instr->src[0].ssa;
@@ -3062,12 +3056,27 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
       }
       slots[c] = v;
    }
-   LLVMValueRef lod_bits = def_comp_as(x, instr->src[3].ssa, 0, false);
-   if (!lod_bits) {
-      xlate_fail(x, "image load lod source missing");
-      return;
+   if (nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_MS) {
+      /* MS load: the post-coordinate slot carries the sample index
+       * (slot table section 4: one slot serves the level and the
+       * sample index; the descriptor decides which). The lod
+       * source is the level-0 convention for MS images and is not
+       * staged. */
+      LLVMValueRef sample_bits =
+         def_comp_as(x, instr->src[2].ssa, 0, false);
+      if (!sample_bits) {
+         xlate_fail(x, "image load sample source missing");
+         return;
+      }
+      slots[ncoord] = sample_bits;
+   } else {
+      LLVMValueRef lod_bits = def_comp_as(x, instr->src[3].ssa, 0, false);
+      if (!lod_bits) {
+         xlate_fail(x, "image load lod source missing");
+         return;
+      }
+      slots[ncoord] = lod_bits;
    }
-   slots[ncoord] = lod_bits;
    /* The callback probes three offset slots past the level
     * slot; stage zeros through them (image loads carry no
     * offset operand). */
@@ -3118,6 +3127,13 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
    nir_def *coord_def = instr->src[1].ssa;
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
    const bool array = nir_intrinsic_image_array(instr);
+   if (dim == GLSL_SAMPLER_DIM_MS && lod_val) {
+      /* An MS image has a single level and a single published
+       * entry; the handle-offset-by-lod convention would name
+       * another image's entry. Valid MS stores carry lod 0. */
+      xlate_fail(x, "image store on MS image with nonzero lod outside subset");
+      return;
+   }
    LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
    LLVMValueRef cx = def_comp_as(x, coord_def, 0, false);
    LLVMValueRef cy = zero, cz = zero;
@@ -3127,6 +3143,7 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
          cz = def_comp_as(x, coord_def, 1, false);
       break;
    case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_MS:
       cy = def_comp_as(x, coord_def, 1, false);
       if (array)
          cz = def_comp_as(x, coord_def, 2, false);
@@ -3198,7 +3215,18 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
          data_bits[c] = zero;
       }
    }
-   LLVMValueRef coord_bits[4] = { cx, cy, cz, zero };
+   LLVMValueRef sample_bits = zero;
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      sample_bits = def_comp_as(x, instr->src[2].ssa, 0, false);
+      if (!sample_bits) {
+         xlate_fail(x, "image store sample source missing");
+         return;
+      }
+   }
+   /* Slot 3 carries the sample index for MS stores (zero for
+    * every other dim, as staged before the stride landing); the
+    * service adds sample * img_entry_sample_stride. */
+   LLVMValueRef coord_bits[4] = { cx, cy, cz, sample_bits };
    LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
    if (lod_val) {
       img_handle = LLVMBuildAdd(
@@ -3310,6 +3338,7 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
          cz = def_comp_as(x, coord_def, 1, false);
       break;
    case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_MS:
       cy = def_comp_as(x, coord_def, 1, false);
       if (array)
          cz = def_comp_as(x, coord_def, 2, false);
@@ -3346,7 +3375,18 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
       xlate_fail(x, "image atomic coord source missing");
       return;
    }
-   LLVMValueRef coord_bits[4] = { cx, cy, cz, zero };
+   LLVMValueRef sample_bits = zero;
+   if (dim == GLSL_SAMPLER_DIM_MS) {
+      sample_bits = def_comp_as(x, instr->src[2].ssa, 0, false);
+      if (!sample_bits) {
+         xlate_fail(x, "image atomic sample source missing");
+         return;
+      }
+   }
+   /* Slot 3 carries the sample index for MS atomics, as for
+    * tex.store; the service adds sample *
+    * img_entry_sample_stride. */
+   LLVMValueRef coord_bits[4] = { cx, cy, cz, sample_bits };
    /* The swap intrinsic's operand order is the SPIR-V
     * OpAtomicCompareExchange order: src[3] is the COMPARATOR and
     * src[4] is the value (gallivm passes src[3] as the cmpxchg

@@ -480,11 +480,18 @@ lp_lgpu_spr_wr(struct lp_lgpu_warp_state *w, unsigned l,
  * strides and dims are that level's). Landing 2: the operands
  * sit in the SOURCE SPR bank (slot table section 6: axis
  * coordinates at slots 0..2, the value components anchored at
- * slots 4..7) as raw bits; the pack follows the image
+ * slots 4..7) as raw bits; for a multisample image the sample
+ * index rides slot 3 -- the post-coordinate slot, free for the
+ * 2D / 2D-array shapes that are the only MS shapes -- and the
+ * address gains sample * img_entry_sample_stride, the side-table
+ * stride the 32-byte descriptor does not carry. The pack
+ * follows the image
  * format's class (pure uint / pure sint / float) — the same choice
  * the native image op makes from the shader's src type, which
  * valid shaders keep in agreement with the format. Out-of-range
- * coordinates discard the write (image-store semantics); dead
+ * coordinates discard the write (image-store semantics), and so
+ * does an out-of-range sample index -- the discard gallivm's
+ * out_of_bounds predication applies to the same access; dead
  * (helper/killed) and exited lanes never write — a store is a
  * side effect, not data flow. The descriptor's base_va is a GPU
  * address; it is translated through the warp's region table to
@@ -516,15 +523,23 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
       const int32_t cx = (int32_t)lp_lgpu_spr_rd(w, l, bank, 0);
       const int32_t cy = (int32_t)lp_lgpu_spr_rd(w, l, bank, 1);
       const int32_t cz = (int32_t)lp_lgpu_spr_rd(w, l, bank, 2);
+      const int32_t sample = (int32_t)lp_lgpu_spr_rd(w, l, bank, 3);
       if (cx < 0 || cy < 0 || cz < 0 ||
           (uint32_t)cx >= desc->width || (uint32_t)cy >= desc->height ||
-          (uint32_t)cz >= desc->depth)
+          (uint32_t)cz >= desc->depth ||
+          sample < 0 ||
+          (uint32_t)sample >=
+             (ctx->img_entry_samples[img_entry] > 0
+                 ? ctx->img_entry_samples[img_entry]
+                 : 1))
          continue;
       const enum pipe_format format = funcs->state.static_state.format;
       uint8_t *tex_base = lp_lgpu_host_ptr(w, (uint32_t)desc->base_va, 1);
       if (!tex_base)
          return false;
       uint8_t *dst = tex_base +
+                     (size_t)sample *
+                        ctx->img_entry_sample_stride[img_entry] +
                      (size_t)cz * desc->img_stride +
                      (size_t)cy * desc->row_stride +
                      (size_t)cx * util_format_get_blocksize(format);
@@ -803,7 +818,9 @@ lp_lgpu_iatom_rmw64(uint64_t *word, unsigned funct3, unsigned aux,
  * Addressing and lane discipline mirror tex.store: the handle
  * names the level entry itself (there is no lod operand).
  * Landing 2 (slot table section 8): the source bank carries the
- * axis coords at slots 0..2; for a 32-bit texel the value
+ * axis coords at slots 0..2 and, for a multisample image, the
+ * sample index at slot 3 (addressing as in tex.store); for a
+ * 32-bit texel the value
  * operand is at slot 4 and the compare operand at slot 5, while
  * a 64-bit texel takes the value pair at slots 4..5 and the
  * compare pair at slots 6..7 (low word first); out-of-range
@@ -892,15 +909,23 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
          const int32_t cx = (int32_t)lp_lgpu_spr_rd(w, l, bank, 0);
          const int32_t cy = (int32_t)lp_lgpu_spr_rd(w, l, bank, 1);
          const int32_t cz = (int32_t)lp_lgpu_spr_rd(w, l, bank, 2);
+         const int32_t sample = (int32_t)lp_lgpu_spr_rd(w, l, bank, 3);
          if (cx >= 0 && cy >= 0 && cz >= 0 &&
              (uint32_t)cx < desc->width &&
              (uint32_t)cy < desc->height &&
-             (uint32_t)cz < desc->depth) {
+             (uint32_t)cz < desc->depth &&
+             sample >= 0 &&
+             (uint32_t)sample <
+                (ctx->img_entry_samples[img_entry] > 0
+                    ? ctx->img_entry_samples[img_entry]
+                    : 1)) {
             uint8_t *tex_base =
                lp_lgpu_host_ptr(w, (uint32_t)desc->base_va, 1);
             if (!tex_base)
                return false;
             uint8_t *texel = tex_base +
+               (size_t)sample *
+                  ctx->img_entry_sample_stride[img_entry] +
                (size_t)cz * desc->img_stride +
                (size_t)cy * desc->row_stride +
                (size_t)cx * util_format_get_blocksize(format) +
@@ -1466,13 +1491,15 @@ static uint32_t
 lp_lgpu_entry_base_va(struct lp_lgpu_launch_regions *lr,
                       const uint8_t *tex_base, uint32_t row_stride,
                       uint32_t img_stride, uint32_t height,
-                      uint32_t depth)
+                      uint32_t depth, size_t extent_floor)
 {
    size_t extent = (size_t)img_stride * (depth ? depth : 1);
    if (!extent)
       extent = (size_t)row_stride * (height ? height : 1);
    if (!extent)
       extent = 64;
+   if (extent < extent_floor)
+      extent = extent_floor;
    return lp_lgpu_launch_add(lr, tex_base, extent);
 }
 
@@ -1556,7 +1583,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                (img_table + ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
             d->base_va = lp_lgpu_entry_base_va(
                lr, (const uint8_t *)(uintptr_t)ji->base,
-               ji->row_stride, ji->img_stride, ji->height, ji->depth);
+               ji->row_stride, ji->img_stride, ji->height, ji->depth,
+               ji->num_samples > 1
+                  ? (size_t)(ji->num_samples - 1) * ji->sample_stride
+                  : 0);
             if (!d->base_va)
                return false;
             d->row_stride = ji->row_stride;
@@ -1574,6 +1604,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_samples[ctx->nr_img_entries] =
                ji->num_samples;
+            ctx->img_entry_sample_stride[ctx->nr_img_entries] =
+               ji->num_samples > 1 ? ji->sample_stride : 0;
             struct lp_jit_texture *dyn =
                &ctx->img_entry_dyn[ctx->nr_img_entries];
             memset(dyn, 0, sizeof(*dyn));
@@ -1585,6 +1617,18 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             dyn->img_stride[0] = ji->img_stride;
             dyn->first_level = 0;
             dyn->last_level = 0;
+            if (ji->num_samples > 1) {
+               /* MS storage image: give the synthesized fetch
+                * state the encoding lp_jit_texture_from_pipe gives
+                * a sampled MS texture -- nr_samples in last_level
+                * and the per-sample byte stride in the
+                * SAMPLE_STRIDE mip slot -- so the fetch path's MS
+                * detection fires for tex.load and gallivm
+                * addresses per-sample, exactly as for txf_ms. */
+               dyn->last_level = ji->num_samples;
+               dyn->mip_offsets[LP_JIT_TEXTURE_SAMPLE_STRIDE] =
+                  ji->sample_stride;
+            }
             params[first_handle_w + s] =
                (uint32_t)ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
             ctx->nr_img_entries++;
@@ -1628,7 +1672,9 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             d->base_va = lp_lgpu_entry_base_va(
                lr, (const uint8_t *)tex_base + jt->mip_offsets[0],
                jt->row_stride[0], jt->img_stride[0],
-               jt->height, jt->depth);
+               jt->height, jt->depth,
+               (size_t)(jt->last_level - 1) *
+                  jt->mip_offsets[LP_JIT_TEXTURE_SAMPLE_STRIDE]);
             if (!d->base_va)
                return false;
             d->row_stride = jt->row_stride[0];
@@ -1645,6 +1691,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_samples[ctx->nr_img_entries] =
                (uint32_t)jt->last_level;
+            ctx->img_entry_sample_stride[ctx->nr_img_entries] =
+               jt->mip_offsets[LP_JIT_TEXTURE_SAMPLE_STRIDE];
             ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
             ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
             if (desc->texture.residency)
@@ -1665,7 +1713,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                jt->height >> l ? jt->height >> l : 1,
                target == PIPE_TEXTURE_3D
                   ? (jt->depth >> l ? jt->depth >> l : 1)
-                  : jt->depth);
+                  : jt->depth, 0);
             if (!d->base_va)
                return false;
             d->row_stride = jt->row_stride[l];
@@ -1683,6 +1731,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                entry_target;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
             ctx->img_entry_samples[ctx->nr_img_entries] = 1;
+            ctx->img_entry_sample_stride[ctx->nr_img_entries] = 0;
             ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
             ctx->img_entry_dyn[ctx->nr_img_entries].base = tex_base;
             if (desc->texture.residency)

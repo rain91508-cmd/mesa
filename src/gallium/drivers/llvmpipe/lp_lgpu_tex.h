@@ -113,6 +113,16 @@ struct lp_lgpu_tex_ctx {
     * dynamic state (last_level under a level-zero-only view),
     * else 1. */
    uint32_t img_entry_samples[LP_LGPU_MAX_IMG_ENTRIES];
+   /* Per-entry sample stride for multisample images (gates item
+    * 2, ruled 2026-12-14): the byte distance between consecutive
+    * sample planes of the entry's texel backing, published beside
+    * the entries like img_entry_samples[] because the 32-byte
+    * descriptor does not carry it. The descriptor-addressed paths
+    * (tex.store, iatom) add sample_index * stride to the texel
+    * address; the fetch path reads the same value from the entry's
+    * dynamic state instead. Zero for single-sample entries, where
+    * the term is identically zero. */
+   uint32_t img_entry_sample_stride[LP_LGPU_MAX_IMG_ENTRIES];
    /* Shader-visible texture target per entry (PIPE_TEXTURE_*),
     * published by the table build from the program's tex-slot
     * record (the translator's NIR dimensionality), falling back
