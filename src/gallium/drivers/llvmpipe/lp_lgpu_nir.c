@@ -203,7 +203,9 @@ struct lgpu_xlate {
    LLVMBasicBlockRef exit_bb;
    bool *def_slotted;              /* [LGPU_MAX_DEFS] */
    LLVMValueRef *def_slots;        /* [LGPU_MAX_DEFS * 4] i64 allocas */
-   LLVMValueRef tex_stage;         /* [24 x i32] Landing 3 tex staging alloca */
+   LLVMValueRef tex_stage;         /* [24 x i32] Landing 3 tex staging
+                                    * alloca, created lazily at the first
+                                    * tex-class op (tex_stage_ptr) */
    /* M5: array registers. nir_lower_reg_intrinsics_to_ssa lowers
     * only scalar registers (num_array_elems == 0); array registers
     * (the BVH build kernels' local arrays, indexed dynamically)
@@ -661,6 +663,29 @@ tex_stage_ptr(struct lgpu_xlate *x, unsigned idx)
 {
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef arr = LLVMArrayType2(i32, 24);
+   if (!x->tex_stage) {
+      /* First tex-class op in this shader: create the staging
+       * alloca, positioned in the entry block. Landing 3 created
+       * it unconditionally in begin_block, which put a 96-byte
+       * stack frame on EVERY shader, tex-free ones included;
+       * a shader with no tex op carries no staging frame. */
+      LLVMBasicBlockRef cur = LLVMGetInsertBlock(x->bld);
+      LLVMBasicBlockRef entry = x->block_bb[0];
+      LLVMValueRef term = LLVMGetBasicBlockTerminator(entry);
+      /* Position before the entry block's terminator if it has
+       * one: LLVMPositionBuilderAtEnd would append the alloca
+       * AFTER a completed block's terminator -- invalid IR the
+       * backend later dies on (seen on tex ops first reached
+       * under control flow). */
+      if (term)
+         LLVMPositionBuilderBefore(x->bld, term);
+      else
+         LLVMPositionBuilderAtEnd(x->bld, entry);
+      x->tex_stage = LLVMBuildArrayAlloca(
+         x->bld, i32, LLVMConstInt(LLVMInt32TypeInContext(x->ctx),
+                                   24, false), "");
+      LLVMPositionBuilderAtEnd(x->bld, cur);
+   }
    LLVMValueRef indices[2] = {
       LLVMConstInt(LLVMInt32TypeInContext(x->ctx), 0, false),
       LLVMConstInt(LLVMInt32TypeInContext(x->ctx), idx, false)
@@ -1691,7 +1716,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    }
    const unsigned ntexel = t->def.num_components - (sparse ? 1 : 0);
    nir_src *coord_src = NULL, *lod_src = NULL, *off_src = NULL,
-           *ms_src = NULL, *cmp_src = NULL;
+           *ms_src = NULL, *cmp_src = NULL, *minlod_src = NULL;
    nir_def *img_def = NULL, *samp_def = NULL;
    for (unsigned i = 0; i < t->num_srcs; i++) {
       switch (t->src[i].src_type) {
@@ -1714,6 +1739,19 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
             return;
          }
          lod_src = &t->src[i].src;
+         break;
+      case nir_tex_src_min_lod:
+         /* Sampled forms only: the presence channel is the
+          * word's aux MINLOD flag (ruling, 2026-12-14), which
+          * gather cannot carry (its aux is the component
+          * selector) and fetch/load have no use for. */
+         if (funct3 != LGPU_TEX_F3_SAMPLE &&
+             funct3 != LGPU_TEX_F3_SAMPLE_LOD &&
+             funct3 != LGPU_TEX_F3_SAMPLE_BIAS) {
+            xlate_fail(x, "tex min-lod src on non-sampled op");
+            return;
+         }
+         minlod_src = &t->src[i].src;
          break;
       case nir_tex_src_bias:
          if (funct3 != LGPU_TEX_F3_SAMPLE_BIAS) {
@@ -1754,7 +1792,9 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
     * (NIR's coord components are already in exactly that
     * order), then the lod/bias scalar (sample_lod/sample_bias)
     * or the level/sample-index scalar (fetch), then the shadow
-    * comparator, then the texel offsets. The interpreter
+    * comparator, then the min-lod (sampled forms carrying one;
+    * its presence is flagged in the word's aux, not derivable
+    * from the layout), then the texel offsets. The interpreter
     * callback computes the same positions from the form and
     * the descriptor target. The 1D-array layer move the old
     * x-group staging needed is the callback's business now: the
@@ -1813,6 +1853,16 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       }
       slots[pos++] =
          LLVMBuildBitCast(x->bld, cv, int_type(x, 32), "");
+   }
+   if (minlod_src) {
+      LLVMValueRef v = def_comp_as(x, minlod_src->ssa, 0, true);
+      if (!v) {
+         xlate_fail(x, "tex min-lod source missing");
+         return;
+      }
+      slots[pos++] =
+         LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
+      aux |= LGPU_TEX_AUX_MINLOD;
    }
    const unsigned off_pos = pos;
    if (off_src) {
@@ -5829,9 +5879,7 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
             x->def_slots[i * NIR_MAX_VEC_COMPONENTS + c] =
                LLVMBuildAlloca(x->bld, LLVMInt64TypeInContext(x->ctx), "");
       }
-      x->tex_stage = LLVMBuildArrayAlloca(
-         x->bld, LLVMInt32TypeInContext(x->ctx),
-         LLVMConstInt(LLVMInt32TypeInContext(x->ctx), 24, false), "");
+      /* x->tex_stage is created lazily by tex_stage_ptr. */
       if (x->regs) {
          for (unsigned i = 0; i < LGPU_MAX_DEFS; i++) {
             if (!x->regs[i].present)

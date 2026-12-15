@@ -43,7 +43,7 @@
 
 /* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op;
  * Landing 2 bank model: rd = destination SPR bank, rs2 = source SPR
- * bank, rs1 = image-handle register; aux = second-bank flags
+ * bank, rs1 = image-handle register; aux = SRC2 / MINLOD flags
  * (gather: component selector). funct3 7 freed (dquery group). */
 #define LGPU_TEX_FUNCT5 0x03u
 #define LGPU_TEX_F3_SAMPLE 0u
@@ -54,7 +54,7 @@
 #define LGPU_TEX_F3_LOAD 5u
 #define LGPU_TEX_F3_STORE 6u
 #define LGPU_TEX_AUX_SRC2 1u
-#define LGPU_TEX_AUX_DST2 2u
+#define LGPU_TEX_AUX_MINLOD 2u
 
 /* iatom group (custom-1, funct7 = (aux<<5)|LGPU_IATOM_FUNCT5;
  * funct3 = op family, aux = form within the family;

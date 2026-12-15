@@ -188,19 +188,21 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
 
    /* Wrapper: void fn(const lp_jit_resources *res, const float *coords,
     *                  const float *lod, const int32_t *offsets,
-    *                  const int32_t *ms_index, float *out) */
+    *                  const int32_t *ms_index, const float *min_lod,
+    *                  float *out) */
    LLVMTypeRef ptr_ty = LLVMPointerType(LLVMInt8TypeInContext(gallivm->context), 0);
-   LLVMTypeRef param_ty[6] = { ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty,
-                               ptr_ty };
+   LLVMTypeRef param_ty[7] = { ptr_ty, ptr_ty, ptr_ty, ptr_ty, ptr_ty,
+                               ptr_ty, ptr_ty };
    LLVMTypeRef fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(gallivm->context),
-                                        param_ty, 6, false);
+                                        param_ty, 7, false);
    LLVMValueRef function = LLVMAddFunction(gallivm->module, "lgpu_sample", fn_ty);
    LLVMValueRef res_ptr = LLVMGetParam(function, 0);
    LLVMValueRef coords_ptr = LLVMGetParam(function, 1);
    LLVMValueRef lod_ptr = LLVMGetParam(function, 2);
    LLVMValueRef offsets_ptr = LLVMGetParam(function, 3);
    LLVMValueRef ms_ptr = LLVMGetParam(function, 4);
-   LLVMValueRef out_ptr = LLVMGetParam(function, 5);
+   LLVMValueRef min_lod_ptr = LLVMGetParam(function, 5);
+   LLVMValueRef out_ptr = LLVMGetParam(function, 6);
 
    LLVMBuilderRef old_builder = gallivm->builder;
    LLVMBasicBlockRef block =
@@ -265,13 +267,23 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
       LLVMTypeRef ivec_ty = lp_build_vec_type(gallivm, lp_int_type(type));
       ms_index = LLVMBuildLoad2(gallivm->builder, ivec_ty, ms_ptr, "");
    }
+   /* The shader min-lod operand (the MIN_LOD key): a per-lane
+    * float vector, consumed by lp_build_sample_soa_code exactly
+    * as in the native handle path (lp_texture_handle.c) -- it
+    * raises the computed lod's floor inside the lod selector. */
+   LLVMValueRef min_lod = NULL;
+   if (sample_key & LP_SAMPLER_MIN_LOD) {
+      min_lod = LLVMBuildLoad2(gallivm->builder,
+                               lp_build_vec_type(gallivm, type),
+                               min_lod_ptr, "");
+   }
 
    LLVMValueRef texel_out[5] = { 0 };
    lp_build_sample_soa_code(gallivm, tex_state, samp_state, dynamic_state,
                             type, sample_key, tex_unit, samp_unit,
                             cs.jit_resources_type, res_ptr,
                             cs.jit_cs_thread_data_type, NULL,
-                            coords, offsets, NULL, lod, NULL, ms_index,
+                            coords, offsets, NULL, lod, min_lod, ms_index,
                             texel_out);
 
    for (unsigned c = 0; c < 4; c++) {
@@ -1027,8 +1039,9 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
     * at the slot-table positions (docs/LGPU_SPR_Slot_Table.md):
     * spatial coords first, then the array layer, then the
     * lod/bias or level/sample-index scalar, then the shadow
-    * comparator, then the texel offsets -- packed by presence in
-    * that canonical order. The per-group slot positions are
+    * comparator, then the min-lod (sampled forms, per the aux
+    * MINLOD flag), then the texel offsets -- packed by presence
+    * in that canonical order. The per-group slot positions are
     * computed in the group key resolution below from the form
     * and the group's descriptor target. Results land at
     * destination slots 0..3; stex forms also write the residency
@@ -1039,6 +1052,19 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
                          f3 == LGPU_TEX_F3_LOAD;
    const bool has_lod = f3 == LGPU_TEX_F3_SAMPLE_LOD ||
                         f3 == LGPU_TEX_F3_SAMPLE_BIAS || is_fetch;
+   /* Min-lod presence (user ruling, 2026-12-14): for the sampled
+    * forms the word's aux MINLOD flag says the shader's min-lod
+    * operand is staged in the source layout (after the
+    * comparator, before the offsets). The layout alone cannot
+    * carry the fact -- a staged min-lod is bit-indistinguishable
+    * from a first texel offset -- so every slot position after
+    * it derives from the flag. Gather's aux is the component
+    * selector and fetch/load stage no min-lod: the flag is read
+    * only for the three sampled forms (tex and stex groups). */
+   const bool has_minlod =
+      (f3 == LGPU_TEX_F3_SAMPLE || f3 == LGPU_TEX_F3_SAMPLE_LOD ||
+       f3 == LGPU_TEX_F3_SAMPLE_BIAS) &&
+      (op->aux & LGPU_TEX_AUX_MINLOD);
    if (lp_lgpu_tex_vector_length() != 8)
       return false;
 
@@ -1096,6 +1122,7 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
       unsigned layer_row; /* gallivm coord row carrying the layer */
       unsigned lod_slot; /* SPR slot of the lod/level/sample scalar */
       unsigned cmp_slot; /* SPR slot of the shadow comparator */
+      unsigned minlod_slot; /* SPR slot of the min-lod operand */
       unsigned off_slot; /* SPR slot of offset component 0 */
    } groups[LP_LGPU_WARP_WIDTH];
    unsigned nr_groups = 0;
@@ -1207,8 +1234,8 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
        * trusted to carry the layout): the coordinate block is
        * the spatial coords
        * plus the array layer when the target has one; the
-       * lod/level/sample scalar, the comparator and the offsets
-       * follow in canonical order. The gallivm layer row is the
+       * lod/level/sample scalar, the comparator, the min-lod
+       * and the offsets follow in canonical order. The gallivm layer row is the
        * row the native path reads the layer from: 2 for 1D and
        * 2D arrays, 3 for cube arrays. */
       switch (ctx->img_entry_shader_target[groups[g].img_entry]) {
@@ -1252,8 +1279,10 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
          groups[g].nspatial + (groups[g].is_array ? 1 : 0);
       groups[g].lod_slot = ncoord;
       groups[g].cmp_slot = ncoord + (has_lod ? 1 : 0);
-      groups[g].off_slot =
+      groups[g].minlod_slot =
          groups[g].cmp_slot + (groups[g].shadow ? 1 : 0);
+      groups[g].off_slot =
+         groups[g].minlod_slot + (has_minlod ? 1 : 0);
       groups[g].use_offsets = false;
       for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH && !groups[g].use_offsets;
            l++) {
@@ -1268,6 +1297,8 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
       }
       if (groups[g].use_offsets)
          gkey |= LP_SAMPLER_OFFSETS;
+      if (has_minlod)
+         gkey |= LP_SAMPLER_MIN_LOD;
       groups[g].fn = lp_lgpu_tex_get_fn(
          &funcs->state.static_state,
          is_fetch ? &zero_samp_state
@@ -1299,6 +1330,7 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
           * they must be 32-byte aligned or the call faults (#GP). */
          _Alignas(32) float coords[5][8];
          _Alignas(32) float lod[8];
+         _Alignas(32) float min_lod[8];
          _Alignas(32) int32_t offsets[3][8];
          _Alignas(32) int32_t ms_index[8];
          _Alignas(32) float out[5][8];
@@ -1319,6 +1351,11 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
                ? (int32_t)lp_lgpu_spr_rd(w, first, bank,
                                          groups[g].lod_slot)
                : 0;
+            min_lod[i] = has_minlod
+               ? lp_lgpu_f32_from_bits(
+                    lp_lgpu_spr_rd(w, first, bank,
+                                   groups[g].minlod_slot))
+               : 0.0f;
             for (unsigned c = 0; c < 3; c++)
                offsets[c][i] =
                   (int32_t)lp_lgpu_spr_rd(w, first, bank,
@@ -1342,6 +1379,10 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
             ms_index[i] = groups[g].ms
                ? (int32_t)lp_lgpu_spr_rd(w, l, bank, groups[g].lod_slot)
                : 0;
+            min_lod[i] = has_minlod
+               ? lp_lgpu_f32_from_bits(
+                    lp_lgpu_spr_rd(w, l, bank, groups[g].minlod_slot))
+               : 0.0f;
             for (unsigned c = 0; c < 3; c++)
                offsets[c][i] =
                   (int32_t)lp_lgpu_spr_rd(w, l, bank,
@@ -1349,7 +1390,8 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
          }
          groups[g].fn(&groups[g].local_res, &coords[0][0], lod,
                       groups[g].use_offsets ? &offsets[0][0] : NULL,
-                      groups[g].ms ? ms_index : NULL, &out[0][0]);
+                      groups[g].ms ? ms_index : NULL,
+                      has_minlod ? min_lod : NULL, &out[0][0]);
          for (unsigned i = 0; i < 8; i++) {
             if (!(block_lanes & (1u << i)))
                continue;

@@ -43,7 +43,8 @@ struct lp_static_texture_state;
 /* One sampling call: coords is SoA [5][8] (rows 0..3 the staged
  * coords -- raw int bits for fetch keys -- row 4 the shadow
  * comparator, read only under the SHADOW key), lod is [8] (read only
- * for BIAS/EXPLICIT keys, may be NULL otherwise), offsets is SoA
+ * for BIAS/EXPLICIT keys, may be NULL otherwise), min_lod is [8]
+ * (read only under the MIN_LOD key, may be NULL otherwise), offsets is SoA
  * [3][8] texel offsets (read only under the OFFSETS key, may be NULL
  * otherwise), ms_index is [8] (read only under the FETCH_MS key, may
  * be NULL otherwise), out is SoA [5][8]: rows 0..3 the texel,
@@ -56,6 +57,7 @@ typedef void (*lp_lgpu_sample_fn)(const struct lp_jit_resources *res,
                                   const float *lod,
                                   const int32_t *offsets,
                                   const int32_t *ms_index,
+                                  const float *min_lod,
                                   float *out);
 
 /* Process-lifetime cache, keyed by (memcmp of both static states,
