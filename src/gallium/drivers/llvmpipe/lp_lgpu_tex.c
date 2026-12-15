@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "util/format/u_format.h"
+#include "util/os_misc.h"
 #include "util/u_pointer.h"
 
 #include "gallivm/lp_bld.h"
@@ -474,6 +475,83 @@ lp_lgpu_spr_wr(struct lp_lgpu_warp_state *w, unsigned l,
    w->spr[l][bank * 8 + slot] = v;
 }
 
+/* ------------------------------------------------------------------ */
+/* Sparse storage addressing (gates item 3, ruled 2026-12-14).      */
+/* ------------------------------------------------------------------ */
+
+/* Log2 of the host page size, cached: llvmpipe's residency
+ * bitmaps carry one bit per page of the resource allocation
+ * (lp_texture.c resource_bind_backing, os_get_page_size), and
+ * the sparse paths below index them by page. */
+static unsigned
+lp_lgpu_sparse_page_log2(void)
+{
+   static unsigned cached;
+   if (!cached) {
+      uint64_t page_size = 0;
+      os_get_page_size(&page_size);
+      unsigned l = 0;
+      while ((1ull << l) < page_size)
+         l++;
+      cached = l;
+   }
+   return cached;
+}
+
+/* Resolve one texel of a sparse storage entry to its byte
+ * offset from the entry's base, through llvmpipe's tile model
+ * (llvmpipe_get_texel_offset): 64 KiB tiles over the level's
+ * texel grid, tile-major, the layer term on img_stride for
+ * non-3D resources and z tiling for 3D ones. The texel is
+ * resident iff the resource bitmap's page bit for its full
+ * resource offset (base_offset + offset) is set -- the same
+ * test gallivm's lp_build_gather_resident performs, so the
+ * manual paths and the fetch path share one residency source
+ * (the live bitmap the table build published). Coordinates
+ * are already bounds-checked by the caller. Returns false
+ * when the texel's tile is unbound; the caller applies the
+ * model's unbound semantics (loads read zero, stores and
+ * atomics are dropped). */
+static bool
+lp_lgpu_sparse_texel(struct lp_lgpu_tex_ctx *ctx, unsigned img_entry,
+                     const struct lp_lgpu_img_desc *desc,
+                     enum pipe_format format,
+                     int32_t cx, int32_t cy, int32_t cz,
+                     uint32_t *out_offset)
+{
+   const uint32_t *tile = ctx->img_entry_sparse_tile[img_entry];
+   const struct util_format_description *fdesc =
+      util_format_description(format);
+   const uint32_t bx = (uint32_t)cx / fdesc->block.width;
+   const uint32_t by = (uint32_t)cy / fdesc->block.height;
+   uint32_t bz = 0;
+   uint32_t layer = (uint32_t)cz;
+   if (ctx->img_entry_sparse_3d[img_entry]) {
+      bz = (uint32_t)cz / fdesc->block.depth;
+      layer = 0;
+   }
+   const uint32_t tw = tile[0] / fdesc->block.width;
+   const uint32_t th = tile[1] / fdesc->block.height;
+   const uint32_t td = tile[2] / fdesc->block.depth;
+   const uint32_t ntx = DIV_ROUND_UP(desc->width, tile[0]);
+   const uint32_t nty = DIV_ROUND_UP(desc->height, tile[1]);
+   const uint64_t offset =
+      ((uint64_t)(bx / tw) + (uint64_t)(by / th) * ntx +
+       (uint64_t)(bz / td) * ntx * nty) * 65536 +
+      ((uint64_t)(bx % tw) + (uint64_t)(by % th) * tw +
+       (uint64_t)(bz % td) * tw * th) *
+         util_format_get_blocksize(format) +
+      (uint64_t)layer * desc->img_stride;
+   const uint64_t page_bit =
+      ctx->img_entry_sparse_base_page[img_entry] +
+      (offset >> lp_lgpu_sparse_page_log2());
+   const uint32_t *bitmap = ctx->img_entry_sparse_residency[img_entry];
+   if (!((bitmap[page_bit >> 5] >> (page_bit & 31)) & 1))
+      return false;
+   *out_offset = (uint32_t)offset;
+   return true;
+}
+
 /* tex.store: a direct texel write through the level entry the
  * handle names (the translator offsets the handle by the store's
  * constant lod, so the entry IS the target level: its base_va,
@@ -495,7 +573,10 @@ lp_lgpu_spr_wr(struct lp_lgpu_warp_state *w, unsigned l,
  * (helper/killed) and exited lanes never write — a store is a
  * side effect, not data flow. The descriptor's base_va is a GPU
  * address; it is translated through the warp's region table to
- * the texel backing before the offset arithmetic. A store names
+ * the texel backing before the offset arithmetic. For a sparse
+ * entry the offset resolves through the tile model
+ * (lp_lgpu_sparse_texel) and an unbound tile drops the write.
+ * A store names
  * no destination bank and creates no outstanding state. */
 static bool
 lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
@@ -537,12 +618,26 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
       uint8_t *tex_base = lp_lgpu_host_ptr(w, (uint32_t)desc->base_va, 1);
       if (!tex_base)
          return false;
-      uint8_t *dst = tex_base +
-                     (size_t)sample *
-                        ctx->img_entry_sample_stride[img_entry] +
-                     (size_t)cz * desc->img_stride +
-                     (size_t)cy * desc->row_stride +
-                     (size_t)cx * util_format_get_blocksize(format);
+      uint8_t *dst;
+      if (ctx->img_entry_sparse_residency[img_entry]) {
+         /* Sparse entry: the texel resolves through the tile
+          * model; an unbound tile drops the write (the model's
+          * unbound semantics). The entry is single-sample --
+          * the table build refuses sparse multisample -- so
+          * there is no sample term. */
+         uint32_t soff;
+         if (!lp_lgpu_sparse_texel(ctx, img_entry, desc, format,
+                                   cx, cy, cz, &soff))
+            continue;
+         dst = tex_base + soff;
+      } else {
+         dst = tex_base +
+            (size_t)sample *
+               ctx->img_entry_sample_stride[img_entry] +
+            (size_t)cz * desc->img_stride +
+            (size_t)cy * desc->row_stride +
+            (size_t)cx * util_format_get_blocksize(format);
+      }
 
       const struct util_format_description *fdesc =
          util_format_description(format);
@@ -923,14 +1018,30 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
                lp_lgpu_host_ptr(w, (uint32_t)desc->base_va, 1);
             if (!tex_base)
                return false;
-            uint8_t *texel = tex_base +
-               (size_t)sample *
-                  ctx->img_entry_sample_stride[img_entry] +
-               (size_t)cz * desc->img_stride +
-               (size_t)cy * desc->row_stride +
-               (size_t)cx * util_format_get_blocksize(format) +
-               fdesc->channel[0].shift / 8;
-            if (old_is64) {
+            uint8_t *texel;
+            bool bound = true;
+            if (ctx->img_entry_sparse_residency[img_entry]) {
+               /* Sparse entry: tile-model addressing; an
+                * unbound tile drops the RMW and the readback
+                * stays zero -- the out-of-range outcome. The
+                * entry is single-sample (the table build
+                * refuses sparse multisample). */
+               uint32_t soff;
+               bound = lp_lgpu_sparse_texel(ctx, img_entry, desc,
+                                            format, cx, cy, cz,
+                                            &soff);
+               texel = tex_base + soff +
+                  fdesc->channel[0].shift / 8;
+            } else {
+               texel = tex_base +
+                  (size_t)sample *
+                     ctx->img_entry_sample_stride[img_entry] +
+                  (size_t)cz * desc->img_stride +
+                  (size_t)cy * desc->row_stride +
+                  (size_t)cx * util_format_get_blocksize(format) +
+                  fdesc->channel[0].shift / 8;
+            }
+            if (bound && old_is64) {
                /* 64-bit operands are SPR slot pairs, low word
                 * first: the value at slots 4/5, the comparand
                 * at slots 6/7. */
@@ -945,7 +1056,7 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
                       &old64))
                   return false;
                old_bits = old64;
-            } else {
+            } else if (bound) {
                old_bits = lp_lgpu_iatom_rmw(
                   (uint32_t *)(void *)texel, op->funct3, op->aux,
                   lp_lgpu_spr_rd(w, l, bank, 4),
@@ -1142,6 +1253,7 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
       bool ms;           /* group's texture is multisample */
       bool use_offsets;  /* some lane staged a nonzero texel offset */
       bool fill_resident; /* stex on an entry with no residency bitmap */
+      bool sparse_storage; /* fetch on a sparse storage entry */
       unsigned nspatial; /* spatial coordinate count (descriptor target) */
       bool is_array;     /* target carries an array layer */
       unsigned layer_row; /* gallivm coord row carrying the layer */
@@ -1224,8 +1336,7 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
        * all-resident when no residency value is produced): ask
        * the service for the bitmap gather only for sparse
        * entries, and fill the resident code in the writeback
-       * otherwise. (Sparse storage entries never reach here:
-       * the table builder refuses to publish them.) */
+       * otherwise. */
       groups[g].fill_resident = false;
       if (sparse) {
          if (funcs->state.static_state.tiled)
@@ -1233,6 +1344,19 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
          else
             groups[g].fill_resident = true;
       }
+      /* A fetch (tex.load / stex.load) on a sparse STORAGE
+       * entry: the entry's synthesized dyn state carries the
+       * residency bitmap in the texture convention and its
+       * static state is tiled, so ask for the gather exactly
+       * as for a sparse texture; the writeback then applies
+       * the storage model's unbound semantics (reads return
+       * zero) from the gathered code. Sampled forms never
+       * name storage entries. */
+      groups[g].sparse_storage =
+         is_fetch &&
+         ctx->img_entry_sparse_residency[groups[g].img_entry] != NULL;
+      if (groups[g].sparse_storage)
+         gkey |= LP_SAMPLER_RESIDENCY;
       groups[g].shadow = false;
       if (!is_fetch &&
           ctx->samp_entry_static[groups[g].samp_entry].compare_mode !=
@@ -1421,9 +1545,23 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
             if (!(block_lanes & (1u << i)))
                continue;
             const unsigned l = block * 8 + i;
-            for (unsigned c = 0; c < 4; c++)
+            for (unsigned c = 0; c < 4; c++) {
+               float v = out[c][i];
+               if (groups[g].sparse_storage) {
+                  /* Sparse storage reads return zero for an
+                   * unbound tile (the model's unbound
+                   * semantics): the gathered residency code in
+                   * row 4 decides, per lane. For the stex forms
+                   * the code itself is written to slot 4 below,
+                   * unchanged. */
+                  int32_t resident;
+                  memcpy(&resident, &out[4][i], 4);
+                  if (!resident)
+                     v = 0.0f;
+               }
                lp_lgpu_spr_wr(w, l, dbank, c,
-                              lp_lgpu_bits_from_f32(out[c][i]));
+                              lp_lgpu_bits_from_f32(v));
+            }
             if (sparse) {
                /* The residency code lands at destination slot
                 * 4 (slot table section 5). Row 4 of the out
@@ -1559,18 +1697,17 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
              * state as a single-level texture over the same base
              * so tex.load rides the fetch path unchanged. */
             const struct lp_jit_image *ji = &desc->image;
-            if (ji->residency) {
-               /* Sparse storage image: llvmpipe lays sparse
-                * resources out tile-major (llvmpipe_get_texel_offset)
-                * behind a residency bitmap — neither is expressible
-                * in the 32-byte ISA descriptor, so the resident
-                * table cannot represent this slot. Refuse to
-                * publish; the shim declines the launch (kind=publish)
-                * and runs it natively. */
+            const bool sparse = ji->residency != NULL;
+            if (sparse && ji->num_samples > 1) {
+               /* Sparse multisample storage image: the fetch
+                * state's MS encoding (nr_samples in last_level)
+                * cannot coexist with the tiled synthesis below,
+                * and no CTS population reaches this shape; keep
+                * refusing it (gates item 3, judgment call 1). */
                if (lp_lgpu_debug_enabled())
                   fprintf(stderr, "lp_lgpu: tex slot %u: sparse "
-                                  "storage image not representable\n",
-                          s);
+                                  "multisample storage image not "
+                                  "representable\n", s);
                return false;
             }
             if (!ji->base) {
@@ -1579,14 +1716,68 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                                   "storage image base\n", s);
                return false;
             }
+            /* Sparse storage (gates item 3, ruled 2026-12-14):
+             * llvmpipe lays a sparse resource out tile-major
+             * behind a residency bitmap (lp_texture.c); neither
+             * fits the 32-byte descriptor, so the tile geometry
+             * and the residency carriage ride the side
+             * publication beside img_entry_samples[] -- the
+             * geometry computed here, the ctx arrays filled
+             * below. The descriptor itself publishes exactly
+             * as for a dense entry (img_stride is the level's
+             * per-layer tile space); the region extent floor
+             * covers the view's whole tile space, the range
+             * the tile addressing can reach. */
+            uint32_t sparse_tile[3] = { 1, 1, 1 };
+            bool sparse_3d = false;
+            size_t sparse_floor = 0;
+            if (sparse) {
+               const struct util_format_description *fdesc =
+                  util_format_description(st->format);
+               unsigned res_dims = 1;
+               if (st->res_target == PIPE_TEXTURE_3D) {
+                  res_dims = 3;
+                  sparse_3d = true;
+               } else if (st->res_target != PIPE_TEXTURE_1D &&
+                          st->res_target != PIPE_TEXTURE_1D_ARRAY) {
+                  res_dims = 2;
+               }
+               const unsigned samples =
+                  ji->num_samples > 1 ? ji->num_samples : 1;
+               sparse_tile[0] =
+                  util_format_get_tilesize(st->format, res_dims,
+                                           samples, 0) *
+                  fdesc->block.width;
+               sparse_tile[1] =
+                  util_format_get_tilesize(st->format, res_dims,
+                                           samples, 1) *
+                  fdesc->block.height;
+               sparse_tile[2] =
+                  util_format_get_tilesize(st->format, res_dims,
+                                           samples, 2) *
+                  fdesc->block.depth;
+               const uint32_t ntx =
+                  DIV_ROUND_UP(ji->width, sparse_tile[0]);
+               const uint32_t nty =
+                  DIV_ROUND_UP(ji->height ? ji->height : 1,
+                               sparse_tile[1]);
+               const uint32_t ntz =
+                  DIV_ROUND_UP(ji->depth ? ji->depth : 1,
+                               sparse_tile[2]);
+               sparse_floor = (size_t)ntx * nty * 65536 *
+                  (sparse_3d ? ntz
+                             : (ji->depth ? ji->depth : 1));
+            }
             struct lp_lgpu_img_desc *d = (struct lp_lgpu_img_desc *)
                (img_table + ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
             d->base_va = lp_lgpu_entry_base_va(
                lr, (const uint8_t *)(uintptr_t)ji->base,
                ji->row_stride, ji->img_stride, ji->height, ji->depth,
-               ji->num_samples > 1
-                  ? (size_t)(ji->num_samples - 1) * ji->sample_stride
-                  : 0);
+               sparse ? sparse_floor
+                      : ji->num_samples > 1
+                           ? (size_t)(ji->num_samples - 1) *
+                                ji->sample_stride
+                           : 0);
             if (!d->base_va)
                return false;
             d->row_stride = ji->row_stride;
@@ -1606,6 +1797,22 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                ji->num_samples;
             ctx->img_entry_sample_stride[ctx->nr_img_entries] =
                ji->num_samples > 1 ? ji->sample_stride : 0;
+            if (sparse) {
+               uint64_t page_size = 0;
+               os_get_page_size(&page_size);
+               ctx->img_entry_sparse_residency[ctx->nr_img_entries] =
+                  (const uint32_t *)(uintptr_t)ji->residency;
+               ctx->img_entry_sparse_base_page[ctx->nr_img_entries] =
+                  (uint32_t)(ji->base_offset / page_size);
+               ctx->img_entry_sparse_tile[ctx->nr_img_entries][0] =
+                  sparse_tile[0];
+               ctx->img_entry_sparse_tile[ctx->nr_img_entries][1] =
+                  sparse_tile[1];
+               ctx->img_entry_sparse_tile[ctx->nr_img_entries][2] =
+                  sparse_tile[2];
+               ctx->img_entry_sparse_3d[ctx->nr_img_entries] =
+                  sparse_3d;
+            }
             struct lp_jit_texture *dyn =
                &ctx->img_entry_dyn[ctx->nr_img_entries];
             memset(dyn, 0, sizeof(*dyn));
@@ -1628,6 +1835,22 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                dyn->last_level = ji->num_samples;
                dyn->mip_offsets[LP_JIT_TEXTURE_SAMPLE_STRIDE] =
                   ji->sample_stride;
+            }
+            if (sparse) {
+               /* Tiled fetch state, in the convention the
+                * texture branch below uses for sparse textures:
+                * the base is the RESOURCE base, the view's
+                * level/layer offset rides mip_offsets[0], and
+                * the residency pointer occupies the union slot
+                * over the stride arrays (the tiled addressing
+                * gallivm emits for this entry never reads
+                * row_stride). img_stride[0] keeps the tile
+                * layer stride the tiled offset math adds per
+                * layer. */
+               dyn->base = (const uint8_t *)(uintptr_t)ji->base -
+                  ji->base_offset;
+               dyn->mip_offsets[0] = ji->base_offset;
+               dyn->residency = ji->residency;
             }
             params[first_handle_w + s] =
                (uint32_t)ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;

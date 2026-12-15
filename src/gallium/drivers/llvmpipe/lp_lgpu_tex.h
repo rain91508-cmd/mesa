@@ -123,6 +123,23 @@ struct lp_lgpu_tex_ctx {
     * dynamic state instead. Zero for single-sample entries, where
     * the term is identically zero. */
    uint32_t img_entry_sample_stride[LP_LGPU_MAX_IMG_ENTRIES];
+   /* Per-entry sparse storage carriage (gates item 3, ruled
+    * 2026-12-14): for a storage entry whose resource is sparse,
+    * the residency bitmap pointer llvmpipe keeps for the
+    * resource (lp_jit_image.residency -- a live pointer into
+    * llvmpipe_resource state; sparse binds update the bitmap
+    * in place, and every sparse path reads through it, so the
+    * manual storage addressing and the fetch path share one
+    * residency source), the page index of the entry's base
+    * within the resource allocation, the tile dimensions in
+    * texels, and whether the resource is 3D (z tiles; for
+    * every other target z is the layer). residency is NULL
+    * for dense entries, whose publication and addressing are
+    * unchanged. The 32-byte descriptor carries none of this. */
+   const uint32_t *img_entry_sparse_residency[LP_LGPU_MAX_IMG_ENTRIES];
+   uint32_t img_entry_sparse_base_page[LP_LGPU_MAX_IMG_ENTRIES];
+   uint32_t img_entry_sparse_tile[LP_LGPU_MAX_IMG_ENTRIES][3];
+   bool img_entry_sparse_3d[LP_LGPU_MAX_IMG_ENTRIES];
    /* Shader-visible texture target per entry (PIPE_TEXTURE_*),
     * published by the table build from the program's tex-slot
     * record (the translator's NIR dimensionality), falling back
