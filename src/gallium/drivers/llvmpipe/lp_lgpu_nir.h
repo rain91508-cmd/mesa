@@ -41,6 +41,14 @@ struct lp_lgpu_tex_slot {
     * addressing). Set by the prepass resolution; the table
     * builder in lp_lgpu_tex.c reads the two kinds differently. */
    bool is_storage;
+   /* The slot's descriptor is a subpass input attachment (gates
+    * item 5, ruled 2026-12-14): set by the translator when a
+    * bindless image load on the slot carries the Subpass /
+    * SubpassMS dimension. The table builder publishes the entry
+    * exactly as for a storage image and marks it a fetch entry;
+    * the executor's fbfetch service -- never the tex unit --
+    * reads it, from the fragment's own position. */
+   bool is_subpass;
    /* The shader-visible texture target for an image slot,
     * synthesized by the translator from the NIR sampler
     * dimensionality of the tex/image ops that reference the

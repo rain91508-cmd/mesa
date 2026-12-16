@@ -140,6 +140,15 @@ struct lp_lgpu_tex_ctx {
    uint32_t img_entry_sparse_base_page[LP_LGPU_MAX_IMG_ENTRIES];
    uint32_t img_entry_sparse_tile[LP_LGPU_MAX_IMG_ENTRIES][3];
    bool img_entry_sparse_3d[LP_LGPU_MAX_IMG_ENTRIES];
+   /* Per-entry fetch flag (gates item 5, ruled 2026-12-14): the
+    * entry is a subpass input attachment. Its publication is the
+    * storage form -- the descriptor lavapipe wrote for the
+    * attachment IS a storage-image descriptor -- and the flag
+    * records the fetch discipline: only lp_lgpu_tex_fb_fetch
+    * reads a fetch entry (the translator emits no tex op against
+    * a subpass slot; the texture unit never sees the
+    * framebuffer). */
+   bool img_entry_is_fetch[LP_LGPU_MAX_IMG_ENTRIES];
    /* Shader-visible texture target per entry (PIPE_TEXTURE_*),
     * published by the table build from the program's tex-slot
     * record (the translator's NIR dimensionality), falling back
@@ -183,5 +192,22 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
  * opaque. */
 bool lp_lgpu_tex_op(void *opaque, struct lp_lgpu_warp_state *w,
                     const struct lp_lgpu_tex_op *op);
+
+/* The fbfetch service (gates item 5): the interpreter's fb_fetch
+ * callback body, installed by the FS shim (the only stage with a
+ * framebuffer). Reads each participating lane's own texel of the
+ * input attachment the op's selector handle names, at the
+ * fragment position the shim's launch state carries (pix_x /
+ * pix_y per lane, view_index as the attachment layer) plus the
+ * op's per-lane sample index, and installs the four texel words
+ * at the op's group base. Format conversion follows the
+ * attachment format through the util_format family the color
+ * paths use. Returns false on a bad selector (not a published
+ * fetch entry) or an untranslatable base, faulting the warp. */
+bool lp_lgpu_tex_fb_fetch(struct lp_lgpu_tex_ctx *ctx,
+                          struct lp_lgpu_warp_state *w,
+                          const struct lp_lgpu_fb_fetch_op *op,
+                          const uint32_t *pix_x, const uint32_t *pix_y,
+                          uint32_t view_index);
 
 #endif

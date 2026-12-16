@@ -118,6 +118,31 @@ struct lp_lgpu_trace_op {
 typedef bool (*lp_lgpu_trace_fn)(void *opaque, struct lp_lgpu_warp_state *w,
                                  const struct lp_lgpu_trace_op *op);
 
+/* Framebuffer-fetch op descriptor handed to the shim's fb fetch
+ * callback (gates item 5, ruled 2026-12-14: the dedicated fetch
+ * path -- the texture unit never sees the framebuffer). group_base
+ * is the x-register group base in the rd field: the fetched
+ * texel's four words land in x[base..base+3]. rs1 names the
+ * register holding the attachment selector (the fetch-entry handle
+ * the launch published for the shader's subpass slot), rs2 the
+ * register holding the sample index (multisample attachments;
+ * 0 otherwise). The shader supplies no coordinates: the callback
+ * takes each lane's fragment position from the shim's own launch
+ * state. */
+struct lp_lgpu_fb_fetch_op {
+   unsigned group_base;
+   unsigned rs1;
+   unsigned rs2;
+   uint32_t active;
+   uint32_t dead;
+   uint32_t exited;
+};
+
+typedef bool (*lp_lgpu_fb_fetch_fn)(void *opaque,
+                                    struct lp_lgpu_warp_state *w,
+                                    const struct lp_lgpu_fb_fetch_op *op);
+
+
 /* Atomic provider (bus-atomic landing): the shim performs one
  * A-extension AMO as a single indivisible read-modify-write on
  * the memory side and returns the old value. The interpreter
@@ -200,6 +225,8 @@ struct lp_lgpu_warp_state {
    void *tex_opaque;
    lp_lgpu_trace_fn trace_op;
    void *trace_opaque;
+   lp_lgpu_fb_fetch_fn fb_fetch;
+   void *fb_fetch_opaque;
    const uint8_t *tex_img_table;
    uint32_t tex_img_table_bytes;
    const uint8_t *tex_samp_table;

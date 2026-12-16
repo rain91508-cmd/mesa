@@ -669,6 +669,120 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
 }
 
 /* ------------------------------------------------------------------ */
+/* Framebuffer fetch (gates item 5, ruled 2026-12-14): the         */
+/* dedicated fetch path -- the texture unit never sees the         */
+/* framebuffer. The block-model form is a render-backend function  */
+/* reading the slice's Tile SRAM at the fragment's tile-relative   */
+/* position; here the same request is serviced from the draw's     */
+/* render-target state against the memory-resident surface: the    */
+/* subpass slot's published entry (storage-form publication from   */
+/* the attachment's own descriptor) addressed at the fragment's    */
+/* position, which the FS shim's launch state carries -- the       */
+/* shader supplies no coordinates, only the attachment selector    */
+/* and (multisample form) the sample index. Cross-subpass reads    */
+/* see the earlier subpass's completed writes (its draws have      */
+/* fully rasterized into the surface before this draw runs); a     */
+/* same-draw fetch sees writes committed by earlier fragments at   */
+/* that pixel, because the shim commits through a pointer into     */
+/* this same surface memory -- the functional model's in-order     */
+/* fragment execution, with no ordering machinery added.           */
+/* ------------------------------------------------------------------ */
+
+bool
+lp_lgpu_tex_fb_fetch(struct lp_lgpu_tex_ctx *ctx,
+                     struct lp_lgpu_warp_state *w,
+                     const struct lp_lgpu_fb_fetch_op *op,
+                     const uint32_t *pix_x, const uint32_t *pix_y,
+                     uint32_t view_index)
+{
+   const unsigned fb = op->group_base;
+   if (fb + 3 > 31)
+      return false;
+   /* Helper (dead) lanes participate, as for tex: their fetched
+    * values feed the quad's data flow. Inactive and exited lanes
+    * do not. */
+   const uint32_t part = op->active & ~op->exited;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      if (!(part & (1u << l)))
+         continue;
+      const uint64_t img_h = w->x[l][op->rs1];
+      if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
+          img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+         return false;
+      const uint32_t img_entry = (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);
+      if (img_entry >= ctx->nr_img_entries ||
+          !ctx->img_entry_is_fetch[img_entry])
+         return false;
+      const struct lp_texture_functions *funcs =
+         ctx->img_entry_funcs[img_entry];
+      if (!funcs)
+         return false;
+      const struct lp_lgpu_img_desc *desc =
+         (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h);
+      const int32_t cx = (int32_t)pix_x[l];
+      const int32_t cy = (int32_t)pix_y[l];
+      const int32_t cz = (int32_t)view_index;
+      const int32_t sample = (int32_t)w->x[l][op->rs2];
+      uint32_t out[4] = { 0, 0, 0, 0 };
+      const unsigned nsamples =
+         ctx->img_entry_samples[img_entry] > 0
+            ? ctx->img_entry_samples[img_entry]
+            : 1;
+      if (cx >= 0 && cy >= 0 && cz >= 0 &&
+          (uint32_t)cx < desc->width && (uint32_t)cy < desc->height &&
+          (uint32_t)cz < desc->depth &&
+          sample >= 0 && (uint32_t)sample < nsamples) {
+         const enum pipe_format format =
+            funcs->state.static_state.format;
+         uint8_t *tex_base =
+            lp_lgpu_host_ptr(w, (uint32_t)desc->base_va, 1);
+         if (!tex_base)
+            return false;
+         const uint8_t *src = tex_base +
+            (size_t)sample * ctx->img_entry_sample_stride[img_entry] +
+            (size_t)cz * desc->img_stride +
+            (size_t)cy * desc->row_stride +
+            (size_t)cx * util_format_get_blocksize(format);
+         /* Conversion follows the attachment format through the
+          * same machinery the color path uses. Color formats go
+          * through util_format_unpack_rgba -- the exact inverse
+          * of the util_format_pack_rgba the store path and the
+          * FS color commit use: float-class formats unpack to
+          * float words (normalized where the format is
+          * normalized), pure-integer formats to raw channel
+          * words (sign-extended for signed formats); the NIR
+          * dest type matches the format's class by construction.
+          * A depth/stencil attachment has no rgba unpack in the
+          * format tables at all: the JIT format layer fetches it
+          * through the z/s unpacks and replicates the value into
+          * rgb with 1 in a (zzz1 / sss1, lp_bld_format_soa.c),
+          * and the fetch mirrors that exactly. */
+         const struct util_format_description *fdesc =
+            util_format_description(format);
+         if (util_format_has_depth(fdesc)) {
+            float z = 0.0f, one = 1.0f;
+            uint32_t zw, ow;
+            util_format_unpack_z_float(format, &z, src, 1);
+            memcpy(&zw, &z, sizeof(zw));
+            memcpy(&ow, &one, sizeof(ow));
+            out[0] = out[1] = out[2] = zw;
+            out[3] = ow;
+         } else if (util_format_has_stencil(fdesc)) {
+            uint8_t s8 = 0;
+            util_format_unpack_s_8uint(format, &s8, src, 1);
+            out[0] = out[1] = out[2] = s8;
+            out[3] = 1;
+         } else {
+            util_format_unpack_rgba(format, out, src, 1);
+         }
+      }
+      for (unsigned c = 0; c < 4; c++)
+         w->x[l][fb + c] = out[c];
+   }
+   return true;
+}
+
+/* ------------------------------------------------------------------ */
 /* iatom group: image atomic read-modify-write (pinned 2026-12-07,  */
 /* ruling (a')).                                                     */
 /* ------------------------------------------------------------------ */
@@ -1802,6 +1916,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             ctx->img_entry_shader_target[ctx->nr_img_entries] =
                d->target;
             ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+            ctx->img_entry_is_fetch[ctx->nr_img_entries] =
+               slot->is_subpass;
             ctx->img_entry_samples[ctx->nr_img_entries] =
                ji->num_samples;
             ctx->img_entry_sample_stride[ctx->nr_img_entries] =

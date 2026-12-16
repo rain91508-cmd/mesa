@@ -47,6 +47,7 @@
 #define GFXIO_FUNCT7 LGPU_GFXIO_FUNCT7
 #define RTWRITE_FUNCT3 LGPU_RTWRITE_FUNCT3
 #define ZWRITE_FUNCT3 LGPU_ZWRITE_FUNCT3
+#define FBFETCH_FUNCT3 LGPU_FBFETCH_FUNCT3
 #define INTERP_FUNCT7 LGPU_INTERP_FUNCT7
 #define SYNC_FUNCT7     LGPU_SYNC_FUNCT7
 #define SYNCWARP_FUNCT3 LGPU_SYNCWARP_FUNCT3
@@ -1968,6 +1969,27 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                memcpy(&w->depth_value[l], &bits, 4);
                w->depth_written |= 1u << l;
             }
+         } else if (f3 == FBFETCH_FUNCT3) {
+            /* fbfetch (gates item 5): the shim's fetch service
+             * reads each lane's own texel of the named input
+             * attachment and installs the four texel words at the
+             * rd-field group base. Like dquery, the results are
+             * plain x registers (not an SPR bank): the translator
+             * reads them back immediately, and no bank sync
+             * applies. No installed service (a stage without a
+             * framebuffer) faults, as with trace_op. */
+            const unsigned fb = rd; /* x-register base in the rd field */
+            if (fb + 3 > 31 || !w->fb_fetch)
+               FAULT();
+            struct lp_lgpu_fb_fetch_op op;
+            op.group_base = fb;
+            op.rs1 = rs1;
+            op.rs2 = rs2;
+            op.active = active;
+            op.dead = dead;
+            op.exited = exited;
+            if (!w->fb_fetch(w->fb_fetch_opaque, w, &op))
+               FAULT();
          } else {
             FAULT();
          }

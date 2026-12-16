@@ -500,6 +500,47 @@ emit_rtwrite(struct lgpu_xlate *x, LLVMValueRef rgba_bits[4],
 }
 
 
+/* fbfetch (GFXIO funct3 = FBFETCH; gates item 5): the dedicated
+ * framebuffer-fetch path. The selector (the subpass slot's
+ * published fetch-entry handle) rides t1 (x6, the word's rs1
+ * field), the sample index t2 (x7, rs2) -- the API's only selector
+ * beside the attachment itself. The shader stages NO coordinates:
+ * the executor services the request from its own launch state at
+ * the fragment's position. The texel lands in the x28..x31 group
+ * (the word's rd field) and is read back like rtwrite's group in
+ * reverse / dquery's pair. */
+static LLVMValueRef
+emit_fbfetch(struct lgpu_xlate *x, LLVMValueRef sel_handle,
+             LLVMValueRef sample_val)
+{
+   const uint32_t word =
+      (LGPU_GFXIO_FUNCT7 << 25) | (7 << 20) /* rs2 = t2 (x7) */ |
+      (6 << 15) /* rs1 = t1 (x6) */ |
+      (LGPU_FBFETCH_FUNCT3 << 12) | (28 << 7) /* group base = x28 */ |
+      LGPU_OP_CUSTOM1;
+   char asm_text[256];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t1, $4\n\tmv t2, $5\n\t.word 0x%08x\n\t"
+            "mv $0, t3\n\tmv $1, t4\n\tmv $2, t5\n\tmv $3, t6",
+            word);
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef out_elem[4] = { i32, i32, i32, i32 };
+   LLVMTypeRef ret_ty = LLVMStructTypeInContext(x->ctx, out_elem, 4,
+                                                false);
+   LLVMTypeRef param_ty[2] = { i32, i32 };
+   LLVMTypeRef asm_ty = LLVMFunctionType(ret_ty, param_ty, 2, false);
+   const char *constraints =
+      "=r,=r,=r,=r,r,r,~{x6},~{x7},~{x28},~{x29},~{x30},~{x31},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true,
+                                           false,
+                                           LLVMInlineAsmDialectATT,
+                                           false);
+   LLVMValueRef args[2] = { sel_handle, sample_val };
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
+}
+
 /* kill (MASKCTL funct3 = KILL): the executing lanes become dead /
  * helper lanes -- side effects stop, data flow continues. */
 static void
@@ -3202,7 +3243,10 @@ emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 }
 
 /* Shared gates for the bindless image family: FS/CS only (the VS
- * param block has no handle area), no subpass images, and the
+ * param block has no handle area), no subpass images (subpass
+ * LOADS route to the dedicated fetch path in xlate_subpass_load
+ * before reaching this gate; the store / atomic / sparse forms
+ * stay gated here -- an input attachment is read-only), and the
  * handle src must have been traced to a slot by the prepass.
  * Multisample images are in scope since the sample-stride
  * landing (gates item 2): the per-sample stride is published in
@@ -3323,17 +3367,80 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
    x->uses_textures = true;
 }
 
+/* bindless_image_load on a subpass image -> fbfetch (gates item
+ * 5, ruled 2026-12-14): the dedicated fetch path, NOT the image
+ * path -- no tex op, no staged coordinates, no descriptor handle
+ * beyond the slot's published fetch-entry handle as the
+ * attachment selector. The executor reads the fragment's own
+ * texel of the attachment from the draw's render-target state;
+ * the NIR's staged fragcoord triple is dead by construction and
+ * is not consumed. The multisample form's only extra selector is
+ * the sample index (src[2], as for MS image loads). FS only: a
+ * subpass exists only inside a render pass's fragment stage. */
+static void
+xlate_subpass_load(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT) {
+      xlate_fail(x, "subpass load outside FS subset");
+      return;
+   }
+   nir_def *hdef = instr->src[0].ssa;
+   if (!hdef || hdef->index >= LGPU_MAX_DEFS ||
+       x->handle_slot_img[hdef->index] < 0) {
+      xlate_fail(x, "image op without a traced image handle slot");
+      return;
+   }
+   const int slot = x->handle_slot_img[hdef->index];
+   if (instr->def.bit_size != 32 ||
+       instr->def.num_components > 4) {
+      xlate_fail(x, "image load dest outside subset");
+      return;
+   }
+   x->tex_slots[slot].is_subpass = true;
+   LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
+   LLVMValueRef sample_bits = zero;
+   if (nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_SUBPASS_MS) {
+      LLVMValueRef v = def_comp_as(x, instr->src[2].ssa, 0, false);
+      if (!v) {
+         xlate_fail(x, "image load sample source missing");
+         return;
+      }
+      sample_bits = v;
+   }
+   LLVMValueRef sel = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef packed = emit_fbfetch(x, sel, sample_bits);
+   const bool is_float =
+      nir_alu_type_get_base_type(
+         nir_intrinsic_instr_dest_type(instr)) == nir_type_float;
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < instr->def.num_components; c++) {
+      LLVMValueRef v = LLVMBuildExtractValue(x->bld, packed, c, "");
+      comps[c] = is_float ? LLVMBuildBitCast(x->bld, v, f32_type(x), "")
+                          : v;
+   }
+   def_set(x, &instr->def, comps, instr->def.num_components, is_float);
+   x->uses_textures = true;
+}
+
 /* bindless_image_load -> tex.load, riding the callback's fetch
  * path: integer coords in NIR's packed order (spatial, then
  * layer), the lod in the post-coordinate level slot (slot table
  * section 4), the level-0 handle in t1. The sparse variant
  * (bindless_image_sparse_load) emits stex.load instead: its def
  * carries the residency code as a fifth component, which comes
- * back at destination bank slot 4. */
+ * back at destination bank slot 4. Subpass loads never reach this
+ * function: they route to xlate_subpass_load above. */
 static void
 xlate_bindless_image_load(struct lgpu_xlate *x,
                             nir_intrinsic_instr *instr, bool sparse)
 {
+   const enum glsl_sampler_dim dim0 = nir_intrinsic_image_dim(instr);
+   if (!sparse &&
+       (dim0 == GLSL_SAMPLER_DIM_SUBPASS ||
+        dim0 == GLSL_SAMPLER_DIM_SUBPASS_MS)) {
+      xlate_subpass_load(x, instr);
+      return;
+   }
    int slot;
    if (!image_op_common(x, instr, &slot))
       return;

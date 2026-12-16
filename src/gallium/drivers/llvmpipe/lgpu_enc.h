@@ -40,6 +40,7 @@
 #define LGPU_GFXIO_FUNCT7 0x02u
 #define LGPU_RTWRITE_FUNCT3 0u
 #define LGPU_ZWRITE_FUNCT3 1u
+#define LGPU_FBFETCH_FUNCT3 2u
 
 /* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op;
  * Landing 2 bank model: rd = destination SPR bank, rs2 = source SPR

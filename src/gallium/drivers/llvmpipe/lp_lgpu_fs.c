@@ -173,6 +173,28 @@ lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
    return true;
 }
 
+/* Framebuffer fetch (gates item 5): the interpreter's fb_fetch
+ * callback. The service proper lives in lp_lgpu_tex.c with the
+ * other launch-state services (it reads the subpass slot's
+ * published fetch entry); this wrapper hands it the launch state
+ * only the shim owns -- the per-lane fragment positions and the
+ * view index (the attachment layer). The shader supplies neither
+ * coordinates nor a layer: the fetch is the fragment's own texel
+ * by construction. */
+struct lp_lgpu_fb_fetch_env {
+   struct lp_lgpu_tex_ctx *ctx;
+   struct lp_lgpu_fs_csr *csr;
+};
+
+static bool
+lp_lgpu_fs_fb_fetch(void *opaque, struct lp_lgpu_warp_state *w,
+                    const struct lp_lgpu_fb_fetch_op *op)
+{
+   struct lp_lgpu_fb_fetch_env *env = opaque;
+   return lp_lgpu_tex_fb_fetch(env->ctx, w, op, env->csr->pix_x,
+                               env->csr->pix_y, env->csr->view_index);
+}
+
 /* Capture mode (LGPU_CAPTURE env, used by the block pipeline's
  * COMP step): the translator runs and dumps words for variants
  * the sim execution path does not support -- notably depth-tested
@@ -453,6 +475,10 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       csr.helper[i] = (i < 16 && !(stamp_mask & (1u << i))) ? 1 : 0;
 
 
+   struct lp_lgpu_fb_fetch_env fb_env;
+   fb_env.ctx = &tex_ctx;
+   fb_env.csr = &csr;
+
    struct lp_lgpu_warp_state w;
    memset(&w, 0, sizeof(w));
    /* All 16 stamp lanes execute; lanes outside the stamp mask are
@@ -466,6 +492,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    if (prog->uses_textures) {
       w.tex_op = lp_lgpu_tex_op;
       w.tex_opaque = &tex_ctx;
+      w.fb_fetch = lp_lgpu_fs_fb_fetch;
+      w.fb_fetch_opaque = &fb_env;
       w.tex_img_table = img_table;
       w.tex_img_table_bytes = tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
       w.tex_samp_table = samp_table;
