@@ -53,6 +53,20 @@ struct lp_lgpu_tex_slot {
     * through a layer-count-1 view publishes a non-array view
     * target, while the shader still stages a layer coordinate). */
    uint8_t shader_target;
+   /* Dynamic-slot form (gates item 4, ruled 2026-12-14, the
+    * dynamic-slot design): the slot names a declared descriptor
+    * ARRAY binding, not one descriptor.  offset is element 0's
+    * cbuf offset for this handle kind; dyn_stride is the array's
+    * per-element cbuf stride (the S of the shader's idx*S address
+    * arithmetic); dyn_count is the binding's declared array size
+    * (the publication scan bound and the translator's index
+    * guard).  The table builder publishes dyn_count consecutive
+    * entries, one per element, and the slot's param word carries
+    * the run's entry base; the translator computes the runtime
+    * handle as base + idx * entry_size at the use. */
+   bool is_dynamic;
+   uint32_t dyn_stride;
+   uint32_t dyn_count;
 };
 
 #define LP_LGPU_MAX_AS_SLOTS 8

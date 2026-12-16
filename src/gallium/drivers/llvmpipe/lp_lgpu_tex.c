@@ -1688,6 +1688,15 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
          const struct lp_static_texture_state *st =
             &funcs->state.static_state;
          if (slot->is_storage) {
+            if (slot->is_dynamic) {
+               /* Unreachable: the translator resolves dynamic
+                * chains only at tex srcs, never at image
+                * intrinsics (gates item 4). */
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: dynamic "
+                                  "storage slot\n", s);
+               return false;
+            }
             /* Storage-image slot: llvmpipe_create_image_handle
              * leaves dynamic_state zeroed — a storage descriptor
              * carries its addressing in its own lp_jit_image (the
@@ -1857,6 +1866,142 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             ctx->nr_img_entries++;
             continue;
          }
+         if (slot->is_dynamic) {
+            /* Dynamic slot (gates item 4): publish the declared
+             * array's entries consecutively, ONE entry per
+             * element -- the element's level-0 entry form, whose
+             * dyn state carries the element's full level
+             * addressing for the sample/fetch service, as the MS
+             * and storage single-entry publications already rely
+             * on.  The param word carries the run's first entry.
+             * Element descriptors sit at slot->offset +
+             * j*slot->dyn_stride in the slot's constant buffer and
+             * each is validated exactly as a static slot's
+             * descriptor is; any failure refuses the launch. */
+            const unsigned run_first = ctx->nr_img_entries;
+            for (unsigned j = 0; j < slot->dyn_count; j++) {
+               const struct lp_image_descriptor *edesc =
+                  (const struct lp_image_descriptor *)
+                     (cbuf_base + slot->offset +
+                      (size_t)j * slot->dyn_stride);
+               if (!edesc->functions) {
+                  if (lp_lgpu_debug_enabled())
+                     fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                                     "image descriptor functions "
+                                     "(dynamic element %u)\n", s, j);
+                  return false;
+               }
+               const struct lp_texture_functions *efuncs =
+                  (const struct lp_texture_functions *)
+                     edesc->functions;
+               if (!samp_matrix && efuncs->matrix)
+                  samp_matrix = (const struct lp_sampler_matrix *)
+                     efuncs->matrix;
+               const struct lp_static_texture_state *est =
+                  &efuncs->state.static_state;
+               const struct lp_jit_texture *ejt =
+                  &efuncs->state.dynamic_state;
+               const void *etex_base = edesc->texture.base;
+               if (!etex_base) {
+                  if (lp_lgpu_debug_enabled())
+                     fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                                     "bindless texture base "
+                                     "(dynamic element %u)\n", s, j);
+                  return false;
+               }
+               unsigned efirst = ejt->first_level;
+               unsigned elast = ejt->last_level;
+               if (elast >= PIPE_MAX_TEXTURE_LEVELS)
+                  elast = PIPE_MAX_TEXTURE_LEVELS - 1;
+               if (efirst > elast) {
+                  if (lp_lgpu_debug_enabled())
+                     fprintf(stderr, "lp_lgpu: tex slot %u: empty "
+                                     "level range (dynamic element "
+                                     "%u)\n", s, j);
+                  return false;
+               }
+               const unsigned elevels = elast - efirst + 1;
+               const uint8_t eentry_target = slot->shader_target
+                  ? slot->shader_target : (uint8_t)est->target;
+               if (ctx->nr_img_entries >= LP_LGPU_MAX_IMG_ENTRIES) {
+                  if (lp_lgpu_debug_enabled())
+                     fprintf(stderr, "lp_lgpu: tex slot %u: image "
+                                     "entry capacity (dynamic "
+                                     "element %u)\n", s, j);
+                  return false;
+               }
+               struct lp_lgpu_img_desc *d =
+                  (struct lp_lgpu_img_desc *)
+                     (img_table +
+                      ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
+               if (est->level_zero_only && ejt->last_level >= 2) {
+                  /* MS element: the static MS single-entry body. */
+                  d->base_va = lp_lgpu_entry_base_va(
+                     lr, (const uint8_t *)etex_base +
+                            ejt->mip_offsets[0],
+                     ejt->row_stride[0], ejt->img_stride[0],
+                     ejt->height, ejt->depth,
+                     (size_t)(ejt->last_level - 1) *
+                        ejt->mip_offsets[
+                           LP_JIT_TEXTURE_SAMPLE_STRIDE]);
+                  if (!d->base_va)
+                     return false;
+                  d->row_stride = ejt->row_stride[0];
+                  d->img_stride = ejt->img_stride[0];
+                  d->width = ejt->width ? ejt->width : 1;
+                  d->height = ejt->height ? ejt->height : 1;
+                  d->depth = ejt->depth;
+                  d->format = lp_lgpu_desc_format(est->format);
+                  d->target = eentry_target;
+                  d->tiling = 0;
+                  d->levels = 1;
+                  ctx->img_entry_samples[ctx->nr_img_entries] =
+                     (uint32_t)ejt->last_level;
+                  ctx->img_entry_sample_stride[ctx->nr_img_entries] =
+                     ejt->mip_offsets[LP_JIT_TEXTURE_SAMPLE_STRIDE];
+               } else {
+                  const unsigned l = efirst;
+                  d->base_va = lp_lgpu_entry_base_va(
+                     lr, (const uint8_t *)etex_base +
+                            ejt->mip_offsets[l],
+                     ejt->row_stride[l], ejt->img_stride[l],
+                     ejt->height >> l ? ejt->height >> l : 1,
+                     est->target == PIPE_TEXTURE_3D
+                        ? (ejt->depth >> l ? ejt->depth >> l : 1)
+                        : ejt->depth, 0);
+                  if (!d->base_va)
+                     return false;
+                  d->row_stride = ejt->row_stride[l];
+                  d->img_stride = ejt->img_stride[l];
+                  d->width = ejt->width >> l ? ejt->width >> l : 1;
+                  d->height = ejt->height >> l ? ejt->height >> l : 1;
+                  d->depth = est->target == PIPE_TEXTURE_3D
+                                ? (ejt->depth >> l
+                                      ? ejt->depth >> l : 1)
+                                : ejt->depth;
+                  d->format = lp_lgpu_desc_format(est->format);
+                  d->target = eentry_target;
+                  d->tiling = 0;
+                  d->levels = (uint8_t)elevels;
+                  ctx->img_entry_samples[ctx->nr_img_entries] = 1;
+                  ctx->img_entry_sample_stride[ctx->nr_img_entries] =
+                     0;
+               }
+               ctx->img_entry_shader_target[ctx->nr_img_entries] =
+                  eentry_target;
+               ctx->img_entry_funcs[ctx->nr_img_entries] = efuncs;
+               ctx->img_entry_dyn[ctx->nr_img_entries] = *ejt;
+               ctx->img_entry_dyn[ctx->nr_img_entries].base =
+                  etex_base;
+               if (edesc->texture.residency)
+                  ctx->img_entry_dyn[ctx->nr_img_entries].residency =
+                     edesc->texture.residency;
+               ctx->nr_img_entries++;
+            }
+            params[first_handle_w + s] =
+               (uint32_t)run_first * LGPU_IMG_DESC_SIZE;
+            continue;
+         }
          const struct lp_jit_texture *jt =
             &funcs->state.dynamic_state;
          /* dynamic_state.base is NULL by construction for
@@ -1964,6 +2109,80 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
          }
          params[first_handle_w + s] =
             (uint32_t)img_entry_of * LGPU_IMG_DESC_SIZE;
+      } else if (slot->is_dynamic) {
+         /* Dynamic slot (gates item 4): publish the declared
+          * array's sampler entries consecutively, one per
+          * element, from the descriptors at slot->offset +
+          * j*slot->dyn_stride; the param word carries the run's
+          * first entry. */
+         if (!cbuf_base) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: NULL "
+                               "constants[%u] base\n",
+                       s, slot->cbuf_idx);
+            return false;
+         }
+         if (!samp_matrix) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: sampler "
+                               "slot before any image slot (no "
+                               "sampler matrix)\n", s);
+            return false;
+         }
+         const unsigned run_first = ctx->nr_samp_entries;
+         for (unsigned j = 0; j < slot->dyn_count; j++) {
+            const struct lp_sampler_descriptor *esdesc =
+               (const struct lp_sampler_descriptor *)
+                  (cbuf_base + slot->offset +
+                   (size_t)j * slot->dyn_stride);
+            if (esdesc->sampler_index >= samp_matrix->sampler_count) {
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: "
+                                  "sampler_index %u >= matrix count "
+                                  "%u (dynamic element %u)\n", s,
+                          esdesc->sampler_index,
+                          samp_matrix->sampler_count, j);
+               return false;
+            }
+            if (ctx->nr_samp_entries >= LP_LGPU_MAX_SAMP_ENTRIES) {
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: sampler "
+                                  "entry capacity (dynamic element "
+                                  "%u)\n", s, j);
+               return false;
+            }
+            const struct lp_static_sampler_state *ess =
+               &samp_matrix->samplers[esdesc->sampler_index];
+            const unsigned e = ctx->nr_samp_entries;
+            struct lp_lgpu_samp_desc *sd =
+               (struct lp_lgpu_samp_desc *)
+                  (samp_table + e * LGPU_SAMP_DESC_SIZE);
+            sd->wrap_s = (uint8_t)ess->wrap_s;
+            sd->wrap_t = (uint8_t)ess->wrap_t;
+            sd->wrap_r = (uint8_t)ess->wrap_r;
+            sd->min_filter = (uint8_t)ess->min_img_filter;
+            sd->mag_filter = (uint8_t)ess->mag_img_filter;
+            sd->mip_filter = (uint8_t)ess->min_mip_filter;
+            sd->compare_func =
+               ess->compare_mode ? (uint8_t)(ess->compare_func + 1)
+                                 : 0;
+            sd->max_aniso = (uint8_t)ess->aniso;
+            sd->lod_bias = esdesc->jit.lod_bias;
+            const float emin_lod16 = esdesc->jit.min_lod * 16.0f;
+            const float emax_lod16 = esdesc->jit.max_lod * 16.0f;
+            sd->min_lod_x16 = (uint8_t)(emin_lod16 < 0 ? 0 :
+                                        emin_lod16 > 255 ? 255 :
+                                        emin_lod16);
+            sd->max_lod_x16 = (uint8_t)(emax_lod16 < 0 ? 0 :
+                                        emax_lod16 > 255 ? 255 :
+                                        emax_lod16);
+            sd->border_color_idx = 0;
+            ctx->samp_entry_static[e] = *ess;
+            ctx->samp_entry_jit[e] = esdesc->jit;
+            ctx->nr_samp_entries++;
+         }
+         params[first_handle_w + s] =
+            (uint32_t)run_first * LGPU_SAMP_DESC_SIZE;
       } else {
          if (!cbuf_base) {
             if (lp_lgpu_debug_enabled())

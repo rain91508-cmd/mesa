@@ -194,6 +194,8 @@ struct lgpu_xlate {
    unsigned nr_tex_slots;
    int *handle_slot_img;   /* [LGPU_MAX_DEFS] */
    int *handle_slot_samp;  /* [LGPU_MAX_DEFS] */
+   nir_def **dyn_idx_of;   /* [LGPU_MAX_DEFS] index def per dynamic
+                            * handle def (gates item 4) */
 
    /* S4 control flow: NIR block -> LLVM basic block map, stack
     * slots for SSA defs that cross block boundaries (and all phi
@@ -1540,6 +1542,52 @@ handle_base_w(struct lgpu_xlate *x)
                                           : LGPU_PARAM_FIRST_HANDLE_W;
 }
 
+/* The runtime handle value for a tex slot.  A static slot's param
+ * word IS the handle.  A dynamic slot's param word carries the
+ * published run's entry base, and the handle is computed at the
+ * use from the handle def's recorded index: base + idx *
+ * entry_size, with an out-of-range index (idx >= the declared
+ * array size, unsigned) selecting the all-ones handle, which
+ * fails the alignment/range checks of every tex consumer and so
+ * faults like any bad handle (gates item 4). */
+static LLVMValueRef
+tex_handle_value(struct lgpu_xlate *x, int slot, nir_def *handle_def)
+{
+   LLVMValueRef base = param_handle(x, handle_base_w(x) + slot);
+   const struct lp_lgpu_tex_slot *ts = &x->tex_slots[slot];
+   if (!ts->is_dynamic)
+      return base;
+   LLVMTypeRef i32 = int_type(x, 32);
+   nir_def *idx_def = (x->dyn_idx_of && handle_def)
+                         ? x->dyn_idx_of[handle_def->index]
+                         : NULL;
+   LLVMValueRef idx = idx_def ? def_comp_as(x, idx_def, 0, false)
+                              : NULL;
+   if (!idx) {
+      xlate_fail(x, "tex dynamic handle index missing");
+      return base;
+   }
+   if (LLVMTypeOf(idx) != i32) {
+      idx = idx_def->bit_size > 32
+               ? LLVMBuildTrunc(x->bld, idx, i32, "")
+               : LLVMBuildZExt(x->bld, idx, i32, "");
+   }
+   LLVMValueRef in_range = LLVMBuildICmp(
+      x->bld, LLVMIntULT, idx, LLVMConstInt(i32, ts->dyn_count, false),
+      "");
+   LLVMValueRef h = LLVMBuildAdd(
+      x->bld, base,
+      LLVMBuildMul(x->bld, idx,
+                   LLVMConstInt(i32,
+                                ts->is_image ? LGPU_IMG_DESC_SIZE
+                                             : LGPU_SAMP_DESC_SIZE,
+                                false),
+                   ""),
+      "");
+   return LLVMBuildSelect(x->bld, in_range, h,
+                          LLVMConstInt(i32, 0xFFFFFFFFu, false), "");
+}
+
 /* nir_texop_txs / nir_texop_query_levels / nir_texop_texture_samples
  * -> dquery.size / dquery.levels / dquery.samples.
  * The packed result's depth field is the descriptor's depth: for
@@ -1619,6 +1667,14 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
          return;
       }
       lod = v;
+   }
+   if (x->tex_slots[x->handle_slot_img[img_def->index]].is_dynamic) {
+      /* The dynamic run publishes one entry per element, with no
+       * per-level entries for the query's level walk (gates
+       * item 4 scope). */
+      xlate_fail(x, "tex size on a dynamically-indexed handle "
+                    "outside subset");
+      return;
    }
    const uint8_t shtgt = tex_shader_target(t);
    if (shtgt)
@@ -1898,8 +1954,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    const uint8_t shtgt = tex_shader_target(t);
    if (shtgt)
       x->tex_slots[img_slot].shader_target = shtgt;
-   LLVMValueRef img_handle =
-      param_handle(x, handle_base_w(x) + img_slot);
+   LLVMValueRef img_handle = tex_handle_value(x, img_slot, img_def);
    LLVMValueRef samp_handle;
    if (samp_def) {
       if (samp_def->index >= LGPU_MAX_DEFS ||
@@ -1907,9 +1962,8 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          xlate_fail(x, "tex sampler handle has no slot");
          return;
       }
-      samp_handle = param_handle(
-         x, handle_base_w(x) +
-               x->handle_slot_samp[samp_def->index]);
+      samp_handle = tex_handle_value(
+         x, x->handle_slot_samp[samp_def->index], samp_def);
    } else if (is_fetch) {
       /* nir_texop_txf needs no sampler: pass handle 0; the
        * callback never dereferences the sampler staging
@@ -2118,6 +2172,197 @@ unforce_handle_chain(nir_def *def, bool *plumbing)
    }
 }
 
+/* Dynamic handle trace (gates item 4): like trace_handle_def, but
+ * the chain may carry ONE non-constant term of the form idx*S (or
+ * idx<<log2(S)): the address arithmetic lavapipe's layout
+ * lowering emits for a dynamically-indexed descriptor array
+ * element, cbuf_base + K + idx*S.  Yields the constant-buffer
+ * index, the total constant offset K (element 0's offset for this
+ * handle kind), the element stride S, and the index SSA def.
+ * The index candidate must be a non-ALU def (a load result, an
+ * intrinsic result, a phi): an ALU-computed candidate could be a
+ * scaled subexpression (imul(imul(i,2),48) is (2i)*48, not i*96),
+ * and misreading it would publish the wrong run; such shapes
+ * decline instead. */
+struct lgpu_dyn_acc {
+   bool failed;
+   bool base_found;
+   unsigned cbuf;
+   uint64_t konst;
+   bool dyn_found;
+   nir_def *idx;
+   uint64_t stride;
+};
+
+static void
+trace_dyn_walk(struct lgpu_dyn_acc *a, nir_def *def, unsigned depth)
+{
+   if (a->failed)
+      return;
+   if (!def || depth > 10 || def->index >= LGPU_MAX_DEFS) {
+      a->failed = true;
+      return;
+   }
+   nir_instr *instr = nir_def_instr(def);
+   if (!instr) {
+      a->failed = true;
+      return;
+   }
+   if (instr->type == nir_instr_type_load_const) {
+      nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      a->konst += nir_const_value_as_uint(lc->value[0],
+                                          lc->def.bit_size);
+      return;
+   }
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+      if (ii->intrinsic != nir_intrinsic_load_const_buf_base_addr_lvp ||
+          a->base_found || !nir_src_is_const(ii->src[0])) {
+         a->failed = true;
+         return;
+      }
+      const uint64_t cbuf = nir_src_as_uint(ii->src[0]);
+      if (cbuf >= LP_MAX_TGSI_CONST_BUFFERS) {
+         a->failed = true;
+         return;
+      }
+      a->base_found = true;
+      a->cbuf = (unsigned)cbuf;
+      return;
+   }
+   if (instr->type != nir_instr_type_alu) {
+      a->failed = true;
+      return;
+   }
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+      if (alu->src[0].swizzle[0] != 0) {
+         a->failed = true;
+         return;
+      }
+      trace_dyn_walk(a, alu->src[0].src.ssa, depth + 1);
+      return;
+   case nir_op_u2u64:
+   case nir_op_i2i64:
+   case nir_op_u2u32:
+   case nir_op_i2i32:
+      trace_dyn_walk(a, alu->src[0].src.ssa, depth + 1);
+      return;
+   case nir_op_iadd:
+      trace_dyn_walk(a, alu->src[0].src.ssa, depth + 1);
+      trace_dyn_walk(a, alu->src[1].src.ssa, depth + 1);
+      return;
+   case nir_op_imul:
+   case nir_op_ishl: {
+      if (a->dyn_found) {
+         a->failed = true;
+         return;
+      }
+      const bool c0 = nir_src_is_const(alu->src[0].src);
+      const bool c1 = nir_src_is_const(alu->src[1].src);
+      if (c0 == c1) {
+         a->failed = true;
+         return;
+      }
+      const unsigned term = c0 ? 1 : 0;
+      const uint64_t k = nir_src_as_uint(alu->src[term ^ 1].src);
+      nir_def *idx = alu->src[term].src.ssa;
+      nir_instr *idx_instr = idx ? nir_def_instr(idx) : NULL;
+      if (!idx || idx->index >= LGPU_MAX_DEFS ||
+          alu->src[term].swizzle[0] != 0 || !idx_instr ||
+          idx_instr->type == nir_instr_type_alu) {
+         a->failed = true;
+         return;
+      }
+      a->dyn_found = true;
+      a->idx = idx;
+      a->stride = alu->op == nir_op_imul
+                     ? k
+                     : (k < 32 ? (uint64_t)1 << k : 0);
+      if (a->stride == 0)
+         a->failed = true;
+      return;
+   }
+   default:
+      a->failed = true;
+      return;
+   }
+}
+
+static bool
+trace_handle_def_dyn(nir_def *def, unsigned *out_cbuf,
+                     uint64_t *out_offset, uint64_t *out_stride,
+                     nir_def **out_idx)
+{
+   struct lgpu_dyn_acc a = { 0 };
+   trace_dyn_walk(&a, def, 0);
+   if (a.failed || !a.base_found || !a.dyn_found ||
+       a.konst > UINT32_MAX || a.stride < 16 ||
+       a.stride > UINT32_MAX)
+      return false;
+   *out_cbuf = a.cbuf;
+   *out_offset = a.konst;
+   *out_stride = a.stride;
+   *out_idx = a.idx;
+   return true;
+}
+
+/* The declared size of the shader's descriptor array binding for
+ * dynamic slots, or 0 when the link cannot be made: a dynamic
+ * descriptor-array chain can only arise from an array-typed
+ * sampler/image variable, so when the shader carries exactly one
+ * such variable, every dynamic chain in it belongs to that
+ * variable and its GLSL array size is the binding's declared
+ * size.  Zero or several such variables leave the link ambiguous
+ * and dynamic chains decline. */
+static uint32_t
+lgpu_dyn_array_size(struct lgpu_xlate *x)
+{
+   unsigned found = 0;
+   uint32_t size = 0;
+   nir_foreach_variable_with_modes(var, x->nir, nir_var_uniform) {
+      const struct glsl_type *t = var->type;
+      if (!glsl_type_is_array(t))
+         continue;
+      const struct glsl_type *elem = glsl_without_array(t);
+      if (!glsl_type_is_sampler(elem) && !glsl_type_is_image(elem))
+         continue;
+      found++;
+      size = glsl_get_aoa_size(t);
+   }
+   return found == 1 ? size : 0;
+}
+
+/* Dedupe a dynamically-traced array binding into the slot table:
+ * keyed by (cbuf, element-0 offset, kind, stride) -- the index
+ * is per-use and lives on the handle def, not the slot. */
+static int
+tex_slot_for_dyn(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
+                 bool is_image, uint64_t stride, uint32_t count)
+{
+   if (offset > UINT32_MAX || stride > UINT32_MAX || count == 0)
+      return -1;
+   for (unsigned s = 0; s < x->nr_tex_slots; s++)
+      if (x->tex_slots[s].is_dynamic &&
+          x->tex_slots[s].cbuf_idx == cbuf &&
+          x->tex_slots[s].offset == (uint32_t)offset &&
+          x->tex_slots[s].is_image == is_image &&
+          x->tex_slots[s].dyn_stride == (uint32_t)stride &&
+          x->tex_slots[s].dyn_count == count)
+         return (int)s;
+   if (x->nr_tex_slots >= LP_LGPU_MAX_TEX_SLOTS)
+      return -1;
+   const unsigned s = x->nr_tex_slots++;
+   x->tex_slots[s].cbuf_idx = (uint8_t)cbuf;
+   x->tex_slots[s].offset = (uint32_t)offset;
+   x->tex_slots[s].is_image = is_image;
+   x->tex_slots[s].is_dynamic = true;
+   x->tex_slots[s].dyn_stride = (uint32_t)stride;
+   x->tex_slots[s].dyn_count = count;
+   return (int)s;
+}
+
 /* Dedupe a traced (cbuf, offset, kind) triple into the program's
  * slot table; returns the slot index or -1 when the table is full. */
 static int
@@ -2127,7 +2372,8 @@ tex_slot_for(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
    if (offset > UINT32_MAX)
       return -1;
    for (unsigned s = 0; s < x->nr_tex_slots; s++)
-      if (x->tex_slots[s].cbuf_idx == cbuf &&
+      if (!x->tex_slots[s].is_dynamic &&
+          x->tex_slots[s].cbuf_idx == cbuf &&
           x->tex_slots[s].offset == (uint32_t)offset &&
           x->tex_slots[s].is_image == is_image)
          return (int)s;
@@ -2302,10 +2548,16 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
             xlate_fail(x, "tex handle plumbing invariant violated");
    }
 
-   /* Resolve every tex handle src to its slot. */
+   /* Resolve every tex handle src to its slot.  A src whose chain
+    * carries a dynamic array index falls back to the dynamic
+    * trace when the shader's declared array size links (gates
+    * item 4). */
+   const uint32_t dyn_size = lgpu_dyn_array_size(x);
+   bool dyn_used = false;
    if (!x->fail) {
       x->handle_slot_img = malloc(LGPU_MAX_DEFS * sizeof(int));
       x->handle_slot_samp = malloc(LGPU_MAX_DEFS * sizeof(int));
+      x->dyn_idx_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
       for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
          x->handle_slot_img[d] = x->handle_slot_samp[d] = -1;
       nir_foreach_block(block, impl) {
@@ -2322,16 +2574,34 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                nir_def *d = t->src[i].src.ssa;
                unsigned cbuf;
                uint64_t off;
-               if (!d || d->index >= LGPU_MAX_DEFS ||
-                   !trace_handle_def(d, 0, &cbuf, &off)) {
-                  xlate_fail(x, "tex handle chain does not bottom out "
-                                "at a constant-buffer base");
-                  break;
+               bool traced = false;
+               int slot = -1;
+               if (d && d->index < LGPU_MAX_DEFS) {
+                  if (trace_handle_def(d, 0, &cbuf, &off)) {
+                     traced = true;
+                     slot = tex_slot_for(x, cbuf, off, is_image);
+                  } else if (dyn_size) {
+                     uint64_t stride;
+                     nir_def *idx_def;
+                     if (trace_handle_def_dyn(d, &cbuf, &off,
+                                              &stride, &idx_def)) {
+                        traced = true;
+                        slot = tex_slot_for_dyn(x, cbuf, off,
+                                                is_image, stride,
+                                                dyn_size);
+                        if (slot >= 0) {
+                           x->dyn_idx_of[d->index] = idx_def;
+                           dyn_used = true;
+                        }
+                     }
+                  }
                }
-               const int slot = tex_slot_for(x, cbuf, off, is_image);
                if (slot < 0) {
-                  xlate_fail(x, "tex handle slots exhausted or "
-                                "offset out of range");
+                  xlate_fail(x, traced
+                                ? "tex handle slots exhausted or "
+                                  "offset out of range"
+                                : "tex handle chain does not bottom "
+                                  "out at a constant-buffer base");
                   break;
                }
                (is_image ? x->handle_slot_img : x->handle_slot_samp)
@@ -2364,6 +2634,37 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
             x->handle_slot_img[d->index] = slot;
          }
       }
+   }
+   /* Dynamic slots (gates item 4): the index defs recorded during
+    * resolution are ordinary values the tex site reads, but the
+    * plumbing fixed point erased them (their only uses were the
+    * handle chains' multiply terms).  Un-force them, then restore
+    * the erasure invariant exactly as the un-force pass above
+    * does: un-forcing hands a non-plumbing use to any def that
+    * only ever fed the index defs (their producer closures), and
+    * the fixed point un-forces those in turn.  Handle consumers
+    * read param-area slots, never the values, so shrinking the
+    * plumbing set cannot disturb the resolutions recorded above. */
+   if (dyn_used && !x->fail) {
+      for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
+         if (x->dyn_idx_of[d])
+            plumbing[x->dyn_idx_of[d]->index] = false;
+      for (;;) {
+         count_handle_uses(x, impl, plumbing, uses_total,
+                           uses_nonplumbing);
+         bool changed = false;
+         for (unsigned d = 0; d < LGPU_MAX_DEFS; d++) {
+            if (plumbing[d] && uses_nonplumbing[d] > 0) {
+               plumbing[d] = false;
+               changed = true;
+            }
+         }
+         if (!changed)
+            break;
+      }
+      for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
+         if (plumbing[d] && uses_nonplumbing[d] > 0)
+            xlate_fail(x, "tex handle plumbing invariant violated");
    }
    free(handle);
    free(uses_total);
@@ -6928,6 +7229,7 @@ out:
       free(x->tex_handle_defs);
       free(x->handle_slot_img);
       free(x->handle_slot_samp);
+      free(x->dyn_idx_of);
       ralloc_free(x->nir);
       free(x);
       return NULL;
@@ -6947,6 +7249,7 @@ out:
    free(x->tex_handle_defs);
    free(x->handle_slot_img);
    free(x->handle_slot_samp);
+   free(x->dyn_idx_of);
    ralloc_free(x->nir);
       if (prog && lp_lgpu_debug_enabled()) {
          fprintf(stderr, "lp_lgpu: %s words:", stage_name(x));
