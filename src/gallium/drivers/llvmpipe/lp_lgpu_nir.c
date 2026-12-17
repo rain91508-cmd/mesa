@@ -7431,6 +7431,36 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
       free(x);
       return NULL;
    }
+   /* The native JIT path runs lp_build_nir_soa_prepasses() on this
+    * NIR in place before we are called (generate_compute /
+    * generate_fragment), and the forms below are written against
+    * its output.  But generate_* returns early when the gallivm
+    * object cache hits (lp_state_cs.c / lp_state_fs.c:
+    * gallivm->cache->data_size), so on a warm disk cache the shader
+    * arrives in its pristine form instead: SSA values, but with
+    * function_temp locals still memory variables accessed through
+    * load_deref / store_deref, which the translator does not
+    * implement -- it declined, fell back to the native JIT, and in
+    * sim mode that JIT code dereferenced GPU-space buffer addresses
+    * as host pointers (the warm-cache rtquery segfault).  Promote
+    * the locals on the clone, exactly as the prepasses do, so the
+    * translation no longer depends on the native path's cache
+    * state.  On the cold-cache form the locals are already
+    * registers, there are no memory variables left, and both passes
+    * are no-ops. */
+   NIR_PASS(_, x->nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, x->nir, nir_remove_dead_derefs);
+   NIR_PASS(_, x->nir, nir_remove_dead_variables, nir_var_function_temp,
+            NULL);
+   /* vars_to_ssa cannot promote locals reached through dynamically
+    * indexed derefs (the BVH sort shaders' key32_id_pair arrays);
+    * the prepasses carry those through convert_from_ssa +
+    * locals_to_regs into (array) registers, which the reg-to-SSA
+    * lowering below already handles.  Mirror that spine here.  On
+    * the cold-cache form there are no phis or memory locals left
+    * and both calls are no-ops. */
+   nir_convert_from_ssa(x->nir, true, true);
+   nir_lower_locals_to_regs(x->nir, 1);
    /* Cold-cache shaders can arrive in register form (decl_reg /
     * load_reg / store_reg intrinsics); the native JIT path lowers
     * those to SSA before compiling, so do the same on the clone.
