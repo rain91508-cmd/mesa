@@ -97,6 +97,28 @@ struct lp_lgpu_tex_slot {
    bool is_index;
    uint8_t tex_index;
    uint8_t samp_index;
+   /* Framebuffer-output slot (the load_output family, ruling A,
+    * 2026-12-17): the slot names a render-target OUTPUT of the
+    * draw, not a descriptor in a constant buffer and not a unit
+    * of the launch's bound state.  Allocated by the translator
+    * for nir_intrinsic_load_output on an fb_fetch_output output
+    * (advanced blending lowered into the fragment shader by
+    * nir_lower_blend): the read rides the same gfxio fbfetch op
+    * as the subpass form (gates item 5), with this slot's
+    * published fetch entry as the selector.  The table builder
+    * publishes that entry from the launch's LIVE tile state --
+    * the rasterizer's color pointers into the surface's mapped
+    * memory -- so the fetch returns the tile's current contents
+    * at the fragment's own position, including values committed
+    * by earlier fragments of the same draw (in-order fragment
+    * execution, as ruled for item 5).  Identity is partitioned
+    * by this flag, as for the index form: tex_slot_for_fb_output()
+    * matches only fb-output slots and tex_slot_for() never
+    * matches one.  fb_rt is the output index (the io_semantics
+    * location minus FRAG_RESULT_DATA0).  cbuf_idx / offset are
+    * unused for an fb-output slot. */
+   bool is_fb_output;
+   uint8_t fb_rt;
 };
 
 #define LP_LGPU_MAX_AS_SLOTS 8

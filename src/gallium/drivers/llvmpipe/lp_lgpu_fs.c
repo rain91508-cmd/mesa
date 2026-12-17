@@ -100,15 +100,42 @@ static _Thread_local const struct lp_sampler_static_state *
 static _Thread_local unsigned lp_lgpu_fs_key_nr_views;
 static _Thread_local unsigned lp_lgpu_fs_key_nr_samplers;
 
+/* The current launch's framebuffer state (the load_output family,
+ * ruling A, 2026-12-17): the framebuffer's cbuf count and per-cbuf
+ * surface dimensions, handed to prepare() by the rasterizer call
+ * sites (which all have the scene), plus the variant key's
+ * per-output formats and sample counts.  The frag func assembles
+ * the publication records for fb-output slots from these and its
+ * own launch arguments (the stamp color pointers and strides). */
+static _Thread_local unsigned lp_lgpu_fs_fb_nr_cbufs;
+static _Thread_local uint32_t
+   lp_lgpu_fs_fb_width[PIPE_MAX_COLOR_BUFS];
+static _Thread_local uint32_t
+   lp_lgpu_fs_fb_height[PIPE_MAX_COLOR_BUFS];
+static _Thread_local enum pipe_format
+   lp_lgpu_fs_key_cbuf_format[PIPE_MAX_COLOR_BUFS];
+static _Thread_local unsigned
+   lp_lgpu_fs_key_cbuf_nr_samples[PIPE_MAX_COLOR_BUFS];
+
 void
 lp_lgpu_fs_prepare(const void *prog,
-                   const struct lp_fragment_shader_variant_key *key)
+                   const struct lp_fragment_shader_variant_key *key,
+                   const struct pipe_framebuffer_state *fb)
 {
    lp_lgpu_fs_prog = (const struct lp_lgpu_program *)prog;
    lp_lgpu_fs_key_samplers =
       key ? lp_fs_variant_key_samplers(key) : NULL;
    lp_lgpu_fs_key_nr_views = key ? key->nr_sampler_views : 0;
    lp_lgpu_fs_key_nr_samplers = key ? key->nr_samplers : 0;
+   lp_lgpu_fs_fb_nr_cbufs = fb ? fb->nr_cbufs : 0;
+   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
+      lp_lgpu_fs_fb_width[i] = fb ? fb->width : 0;
+      lp_lgpu_fs_fb_height[i] = fb ? fb->height : 0;
+      lp_lgpu_fs_key_cbuf_format[i] =
+         key ? key->cbuf_format[i] : PIPE_FORMAT_NONE;
+      lp_lgpu_fs_key_cbuf_nr_samples[i] =
+         key ? key->cbuf_nr_samples[i] : 1;
+   }
    lp_lgpu_fs_nr_samples = key ? key->coverage_samples : 1;
    lp_lgpu_fs_min_samples = key ? key->min_samples : 1;
    lp_lgpu_fs_multisample = key && key->multisample;
@@ -617,7 +644,39 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
          lp_lgpu_fs_key_samplers, lp_lgpu_fs_key_nr_views,
          lp_lgpu_fs_key_nr_samplers
       };
+      /* The draw's live framebuffer outputs for fb-output slot
+       * publication (the load_output family, ruling A,
+       * 2026-12-17): per output, the surface origin behind this
+       * stamp's color pointer -- color[rt] addresses the stamp's
+       * top-left texel of the surface's selected layer/view, so
+       * the origin is that pointer walked back by the stamp
+       * anchor -- with the launch's row and sample strides, the
+       * framebuffer dimensions prepare() stashed, and the
+       * variant key's per-output sample count and format.  An
+       * output with no surface or no format stays baseless and
+       * its slot refuses publication in the table builder. */
+      struct lp_lgpu_fb_outputs fb_outputs;
+      memset(&fb_outputs, 0, sizeof(fb_outputs));
+      fb_outputs.nr_cbufs = lp_lgpu_fs_fb_nr_cbufs;
+      fb_outputs.view_index = thread_data->raster_state.view_index;
+      for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; rt++) {
+         const enum pipe_format fmt = lp_lgpu_fs_key_cbuf_format[rt];
+         if (rt < fb_outputs.nr_cbufs && color[rt] &&
+             fmt != PIPE_FORMAT_NONE) {
+            struct lp_lgpu_fb_output *fo = &fb_outputs.rt[rt];
+            fo->base = color[rt]
+               - (size_t)y * stride[rt]
+               - (size_t)x * util_format_get_blocksize(fmt);
+            fo->row_stride = stride[rt];
+            fo->sample_stride = color_sample_stride[rt];
+            fo->width = lp_lgpu_fs_fb_width[rt];
+            fo->height = lp_lgpu_fs_fb_height[rt];
+            fo->nr_samples = lp_lgpu_fs_key_cbuf_nr_samples[rt];
+            fo->format = fmt;
+         }
+      }
       if (!lp_lgpu_tex_build_tables(prog, res, &index_units,
+                                     &fb_outputs,
                                      LGPU_PARAM_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_FIRST_HANDLE_W,
                                      params, &tex_ctx,

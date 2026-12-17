@@ -2486,6 +2486,7 @@ tex_slot_for(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
       return -1;
    for (unsigned s = 0; s < x->nr_tex_slots; s++)
       if (!x->tex_slots[s].is_dynamic &&
+          !x->tex_slots[s].is_fb_output &&
           x->tex_slots[s].cbuf_idx == cbuf &&
           x->tex_slots[s].offset == (uint32_t)offset &&
           x->tex_slots[s].is_image == is_image)
@@ -3487,6 +3488,109 @@ xlate_subpass_load(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < instr->def.num_components; c++) {
       LLVMValueRef v = LLVMBuildExtractValue(x->bld, packed, c, "");
+      comps[c] = is_float ? LLVMBuildBitCast(x->bld, v, f32_type(x), "")
+                          : v;
+   }
+   def_set(x, &instr->def, comps, instr->def.num_components, is_float);
+   x->uses_textures = true;
+}
+
+/* Dedupe a framebuffer-output (render-target index) identity into
+ * the program's slot table; returns the slot index or -1 when the
+ * table is full.  Matches only fb-output slots: the identity space
+ * is partitioned by the is_fb_output flag, as for the index form
+ * (tex_slot_for_index / tex_slot_for). */
+static int
+tex_slot_for_fb_output(struct lgpu_xlate *x, unsigned rt)
+{
+   for (unsigned s = 0; s < x->nr_tex_slots; s++)
+      if (x->tex_slots[s].is_fb_output &&
+          x->tex_slots[s].fb_rt == (uint8_t)rt)
+         return (int)s;
+   if (x->nr_tex_slots >= LP_LGPU_MAX_TEX_SLOTS)
+      return -1;
+   const unsigned s = x->nr_tex_slots++;
+   x->tex_slots[s].is_fb_output = true;
+   x->tex_slots[s].fb_rt = (uint8_t)rt;
+   return (int)s;
+}
+
+/* load_output on an fb_fetch_output output -> fbfetch (the
+ * load_output family, ruling A, 2026-12-17): the documented
+ * extension of the item-5 subpass fetch path.  lvp lowers
+ * advanced blending into the fragment shader (nir_lower_blend,
+ * reached from lvp_pipeline.c for static pipelines and from
+ * lvp_execute.c's draw-time clone for dynamic blend state): the
+ * shader reads the framebuffer DESTINATION color at its own
+ * position and computes the blend itself, with the blend unit in
+ * passthrough.  The NIR form is a load_output whose io_semantics
+ * carry fb_fetch_output, at location FRAG_RESULT_DATA0 + rt,
+ * with a constant zero offset -- no descriptor, no handle, no
+ * subpass image.  The lowering is the subpass form's with the
+ * selector naming an output instead of an attachment: an
+ * fb-output slot keyed by the output index, whose fetch entry
+ * the table builder publishes from the launch's live tile state,
+ * so the read returns the tile's CURRENT contents at the
+ * fragment's position (in-order fragment execution, as ruled
+ * for item 5) -- never a draw-start snapshot.
+ *
+ * The staged sample index is the invocation's own SAMPLEID: the
+ * lowering marks the shader sample-shading (uses_sample_shading)
+ * when the destination is read, so under multisample it executes
+ * in the per-sample tier where SAMPLEID is the executing sample
+ * -- the native fetch's sample_id (lp_state_fs.c fs_fb_fetch
+ * indexes the sample planes by the invocation's sample id).  In
+ * the single execution tier SAMPLEID is 0, again as natively.
+ *
+ * A load_output NOT on fb_fetch_output is a different semantics
+ * -- the invocation reading back its own stored output value,
+ * which the native JIT serves from its output registers, not
+ * from the framebuffer -- and declines under its own reason
+ * below; it is never given fetch semantics.  FS only, like the
+ * subpass form: outputs exist only in the fragment stage. */
+static void
+xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT) {
+      xlate_fail(x, "load_output outside FS subset");
+      return;
+   }
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
+   if (!sem.fb_fetch_output) {
+      xlate_fail(x, "load_output outside the fb_fetch_output form");
+      return;
+   }
+   const int rt = (int)sem.location - FRAG_RESULT_DATA0;
+   if (rt < 0 || rt >= PIPE_MAX_COLOR_BUFS) {
+      xlate_fail(x, "load_output output index outside subset");
+      return;
+   }
+   if (!nir_src_is_const(instr->src[0]) ||
+       nir_src_as_uint(instr->src[0]) != 0) {
+      xlate_fail(x, "load_output with a non-zero offset");
+      return;
+   }
+   const unsigned comp0 = nir_intrinsic_component(instr);
+   if (instr->def.bit_size != 32 ||
+       comp0 + instr->def.num_components > 4) {
+      xlate_fail(x, "load_output dest outside subset");
+      return;
+   }
+   const int slot = tex_slot_for_fb_output(x, (unsigned)rt);
+   if (slot < 0) {
+      xlate_fail(x, "tex slot table full");
+      return;
+   }
+   LLVMValueRef sample_bits = emit_csrr(x, LGPU_CSR_SAMPLEID);
+   LLVMValueRef sel = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef packed = emit_fbfetch(x, sel, sample_bits);
+   const bool is_float =
+      nir_alu_type_get_base_type(
+         nir_intrinsic_instr_dest_type(instr)) == nir_type_float;
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < instr->def.num_components; c++) {
+      LLVMValueRef v = LLVMBuildExtractValue(x->bld, packed, comp0 + c,
+                                             "");
       comps[c] = is_float ? LLVMBuildBitCast(x->bld, v, f32_type(x), "")
                           : v;
    }
@@ -4504,6 +4608,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    case nir_intrinsic_store_output:
       xlate_store_output(x, instr);
+      break;
+   case nir_intrinsic_load_output:
+      xlate_load_output(x, instr);
       break;
    case nir_intrinsic_load_workgroup_id:
       if (cs_stage(x))

@@ -27,6 +27,7 @@ struct lp_jit_cs_context;
 struct lp_jit_cs_thread_data;
 struct lp_jit_resources;
 struct lp_jit_thread_data;
+struct pipe_framebuffer_state;
 struct pipe_vertex_buffer;
 struct vertex_header;
 
@@ -41,9 +42,14 @@ void lp_lgpu_fs_variant_acct_declined(const struct lp_fragment_shader_variant_ke
  * program (struct lp_lgpu_program, lp_lgpu_nir.h) to the FS shim on
  * the rasterizer thread, immediately before the JIT pointer runs.
  * The variant key rides along: the shim resolves the variant's
- * sample state (coverage count, sample positions) from it. */
+ * sample state (coverage count, sample positions) from it.  The
+ * scene's framebuffer state rides along too (the load_output
+ * family, 2026-12-17): the shim resolves the launch's surface
+ * dimensions from it when it publishes framebuffer-output fetch
+ * entries from the frag func's live tile pointers. */
 void lp_lgpu_fs_prepare(const void *prog,
-                        const struct lp_fragment_shader_variant_key *key);
+                        const struct lp_fragment_shader_variant_key *key,
+                        const struct pipe_framebuffer_state *fb);
 
 void lp_lgpu_frag_func(const struct lp_jit_context *context,
                        const struct lp_jit_resources *res,

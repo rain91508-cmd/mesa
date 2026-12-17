@@ -219,7 +219,7 @@ lp_lgpu_cs_func(const void *prog_,
       img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
       samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
       if (!img_table || !samp_table ||
-          !lp_lgpu_tex_build_tables(prog, resources, NULL,
+          !lp_lgpu_tex_build_tables(prog, resources, NULL, NULL,
                                      LGPU_PARAM_CS_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_CS_FIRST_HANDLE_W,
                                      params, &tex_ctx,

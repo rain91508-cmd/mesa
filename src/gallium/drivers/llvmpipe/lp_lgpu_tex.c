@@ -1755,10 +1755,28 @@ lp_lgpu_entry_base_va(struct lp_lgpu_launch_regions *lr,
    return lp_lgpu_launch_add(lr, tex_base, extent);
 }
 
+/* Shim-owned texture-functions records for framebuffer-output
+ * entries (the load_output family, ruling A, 2026-12-17): an
+ * output entry has no descriptor or matrix record; the table
+ * builder fills one of these per fb-output slot with the variant
+ * key's per-output format.  Only the state is populated, as for
+ * the index form's records: the fetch service converts through
+ * state.static_state.format and reads nothing else from the
+ * record.  The records live in a thread-local pool, NOT in the
+ * launch context: the context is a stack local in both shims and
+ * a second by-value functions array in it (beside the index
+ * form's) overflowed the CS launch thread's stack (rtquery's
+ * AS-build kernels segfaulted after translation, 2026-12-17).
+ * Publication and execution are synchronous on the launching
+ * thread, so a per-thread pool is exact. */
+static _Thread_local struct lp_texture_functions
+   lp_lgpu_rt_entry_funcs[LP_LGPU_MAX_TEX_SLOTS];
+
 bool
 lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_jit_resources *res,
                          const struct lp_lgpu_index_units *index_units,
+                         const struct lp_lgpu_fb_outputs *fb_outputs,
                          unsigned table_base_w, unsigned first_handle_w,
                          uint32_t *params, struct lp_lgpu_tex_ctx *ctx,
                          uint8_t *img_table, uint8_t *samp_table,
@@ -1776,6 +1794,91 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
    const struct lp_sampler_matrix *samp_matrix = NULL;
    for (unsigned s = 0; s < prog->nr_tex_slots; s++) {
       const struct lp_lgpu_tex_slot *slot = &prog->tex_slots[s];
+      if (slot->is_fb_output) {
+         /* Framebuffer-output slot (the load_output family,
+          * ruling A, 2026-12-17): publish ONE fetch entry for the
+          * named output from the launch's live tile state -- the
+          * same entry form the subpass publication produces and
+          * the same service (lp_lgpu_tex_fb_fetch) consumes; the
+          * entries differ only in provenance.  The base the FS
+          * shim hands over is the surface origin behind this
+          * stamp's color pointer, which already selects the
+          * launch's layer/view, so the entry describes exactly
+          * that plane: img_stride 0 makes the service's layer
+          * term vanish, and depth = view_index + 1 admits exactly
+          * the launch's layer index (the service bounds the
+          * fragment's layer by the entry's depth).  The entry is
+          * rebuilt at every stamp launch, so the description is
+          * the launch's own and the registered extent covers the
+          * whole surface, sample planes included.  An output the
+          * draw does not have -- past the launch's nr_cbufs, or
+          * with no surface bound -- refuses publication, and the
+          * launch falls back under the standing publish
+          * discipline: a selector naming such an output never
+          * reaches the service.  (A hand-forged selector at run
+          * time still meets the service's established discipline:
+          * an entry without the fetch flag faults the warp,
+          * gates item 5.) */
+         if (!fb_outputs) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: fb-output "
+                               "slot without launch outputs\n", s);
+            return false;
+         }
+         const unsigned rt = slot->fb_rt;
+         if (rt >= fb_outputs->nr_cbufs ||
+             !fb_outputs->rt[rt].base) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: output %u "
+                               "not bound in this launch\n", s, rt);
+            return false;
+         }
+         if (ctx->nr_img_entries >= LP_LGPU_MAX_IMG_ENTRIES) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: image entry "
+                               "capacity (fb-output slot)\n", s);
+            return false;
+         }
+         const struct lp_lgpu_fb_output *fo = &fb_outputs->rt[rt];
+         struct lp_texture_functions *funcs = &lp_lgpu_rt_entry_funcs[s];
+         memset(funcs, 0, sizeof(*funcs));
+         funcs->state.static_state.format = fo->format;
+         funcs->state.static_state.target = PIPE_TEXTURE_2D;
+         const unsigned e = ctx->nr_img_entries;
+         struct lp_lgpu_img_desc *d =
+            (struct lp_lgpu_img_desc *)
+               (img_table + e * LGPU_IMG_DESC_SIZE);
+         const size_t plane = (size_t)fo->row_stride * fo->height;
+         const size_t extent = fo->nr_samples > 1
+            ? plane + (size_t)(fo->nr_samples - 1) * fo->sample_stride
+            : plane;
+         d->base_va = lp_lgpu_entry_base_va(lr, fo->base,
+                                            fo->row_stride, 0,
+                                            fo->height,
+                                            fb_outputs->view_index + 1,
+                                            extent);
+         if (!d->base_va)
+            return false;
+         d->row_stride = fo->row_stride;
+         d->img_stride = 0;
+         d->width = fo->width ? fo->width : 1;
+         d->height = fo->height ? fo->height : 1;
+         d->depth = fb_outputs->view_index + 1;
+         d->format = lp_lgpu_desc_format(fo->format);
+         d->target = PIPE_TEXTURE_2D;
+         d->tiling = 0;
+         d->levels = 1;
+         ctx->img_entry_shader_target[e] = PIPE_TEXTURE_2D;
+         ctx->img_entry_funcs[e] = funcs;
+         ctx->img_entry_samples[e] = fo->nr_samples ? fo->nr_samples : 1;
+         ctx->img_entry_sample_stride[e] =
+            fo->nr_samples > 1 ? fo->sample_stride : 0;
+         ctx->img_entry_is_fetch[e] = true;
+         ctx->nr_img_entries++;
+         params[first_handle_w + s] =
+            (uint32_t)e * LGPU_IMG_DESC_SIZE;
+         continue;
+      }
       if (slot->is_index) {
          /* Index-keyed slot (gates item 9, ruling A, 2026-12-16):
           * publish the launch's bound unit state -- the same

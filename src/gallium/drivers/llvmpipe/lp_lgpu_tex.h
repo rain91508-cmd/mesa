@@ -197,6 +197,41 @@ struct lp_lgpu_index_units {
    unsigned nr_samplers;
 };
 
+/* The draw's live framebuffer outputs, for framebuffer-output
+ * slot publication (the load_output family, ruling A,
+ * 2026-12-17): one record per render target, assembled by the FS
+ * shim from the rasterizer's own launch state.  base is the
+ * surface origin -- the mapped memory of the surface's selected
+ * layer/view at pixel (0,0) -- behind the stamp color pointers
+ * the rasterizer hands the frag func; row_stride and
+ * sample_stride are the launch's per-row and per-sample byte
+ * strides for that output; width / height are the surface's
+ * dimensions; nr_samples and format are the variant key's
+ * per-output sample count and format.  base is NULL for an output
+ * the draw does not have, and such an output's slot refuses
+ * publication.  view_index is the launch's view index: the
+ * rasterizer's color pointer already selects that layer/view, so
+ * the published entry describes exactly the selected plane (its
+ * img_stride is 0 and its depth view_index + 1 -- see
+ * lp_lgpu_tex.c).  A compute launch has no framebuffer: the CS
+ * shim passes NULL for the whole struct and an fb-output slot
+ * refuses publication there. */
+struct lp_lgpu_fb_output {
+   const uint8_t *base;
+   uint32_t row_stride;
+   uint32_t sample_stride;
+   uint32_t width;
+   uint32_t height;
+   uint32_t nr_samples;
+   enum pipe_format format;
+};
+
+struct lp_lgpu_fb_outputs {
+   unsigned nr_cbufs;
+   uint32_t view_index;
+   struct lp_lgpu_fb_output rt[PIPE_MAX_COLOR_BUFS];
+};
+
 /* Resolve prog's tex slots against res (the launch's
  * lp_jit_resources): build the resident tables into img_table /
  * samp_table (LP_LGPU_TEX_IMG_TABLE_BYTES /
@@ -214,11 +249,16 @@ struct lp_lgpu_index_units {
  * index_units carries the variant key's per-unit static states for
  * index-keyed slots (gates item 9); it is consulted only by those
  * slots and may be NULL when the launch has no key (CS), in which
- * case an index slot refuses publication like the failures above. */
+ * case an index slot refuses publication like the failures above.
+ * fb_outputs carries the draw's live framebuffer outputs for
+ * fb-output slots (the load_output family); it is consulted only
+ * by those slots and is NULL for compute launches, in which case
+ * an fb-output slot refuses publication the same way. */
 bool
 lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_jit_resources *res,
                          const struct lp_lgpu_index_units *index_units,
+                         const struct lp_lgpu_fb_outputs *fb_outputs,
                          unsigned table_base_w, unsigned first_handle_w,
                          uint32_t *params, struct lp_lgpu_tex_ctx *ctx,
                          uint8_t *img_table, uint8_t *samp_table,
