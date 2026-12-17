@@ -90,11 +90,25 @@ static _Thread_local unsigned lp_lgpu_fs_min_samples;
 static _Thread_local bool lp_lgpu_fs_multisample;
 static _Thread_local float lp_lgpu_fs_sample_pos[LP_MAX_SAMPLES][2];
 
+/* The current variant key's per-unit static states (gates
+ * item 9): index-keyed tex slots publish from these at launch
+ * (lp_lgpu_tex.c).  The array is the variant's own key storage
+ * and prepare runs on the rasterizer thread immediately
+ * before the frag func, so the pointer covers the launch. */
+static _Thread_local const struct lp_sampler_static_state *
+   lp_lgpu_fs_key_samplers;
+static _Thread_local unsigned lp_lgpu_fs_key_nr_views;
+static _Thread_local unsigned lp_lgpu_fs_key_nr_samplers;
+
 void
 lp_lgpu_fs_prepare(const void *prog,
                    const struct lp_fragment_shader_variant_key *key)
 {
    lp_lgpu_fs_prog = (const struct lp_lgpu_program *)prog;
+   lp_lgpu_fs_key_samplers =
+      key ? lp_fs_variant_key_samplers(key) : NULL;
+   lp_lgpu_fs_key_nr_views = key ? key->nr_sampler_views : 0;
+   lp_lgpu_fs_key_nr_samplers = key ? key->nr_samplers : 0;
    lp_lgpu_fs_nr_samples = key ? key->coverage_samples : 1;
    lp_lgpu_fs_min_samples = key ? key->min_samples : 1;
    lp_lgpu_fs_multisample = key && key->multisample;
@@ -599,7 +613,11 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
        * program's tex slots against this draw's resources and
        * publish the resident tables + handles at the FS handle
        * area (table words 0..3, handles at 4 + slot). */
-      if (!lp_lgpu_tex_build_tables(prog, res,
+      const struct lp_lgpu_index_units index_units = {
+         lp_lgpu_fs_key_samplers, lp_lgpu_fs_key_nr_views,
+         lp_lgpu_fs_key_nr_samplers
+      };
+      if (!lp_lgpu_tex_build_tables(prog, res, &index_units,
                                      LGPU_PARAM_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_FIRST_HANDLE_W,
                                      params, &tex_ctx,

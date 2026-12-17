@@ -75,6 +75,28 @@ struct lp_lgpu_tex_slot {
    bool is_dynamic;
    uint32_t dyn_stride;
    uint32_t dyn_count;
+   /* Index-keyed slot (gates item 9, ruling A, 2026-12-16): the
+    * slot names a texture / sampler UNIT of the launch's bound
+    * state, not a descriptor in a constant buffer.  Allocated
+    * for tex / dquery instructions in the pre-bindless index
+    * form -- the tex instrs of llvmpipe-internal TGSI programs
+    * (converted by tgsi_to_nir at FS creation), which carry
+    * texture_index / sampler_index and no handle srcs.  The
+    * table builder publishes the entry from the launch's
+    * lp_jit_resources unit arrays and the variant key's per-unit
+    * static states, exactly the state the native JIT indexes
+    * for the same program.  tex_index is the unit for an image
+    * slot, samp_index the unit for a sampler slot.  Slot
+    * identity is partitioned by this flag: tex_slot_for() never
+    * matches an index slot and tex_slot_for_index() never
+    * matches a descriptor slot, so an index identity cannot
+    * collide with a descriptor identity inside the shared slot
+    * list or the shared param handle area (handles are the slot
+    * numbers, unique per program by construction).  cbuf_idx /
+    * offset are unused for an index slot. */
+   bool is_index;
+   uint8_t tex_index;
+   uint8_t samp_index;
 };
 
 #define LP_LGPU_MAX_AS_SLOTS 8

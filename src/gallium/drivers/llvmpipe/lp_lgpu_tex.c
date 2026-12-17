@@ -1758,6 +1758,7 @@ lp_lgpu_entry_base_va(struct lp_lgpu_launch_regions *lr,
 bool
 lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_jit_resources *res,
+                         const struct lp_lgpu_index_units *index_units,
                          unsigned table_base_w, unsigned first_handle_w,
                          uint32_t *params, struct lp_lgpu_tex_ctx *ctx,
                          uint8_t *img_table, uint8_t *samp_table,
@@ -1775,6 +1776,192 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
    const struct lp_sampler_matrix *samp_matrix = NULL;
    for (unsigned s = 0; s < prog->nr_tex_slots; s++) {
       const struct lp_lgpu_tex_slot *slot = &prog->tex_slots[s];
+      if (slot->is_index) {
+         /* Index-keyed slot (gates item 9, ruling A, 2026-12-16):
+          * publish the launch's bound unit state -- the same
+          * state the native JIT indexes for this program:
+          * lp_jit_resources' unit arrays carry the dynamic
+          * state, the variant key's per-unit static states
+          * (index_units) the static state.  A unit outside the
+          * key's counted views / samplers, or a texture unit
+          * with no data bound, refuses publication (each shim's
+          * standing publish discipline then applies); no
+          * texture is invented.  (An internal program only ever references
+          * units its draw binds -- the variant key is built
+          * from that same draw state -- so refusal cannot fire
+          * for a launch the key describes; it is the
+          * conservative equivalent of the native behaviour for
+          * an unbound unit, which the program never reads.) */
+         if (!index_units || !index_units->states) {
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: tex slot %u: index slot "
+                               "without launch unit states\n", s);
+            return false;
+         }
+         if (slot->is_image) {
+            const unsigned unit = slot->tex_index;
+            if (unit >= index_units->nr_views) {
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: texture "
+                                  "index %u >= key views %u\n",
+                          s, unit, index_units->nr_views);
+               return false;
+            }
+            const struct lp_jit_texture *jt = &res->textures[unit];
+            const struct lp_static_texture_state *st =
+               &index_units->states[unit].texture_state;
+            const void *tex_base = jt->base;
+            if (!tex_base) {
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: no "
+                                  "texture bound at index %u\n",
+                          s, unit);
+               return false;
+            }
+            /* The entry's functions record is shim-owned (an
+             * index entry has no sampler-matrix record): fill
+             * its state from the key's static state and the
+             * launch's unit dynamic state, verbatim -- for a
+             * bound unit lp_setup wrote res->textures[unit]
+             * from the view at state time, residency pointer
+             * included, so the copy is exactly the state the
+             * native JIT samples through. */
+            struct lp_texture_functions *funcs =
+               &ctx->idx_entry_funcs[s];
+            memset(funcs, 0, sizeof(*funcs));
+            funcs->state.static_state = *st;
+            funcs->state.dynamic_state = *jt;
+            unsigned first = jt->first_level;
+            unsigned last = jt->last_level;
+            if (last >= PIPE_MAX_TEXTURE_LEVELS)
+               last = PIPE_MAX_TEXTURE_LEVELS - 1;
+            if (first > last)
+               continue;
+            const unsigned levels = last - first + 1;
+            const enum pipe_texture_target target = st->target;
+            const uint8_t entry_target = slot->shader_target
+               ? slot->shader_target : (uint8_t)target;
+            const unsigned img_entry_of = ctx->nr_img_entries;
+            if (st->level_zero_only && jt->last_level >= 2) {
+               /* MS texture: single level-0 entry, as the
+                * descriptor branch publishes (nr_samples rides
+                * last_level in the dynamic state). */
+               struct lp_lgpu_img_desc *d =
+                  (struct lp_lgpu_img_desc *)
+                     (img_table +
+                      ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
+               d->base_va = lp_lgpu_entry_base_va(
+                  lr, (const uint8_t *)tex_base + jt->mip_offsets[0],
+                  jt->row_stride[0], jt->img_stride[0],
+                  jt->height, jt->depth,
+                  (size_t)(jt->last_level - 1) *
+                     jt->mip_offsets[LP_JIT_TEXTURE_SAMPLE_STRIDE]);
+               if (!d->base_va)
+                  return false;
+               d->row_stride = jt->row_stride[0];
+               d->img_stride = jt->img_stride[0];
+               d->width = jt->width ? jt->width : 1;
+               d->height = jt->height ? jt->height : 1;
+               d->depth = jt->depth;
+               d->format = lp_lgpu_desc_format(st->format);
+               d->target = entry_target;
+               d->tiling = 0;
+               d->levels = 1;
+               ctx->img_entry_shader_target[ctx->nr_img_entries] =
+                  entry_target;
+               ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+               ctx->img_entry_samples[ctx->nr_img_entries] =
+                  (uint32_t)jt->last_level;
+               ctx->img_entry_sample_stride[ctx->nr_img_entries] =
+                  jt->mip_offsets[LP_JIT_TEXTURE_SAMPLE_STRIDE];
+               ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
+               ctx->nr_img_entries++;
+            } else for (unsigned l = first; l <= last; l++) {
+               struct lp_lgpu_img_desc *d =
+                  (struct lp_lgpu_img_desc *)
+                     (img_table +
+                      ctx->nr_img_entries * LGPU_IMG_DESC_SIZE);
+               d->base_va = lp_lgpu_entry_base_va(
+                  lr, (const uint8_t *)tex_base + jt->mip_offsets[l],
+                  jt->row_stride[l], jt->img_stride[l],
+                  jt->height >> l ? jt->height >> l : 1,
+                  target == PIPE_TEXTURE_3D
+                     ? (jt->depth >> l ? jt->depth >> l : 1)
+                     : jt->depth, 0);
+               if (!d->base_va)
+                  return false;
+               d->row_stride = jt->row_stride[l];
+               d->img_stride = jt->img_stride[l];
+               d->width = jt->width >> l ? jt->width >> l : 1;
+               d->height = jt->height >> l ? jt->height >> l : 1;
+               d->depth = target == PIPE_TEXTURE_3D
+                             ? (jt->depth >> l ? jt->depth >> l : 1)
+                             : jt->depth;
+               d->format = lp_lgpu_desc_format(st->format);
+               d->target = entry_target;
+               d->tiling = 0;
+               d->levels = (uint8_t)levels;
+               ctx->img_entry_shader_target[ctx->nr_img_entries] =
+                  entry_target;
+               ctx->img_entry_funcs[ctx->nr_img_entries] = funcs;
+               ctx->img_entry_samples[ctx->nr_img_entries] = 1;
+               ctx->img_entry_sample_stride[ctx->nr_img_entries] =
+                  0;
+               ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
+               ctx->nr_img_entries++;
+            }
+            params[first_handle_w + s] =
+               (uint32_t)img_entry_of * LGPU_IMG_DESC_SIZE;
+         } else {
+            const unsigned unit = slot->samp_index;
+            if (unit >= index_units->nr_samplers) {
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: sampler "
+                                  "index %u >= key samplers %u\n",
+                          s, unit, index_units->nr_samplers);
+               return false;
+            }
+            if (ctx->nr_samp_entries >= LP_LGPU_MAX_SAMP_ENTRIES) {
+               if (lp_lgpu_debug_enabled())
+                  fprintf(stderr, "lp_lgpu: tex slot %u: sampler "
+                                  "entry capacity (index slot)\n",
+                          s);
+               return false;
+            }
+            const struct lp_static_sampler_state *ss =
+               &index_units->states[unit].sampler_state;
+            const struct lp_jit_sampler *jit = &res->samplers[unit];
+            const unsigned e = ctx->nr_samp_entries;
+            struct lp_lgpu_samp_desc *sd =
+               (struct lp_lgpu_samp_desc *)
+                  (samp_table + e * LGPU_SAMP_DESC_SIZE);
+            sd->wrap_s = (uint8_t)ss->wrap_s;
+            sd->wrap_t = (uint8_t)ss->wrap_t;
+            sd->wrap_r = (uint8_t)ss->wrap_r;
+            sd->min_filter = (uint8_t)ss->min_img_filter;
+            sd->mag_filter = (uint8_t)ss->mag_img_filter;
+            sd->mip_filter = (uint8_t)ss->min_mip_filter;
+            sd->compare_func =
+               ss->compare_mode ? (uint8_t)(ss->compare_func + 1) : 0;
+            sd->max_aniso = (uint8_t)ss->aniso;
+            sd->lod_bias = jit->lod_bias;
+            const float min_lod16 = jit->min_lod * 16.0f;
+            const float max_lod16 = jit->max_lod * 16.0f;
+            sd->min_lod_x16 = (uint8_t)(min_lod16 < 0 ? 0 :
+                                        min_lod16 > 255 ? 255 :
+                                        min_lod16);
+            sd->max_lod_x16 = (uint8_t)(max_lod16 < 0 ? 0 :
+                                        max_lod16 > 255 ? 255 :
+                                        max_lod16);
+            sd->border_color_idx = 0;
+            ctx->samp_entry_static[e] = *ss;
+            ctx->samp_entry_jit[e] = *jit;
+            ctx->nr_samp_entries++;
+            params[first_handle_w + s] =
+               (uint32_t)e * LGPU_SAMP_DESC_SIZE;
+         }
+         continue;
+      }
       const uint8_t *cbuf_base =
          (const uint8_t *)(uintptr_t)res->constants[slot->cbuf_idx].u;
       if (slot->is_image) {

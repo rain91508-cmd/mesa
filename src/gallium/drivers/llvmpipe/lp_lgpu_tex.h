@@ -37,6 +37,7 @@
 
 struct lp_jit_resources;
 struct lp_lgpu_launch_regions;
+struct lp_sampler_static_state;
 struct lp_static_sampler_state;
 struct lp_static_texture_state;
 
@@ -160,6 +161,40 @@ struct lp_lgpu_tex_ctx {
    struct lp_static_sampler_state
       samp_entry_static[LP_LGPU_MAX_SAMP_ENTRIES];
    struct lp_jit_sampler samp_entry_jit[LP_LGPU_MAX_SAMP_ENTRIES];
+   /* Shim-owned texture-functions records for index-keyed image
+    * entries (gates item 9): a descriptor entry's
+    * img_entry_funcs record belongs to the sampler matrix; an
+    * index entry has no matrix record, so the table builder
+    * fills one of these per index image slot (all of the slot's
+    * level entries point at it) from the variant key's per-unit
+    * static texture state and the launch's lp_jit_texture.
+    * Only the state fields are populated: the executor reads an
+    * entry's static / dynamic state through this record and
+    * never its function tables (the JIT size/fetch function
+    * pointers are the native bindless machinery's; the LGPU
+    * size service answers from the published entry fields, and
+    * the sample path JIT-compiles its own function from the
+    * static states).  matrix stays NULL -- index publication
+    * reads the key's states directly, never the matrix. */
+   struct lp_texture_functions
+      idx_entry_funcs[LP_LGPU_MAX_TEX_SLOTS];
+};
+
+/* Per-unit static states for index-keyed slot publication
+ * (gates item 9): the variant key's sampler array -- one
+ * lp_sampler_static_state per unit, pairing the static texture
+ * state and static sampler state the native JIT compiles
+ * against for that unit -- plus the array's extents as the key
+ * counts them (nr_sampler_views bounds texture_index,
+ * nr_samplers bounds sampler_index).  The FS shim passes the
+ * fragment variant key's array, stashed by its prepare hook;
+ * a NULL states pointer (CS launches carry no key into the
+ * shim) refuses index slots at publication, and the launch
+ * falls back to the native path. */
+struct lp_lgpu_index_units {
+   const struct lp_sampler_static_state *states;
+   unsigned nr_views;
+   unsigned nr_samplers;
 };
 
 /* Resolve prog's tex slots against res (the launch's
@@ -175,10 +210,15 @@ struct lp_lgpu_tex_ctx {
  * failures the FS shim has always treated as launch-fatal (a slot's
  * constant buffer is unbound, a descriptor has no functions or no
  * texel base, a sampler slot precedes any image slot, a sampler
- * index is out of the matrix, a region cannot be registered). */
+ * index is out of the matrix, a region cannot be registered).
+ * index_units carries the variant key's per-unit static states for
+ * index-keyed slots (gates item 9); it is consulted only by those
+ * slots and may be NULL when the launch has no key (CS), in which
+ * case an index slot refuses publication like the failures above. */
 bool
 lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_jit_resources *res,
+                         const struct lp_lgpu_index_units *index_units,
                          unsigned table_base_w, unsigned first_handle_w,
                          uint32_t *params, struct lp_lgpu_tex_ctx *ctx,
                          uint8_t *img_table, uint8_t *samp_table,

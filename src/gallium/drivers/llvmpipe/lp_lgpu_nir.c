@@ -1629,6 +1629,46 @@ tex_handle_value(struct lgpu_xlate *x, int slot, nir_def *handle_def)
                           LLVMConstInt(i32, 0xFFFFFFFFu, false), "");
 }
 
+/* Index-keyed slot allocation (gates item 9, ruling A,
+ * 2026-12-16): the slot for (unit, kind) in the index form --
+ * a tex / dquery instruction with no handle srcs, whose
+ * texture_index (image) or sampler_index (sampler) names a
+ * unit of the launch's bound state.  The native JIT resolves
+ * the same indices against the draw's lp_jit_resources unit
+ * arrays and the variant key's per-unit static states
+ * (lp_bld_nir_soa.c visit_tex / visit_txs pass the indices
+ * through; lp_bld_jit_sample.c indexes static_state[] and
+ * lp_jit_resources by them); the shim publishes the identical
+ * state into this slot at launch (lp_lgpu_tex.c).  Identity
+ * is partitioned from descriptor slots by the is_index flag:
+ * this allocator matches only index slots, tex_slot_for()
+ * matches only descriptor slots, so the two identities never
+ * collide in the shared slot list.  An index past the pipe
+ * unit counts cannot name a unit of any launch and declines. */
+static int
+tex_slot_for_index(struct lgpu_xlate *x, unsigned index, bool is_image)
+{
+   if (index >= (is_image ? PIPE_MAX_SHADER_SAMPLER_VIEWS
+                          : PIPE_MAX_SAMPLERS))
+      return -1;
+   for (unsigned s = 0; s < x->nr_tex_slots; s++)
+      if (x->tex_slots[s].is_index &&
+          x->tex_slots[s].is_image == is_image &&
+          (is_image ? x->tex_slots[s].tex_index
+                    : x->tex_slots[s].samp_index) == index)
+         return (int)s;
+   if (x->nr_tex_slots >= LP_LGPU_MAX_TEX_SLOTS)
+      return -1;
+   const unsigned s = x->nr_tex_slots++;
+   x->tex_slots[s].is_index = true;
+   x->tex_slots[s].is_image = is_image;
+   if (is_image)
+      x->tex_slots[s].tex_index = (uint8_t)index;
+   else
+      x->tex_slots[s].samp_index = (uint8_t)index;
+   return (int)s;
+}
+
 /* nir_texop_txs / nir_texop_query_levels / nir_texop_texture_samples
  * -> dquery.size / dquery.levels / dquery.samples.
  * The packed result's depth field is the descriptor's depth: for
@@ -1691,10 +1731,22 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
          return;
       }
    }
-   if (!img_def || img_def->index >= LGPU_MAX_DEFS ||
-       x->handle_slot_img[img_def->index] < 0) {
-      xlate_fail(x, "tex size without a traced image handle slot");
-      return;
+   int img_slot;
+   if (img_def) {
+      if (img_def->index >= LGPU_MAX_DEFS ||
+          x->handle_slot_img[img_def->index] < 0) {
+         xlate_fail(x, "tex size without a traced image handle slot");
+         return;
+      }
+      img_slot = x->handle_slot_img[img_def->index];
+   } else {
+      /* Index form (gates item 9): the query carries no handle
+       * srcs; texture_index names the unit directly. */
+      img_slot = tex_slot_for_index(x, t->texture_index, true);
+      if (img_slot < 0) {
+         xlate_fail(x, "tex size index slot outside subset");
+         return;
+      }
    }
    LLVMValueRef lod = LLVMConstInt(int_type(x, 32), 0, false);
    if (!levels_only && !samples_only) {
@@ -1709,7 +1761,7 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
       }
       lod = v;
    }
-   if (x->tex_slots[x->handle_slot_img[img_def->index]].is_dynamic) {
+   if (x->tex_slots[img_slot].is_dynamic) {
       /* The dynamic run publishes one entry per element, with no
        * per-level entries for the query's level walk (gates
        * item 4 scope). */
@@ -1719,11 +1771,9 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
    }
    const uint8_t shtgt = tex_shader_target(t);
    if (shtgt)
-      x->tex_slots[x->handle_slot_img[img_def->index]].shader_target =
-         shtgt;
+      x->tex_slots[img_slot].shader_target = shtgt;
    LLVMValueRef img_handle =
-      param_handle(x, handle_base_w(x) +
-                          x->handle_slot_img[img_def->index]);
+      param_handle(x, handle_base_w(x) + img_slot);
    LLVMValueRef packed =
       emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
                     : levels_only ? LGPU_DQUERY_F3_LEVELS
@@ -1986,12 +2036,23 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex slot layout over two banks");
       return;
    }
-   if (!img_def || img_def->index >= LGPU_MAX_DEFS ||
-       x->handle_slot_img[img_def->index] < 0) {
-      xlate_fail(x, "tex without a traced image handle slot");
-      return;
+   int img_slot;
+   if (img_def) {
+      if (img_def->index >= LGPU_MAX_DEFS ||
+          x->handle_slot_img[img_def->index] < 0) {
+         xlate_fail(x, "tex without a traced image handle slot");
+         return;
+      }
+      img_slot = x->handle_slot_img[img_def->index];
+   } else {
+      /* Index form (gates item 9): no handle srcs; the instr
+       * names its texture unit directly. */
+      img_slot = tex_slot_for_index(x, t->texture_index, true);
+      if (img_slot < 0) {
+         xlate_fail(x, "tex index slot outside subset");
+         return;
+      }
    }
-   const int img_slot = x->handle_slot_img[img_def->index];
    const uint8_t shtgt = tex_shader_target(t);
    if (shtgt)
       x->tex_slots[img_slot].shader_target = shtgt;
@@ -2011,8 +2072,19 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
        * register for fetch. */
       samp_handle = LLVMConstInt(int_type(x, 32), 0, false);
    } else {
-      xlate_fail(x, "tex without a sampler handle outside S3 subset");
-      return;
+      /* Index form (gates item 9): no sampler handle src; the
+       * instr names its sampler unit directly.  The two
+       * indices are independent fields (the native JIT indexes
+       * the texture and sampler arrays separately); in the
+       * TGSI programs that produce this form they are equal,
+       * ttn assigning one register index to both. */
+      const int samp_slot =
+         tex_slot_for_index(x, t->sampler_index, false);
+      if (samp_slot < 0) {
+         xlate_fail(x, "tex sampler index slot outside subset");
+         return;
+      }
+      samp_handle = tex_handle_value(x, samp_slot, NULL);
    }
    LLVMValueRef out_bits[4];
    LLVMValueRef residency_bits = NULL;
@@ -7371,10 +7443,19 @@ out:
               prog->interp_channels, prog->nr_input_slots,
               prog->nr_output_slots, prog->frame_size);
    if (prog && lp_lgpu_debug_enabled())
-      for (unsigned s = 0; s < prog->nr_tex_slots; s++)
-         fprintf(stderr, "lp_lgpu: tex slot %u: %s cbuf %u offset 0x%x\n",
-                 s, prog->tex_slots[s].is_image ? "image" : "sampler",
-                 prog->tex_slots[s].cbuf_idx, prog->tex_slots[s].offset);
+      for (unsigned s = 0; s < prog->nr_tex_slots; s++) {
+         const struct lp_lgpu_tex_slot *ts = &prog->tex_slots[s];
+         if (ts->is_index)
+            fprintf(stderr, "lp_lgpu: tex slot %u: %s index tex %u "
+                    "samp %u\n",
+                    s, ts->is_image ? "image" : "sampler",
+                    ts->tex_index, ts->samp_index);
+         else
+            fprintf(stderr, "lp_lgpu: tex slot %u: %s cbuf %u offset "
+                    "0x%x\n",
+                    s, ts->is_image ? "image" : "sampler",
+                    ts->cbuf_idx, ts->offset);
+      }
    if (prog && lp_lgpu_debug_enabled())
       for (unsigned s = 0; s < prog->nr_as_slots; s++)
          fprintf(stderr, "lp_lgpu: as slot %u: cbuf %u offset 0x%x\n",
