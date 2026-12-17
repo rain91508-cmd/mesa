@@ -35,11 +35,15 @@ bool lp_lgpu_sim_enabled(void);
 
 /* Fragment side (lp_lgpu_fs.c). */
 bool lp_lgpu_fs_variant_supported(const struct lp_fragment_shader_variant_key *key);
+void lp_lgpu_fs_variant_acct_declined(const struct lp_fragment_shader_variant_key *key);
 
 /* Rasterizer call-site hook: hands the current variant's translated
  * program (struct lp_lgpu_program, lp_lgpu_nir.h) to the FS shim on
- * the rasterizer thread, immediately before the JIT pointer runs. */
-void lp_lgpu_fs_prepare(const void *prog);
+ * the rasterizer thread, immediately before the JIT pointer runs.
+ * The variant key rides along: the shim resolves the variant's
+ * sample state (coverage count, sample positions) from it. */
+void lp_lgpu_fs_prepare(const void *prog,
+                        const struct lp_fragment_shader_variant_key *key);
 
 void lp_lgpu_frag_func(const struct lp_jit_context *context,
                        const struct lp_jit_resources *res,

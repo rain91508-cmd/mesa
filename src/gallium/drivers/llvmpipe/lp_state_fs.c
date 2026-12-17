@@ -4003,7 +4003,6 @@ generate_variant(struct llvmpipe_context *lp,
    bool lgpu_rq_done = false;
    if (lp_lgpu_sim_enabled() &&
        lp_lgpu_fs_variant_supported(&variant->key) &&
-       key->coverage_samples == 1 &&
        lp_lgpu_nir_has_ray_queries(shader->base.ir.nir)) {
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(shader->base.ir.nir,
@@ -4096,19 +4095,25 @@ generate_variant(struct llvmpipe_context *lp,
        lp_lgpu_fs_variant_supported(&variant->key)) {
       /* S2: install the sim shim only when the real shader's NIR
        * translated to an Xlgpu program; otherwise the variant keeps
-       * the native JIT (clean per-variant fallback). Centroid /
-       * at-sample evaluation differs from the native path only when
-       * coverage_samples > 1, so require the single-sample config. */
-      struct lp_lgpu_program *prog = NULL;
-      if (key->coverage_samples == 1)
-         prog = lp_lgpu_translate_nir(shader->base.ir.nir,
-                                      MESA_SHADER_FRAGMENT);
+       * the native JIT (clean per-variant fallback). Gates item 6:
+       * MS variants inside the gate's sample envelope translate
+       * too -- the shim executes them in the native min_samples
+       * == 1 form (single execution under the recombined mask,
+       * stores replicated to every covered sample plane). */
+      struct lp_lgpu_program *prog =
+         lp_lgpu_translate_nir(shader->base.ir.nir,
+                               MESA_SHADER_FRAGMENT);
       if (prog) {
          prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
          variant->lgpu_prog = prog;
          variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
          variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
       }
+   } else if (lp_lgpu_sim_enabled()) {
+      /* The variant keeps the native JIT: account the refusal, one
+       * line per failing gate condition (gates item 6 Phase 1 --
+       * this gate was the accounting blind spot). */
+      lp_lgpu_fs_variant_acct_declined(&variant->key);
    }
    } /* !lgpu_rq_done */
 

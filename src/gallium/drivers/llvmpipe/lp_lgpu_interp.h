@@ -285,6 +285,29 @@ struct lp_lgpu_warp_state {
    float interp_w_a0, interp_w_dadx, interp_w_dady;
    uint32_t interp_pix_x[LP_LGPU_WARP_WIDTH];
    uint32_t interp_pix_y[LP_LGPU_WARP_WIDTH];
+   /* Multisample evaluation-point deltas (gates item 6). Pinned
+    * op-level convention: the interp op evaluates the coefficient
+    * planes at interp_pix (the lane pixel's integer index -- the
+    * pixel's origin point in the planes' window frame) plus the
+    * delta selected by the op's mode bits, add-then-fma; FLAT
+    * ignores position and plain (unqualified) inputs use delta 0,
+    * i.e. the base point itself. The delta channels carry
+    * ABSOLUTE in-pixel positions in that frame -- the quantities
+    * the native builder adds to its integer pixel offset
+    * (lp_bld_interp.c:449-450): interp_samp_d* is the uniform
+    * AT_SAMPLE position sample_pos[k] (the launch leaves it zero
+    * at coverage 1, where native applies no qualifier
+    * displacement); interp_cent_d*[lane] is the per-lane CENTROID
+    * position from calc_centroid_offsets (lp_bld_interp.c:
+    * 205-257) over the full per-sample coverage mask -- the
+    * lowest-index covered sample's position, 0.5 when every
+    * sample is covered, the nonecovered position when none is.
+    * Every other launch leaves them zero, which reproduces the
+    * single-sample evaluation point exactly (x + 0.0f == x for
+    * the non-negative integer pixel coords). */
+   float interp_samp_dx, interp_samp_dy;
+   float interp_cent_dx[LP_LGPU_WARP_WIDTH];
+   float interp_cent_dy[LP_LGPU_WARP_WIDTH];
 
    /* Resumable execution state (S4): lp_lgpu_warp_run_slice saves
     * the control state here at every suspension/return so a warp

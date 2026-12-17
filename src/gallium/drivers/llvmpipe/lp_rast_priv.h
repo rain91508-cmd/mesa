@@ -276,7 +276,7 @@ lp_rast_shade_quads_all(struct lp_rasterizer_task *task,
 
       /* run shader on 4x4 block */
       if (variant->lgpu_prog)
-         lp_lgpu_fs_prepare(variant->lgpu_prog);
+         lp_lgpu_fs_prepare(variant->lgpu_prog, &variant->key);
       BEGIN_JIT_CALL(state, task);
       variant->jit_function[RAST_WHOLE](&state->jit_context,
                                         &state->jit_resources,

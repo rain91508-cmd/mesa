@@ -17,11 +17,15 @@
  * slot 0 channel 3, passed as a dedicated triple), then commits the
  * rtwrite results through the same color buffers the JIT code writes.
  *
- * S2 supported subset (lp_lgpu_fs_variant_supported, unchanged from
- * S1): a single R8G8B8A8_UNORM color buffer, no depth/stencil, no
- * blending, no alpha test, no MSAA, no occlusion query. Translation
- * success is an additional gate at variant creation.
- */
+ * Supported subset (lp_lgpu_fs_variant_supported): a single
+ * R8G8B8A8_UNORM color buffer, no depth/stencil, no blending, no
+ * alpha test, no occlusion query. Multisample variants are inside
+ * the subset since gates item 6 Phase 2, within the sample
+ * envelope the gate states (the color buffer's sample count equal
+ * to the coverage count, at most LP_MAX_SAMPLES samples,
+ * min_samples 1 or equal to the coverage count); they execute in
+ * the native forms described at the mask code below. Translation
+ * success is an additional gate at variant creation. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +36,7 @@
 
 #include "lp_jit.h"
 #include "lp_state_fs.h"
+#include "lp_rast.h"
 
 #include "gallivm/lp_bld_jit_sample.h"
 #include "gallivm/lp_bld_jit_types.h"
@@ -72,10 +77,50 @@ lp_lgpu_fs_stack_base(void)
  * rasterizer thread immediately before the frag func runs. */
 static _Thread_local const struct lp_lgpu_program *lp_lgpu_fs_prog;
 
+/* The current variant's sample state (gates item 6 Phase 2): the
+ * coverage sample count, the min_samples execution tier and the
+ * sample-position table, resolved
+ * exactly as generate_fragment builds the JIT's sample_pos_array
+ * (lp_state_fs.c): the standard 4x/8x tables, or the key's
+ * programmable locations at those counts, or the pixel center for
+ * every other count (including 2x, where the native array is a
+ * single center entry). */
+static _Thread_local unsigned lp_lgpu_fs_nr_samples;
+static _Thread_local unsigned lp_lgpu_fs_min_samples;
+static _Thread_local bool lp_lgpu_fs_multisample;
+static _Thread_local float lp_lgpu_fs_sample_pos[LP_MAX_SAMPLES][2];
+
 void
-lp_lgpu_fs_prepare(const void *prog)
+lp_lgpu_fs_prepare(const void *prog,
+                   const struct lp_fragment_shader_variant_key *key)
 {
    lp_lgpu_fs_prog = (const struct lp_lgpu_program *)prog;
+   lp_lgpu_fs_nr_samples = key ? key->coverage_samples : 1;
+   lp_lgpu_fs_min_samples = key ? key->min_samples : 1;
+   lp_lgpu_fs_multisample = key && key->multisample;
+   for (unsigned s = 0; s < LP_MAX_SAMPLES; s++) {
+      lp_lgpu_fs_sample_pos[s][0] = 0.5f;
+      lp_lgpu_fs_sample_pos[s][1] = 0.5f;
+   }
+   if (!key || !key->multisample)
+      return;
+   if (key->coverage_samples == 4 || key->coverage_samples == 8) {
+      const unsigned n = key->coverage_samples;
+      for (unsigned s = 0; s < n; s++) {
+         if (key->sample_locations_enabled) {
+            lp_lgpu_fs_sample_pos[s][0] =
+               (key->sample_locations[s] & 0xF) * 0.0625f;
+            lp_lgpu_fs_sample_pos[s][1] =
+               (key->sample_locations[s] >> 4) * 0.0625f;
+         } else if (n == 4) {
+            lp_lgpu_fs_sample_pos[s][0] = lp_sample_pos_4x[s][0];
+            lp_lgpu_fs_sample_pos[s][1] = lp_sample_pos_4x[s][1];
+         } else {
+            lp_lgpu_fs_sample_pos[s][0] = lp_sample_pos_8x[s][0];
+            lp_lgpu_fs_sample_pos[s][1] = lp_sample_pos_8x[s][1];
+         }
+      }
+   }
 }
 
 
@@ -85,6 +130,7 @@ struct lp_lgpu_fs_csr {
    uint32_t helper[LP_LGPU_WARP_WIDTH];
    uint32_t facing;
    uint32_t view_index;
+   uint32_t sample_id;
 };
 
 static bool
@@ -96,7 +142,7 @@ lp_lgpu_fs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_PIX_X:     *value = c->pix_x[lane]; return true;
    case LGPU_CSR_PIX_Y:     *value = c->pix_y[lane]; return true;
    case LGPU_CSR_PRIMID:    *value = 0; return true;
-   case LGPU_CSR_SAMPLEID:  *value = 0; return true;
+   case LGPU_CSR_SAMPLEID:  *value = c->sample_id; return true;
    case LGPU_CSR_FACING:    *value = c->facing; return true;
    case LGPU_CSR_HELPER:    *value = c->helper[lane]; return true;
    case LGPU_CSR_VIEWINDEX: *value = c->view_index; return true;
@@ -212,22 +258,108 @@ lp_lgpu_capture_mode(void)
    return cached != 0;
 }
 
+/* The variant gate's conditions, one bit each, named after the key
+ * field the condition tests. lp_lgpu_fs_variant_supported() is
+ * exactly "no bits set", so the LGPU-ACCT accounting below names
+ * precisely the conditions the gate applies -- including the
+ * capture-mode relaxations, which are part of the gate as
+ * configured. (Gates item 6 Phase 1: this gate was the decline
+ * census's one blind spot -- it refused variants silently, so a
+ * case whose shaders all translated could still run its fragment
+ * stage natively with no accounting line anywhere.)
+ * Phase 2 (same item) opened the gate to multisample variants:
+ * the sample conditions are now an envelope -- the color buffer's
+ * sample count must equal the coverage count and fit the
+ * invocation mask, and min_samples must be 1 or the coverage
+ * count (the only values lvp produces: its frontend quantizes
+ * any sample shading to the full count, from the pipeline state
+ * or the shader's own uses_sample_shading). Any other value
+ * stays refused and is counted as variant_min_samples. */
+#define LP_LGPU_FSVAR_NR_CBUFS          (1u << 0)
+#define LP_LGPU_FSVAR_CBUF_FORMAT       (1u << 1)
+#define LP_LGPU_FSVAR_ZSBUF             (1u << 2)
+#define LP_LGPU_FSVAR_CBUF_SAMPLES      (1u << 3)
+/* (1u << 4) retired: key->multisample alone refused until gates
+ * item 6 Phase 2 opened the gate to MS variants. */
+#define LP_LGPU_FSVAR_DEPTH             (1u << 5)
+#define LP_LGPU_FSVAR_ALPHA             (1u << 6)
+#define LP_LGPU_FSVAR_BLEND_LOGICOP     (1u << 7)
+#define LP_LGPU_FSVAR_BLEND_A2C         (1u << 8)
+#define LP_LGPU_FSVAR_BLEND_ENABLE      (1u << 9)
+#define LP_LGPU_FSVAR_COLORMASK         (1u << 10)
+#define LP_LGPU_FSVAR_OCCLUSION         (1u << 11)
+#define LP_LGPU_FSVAR_MIN_SAMPLES       (1u << 12)
+
+static unsigned
+lp_lgpu_fs_variant_reasons(const struct lp_fragment_shader_variant_key *key)
+{
+   const bool capture = lp_lgpu_capture_mode();
+   unsigned reasons = 0;
+   if (key->nr_cbufs != 1)
+      reasons |= LP_LGPU_FSVAR_NR_CBUFS;
+   if (key->cbuf_format[0] != PIPE_FORMAT_R8G8B8A8_UNORM)
+      reasons |= LP_LGPU_FSVAR_CBUF_FORMAT;
+   if (!capture && key->zsbuf_format != PIPE_FORMAT_NONE)
+      reasons |= LP_LGPU_FSVAR_ZSBUF;
+   if (key->cbuf_nr_samples[0] != key->coverage_samples ||
+       key->coverage_samples < 1 ||
+       key->coverage_samples > LP_MAX_SAMPLES)
+      reasons |= LP_LGPU_FSVAR_CBUF_SAMPLES;
+   if (key->min_samples != 1 &&
+       key->min_samples != key->coverage_samples)
+      reasons |= LP_LGPU_FSVAR_MIN_SAMPLES;
+   if (!capture && key->depth.enabled)
+      reasons |= LP_LGPU_FSVAR_DEPTH;
+   if (key->alpha.enabled)
+      reasons |= LP_LGPU_FSVAR_ALPHA;
+   if (key->blend.logicop_enable)
+      reasons |= LP_LGPU_FSVAR_BLEND_LOGICOP;
+   if (key->blend.alpha_to_coverage)
+      reasons |= LP_LGPU_FSVAR_BLEND_A2C;
+   if (key->blend.rt[0].blend_enable)
+      reasons |= LP_LGPU_FSVAR_BLEND_ENABLE;
+   if (key->blend.rt[0].colormask != PIPE_MASK_RGBA)
+      reasons |= LP_LGPU_FSVAR_COLORMASK;
+   if (key->occlusion_count)
+      reasons |= LP_LGPU_FSVAR_OCCLUSION;
+   return reasons;
+}
+
 bool
 lp_lgpu_fs_variant_supported(const struct lp_fragment_shader_variant_key *key)
 {
-   const bool capture = lp_lgpu_capture_mode();
-   return key->nr_cbufs == 1 &&
-          key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM &&
-          (capture || key->zsbuf_format == PIPE_FORMAT_NONE) &&
-          key->cbuf_nr_samples[0] == 1 &&
-          !key->multisample &&
-          (capture || !key->depth.enabled) &&
-          !key->alpha.enabled &&
-          !key->blend.logicop_enable &&
-          !key->blend.alpha_to_coverage &&
-          !key->blend.rt[0].blend_enable &&
-          key->blend.rt[0].colormask == PIPE_MASK_RGBA &&
-          !key->occlusion_count;
+   return lp_lgpu_fs_variant_reasons(key) == 0;
+}
+
+/* Emit one LGPU-ACCT declined line per failing gate condition for a
+ * variant the sim will not execute (called from the variant-install
+ * decision in lp_state_fs.c, the one place the refusal takes
+ * effect). Kind names follow the key fields the gate tests:
+ * variant_<field>. */
+void
+lp_lgpu_fs_variant_acct_declined(const struct lp_fragment_shader_variant_key *key)
+{
+   static const struct {
+      unsigned bit;
+      const char *kind;
+   } kinds[] = {
+      { LP_LGPU_FSVAR_NR_CBUFS,     "variant_nr_cbufs" },
+      { LP_LGPU_FSVAR_CBUF_FORMAT,  "variant_cbuf_format" },
+      { LP_LGPU_FSVAR_ZSBUF,        "variant_zsbuf" },
+      { LP_LGPU_FSVAR_CBUF_SAMPLES, "variant_cbuf_samples" },
+      { LP_LGPU_FSVAR_MIN_SAMPLES, "variant_min_samples" },
+      { LP_LGPU_FSVAR_DEPTH,        "variant_depth" },
+      { LP_LGPU_FSVAR_ALPHA,        "variant_alpha" },
+      { LP_LGPU_FSVAR_BLEND_LOGICOP, "variant_blend_logicop" },
+      { LP_LGPU_FSVAR_BLEND_A2C,    "variant_blend_alpha_to_coverage" },
+      { LP_LGPU_FSVAR_BLEND_ENABLE, "variant_blend_enable" },
+      { LP_LGPU_FSVAR_COLORMASK,    "variant_colormask" },
+      { LP_LGPU_FSVAR_OCCLUSION,    "variant_occlusion" },
+   };
+   const unsigned reasons = lp_lgpu_fs_variant_reasons(key);
+   for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
+      if (reasons & kinds[i].bit)
+         lp_lgpu_acct_declined("FS", kinds[i].kind);
 }
 
 void
@@ -260,14 +392,44 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
 
    /* Mask permute from raster order into lane order (see S1 report:
     * the ABI pairs mask bit k with raster pixel k, while lane i
-    * shades the swizzled pixel below). */
-   const uint32_t raw_mask = (uint32_t)(mask0 & 0xFFFFu);
+    * shades the swizzled pixel below). The invocation mask carries
+    * one 16-bit group per sample (sample s at bits [16s, 16s+16)
+    * of the mask0/mask1 pair); each group permutes exactly as the
+    * single group did before MS support. A min_samples == 1
+    * variant executes once under the OR of the groups (the
+    * recombined mask) and replicates its stores to every covered
+    * sample plane; a min_samples == coverage variant re-runs per
+    * sample under that sample's group (see the iteration code
+    * below). */
+   const unsigned nr_samples =
+      lp_lgpu_fs_nr_samples >= 1 &&
+      lp_lgpu_fs_nr_samples <= LP_MAX_SAMPLES
+         ? lp_lgpu_fs_nr_samples : 1;
+   uint32_t group_mask[LP_MAX_SAMPLES] = { 0 };
    uint32_t stamp_mask = 0;
-   for (unsigned i = 0; i < 16; i++) {
-      const unsigned dx = (i & 1) + ((i & 4) >> 1);
-      const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
-      if (raw_mask & (1u << (dy * 4 + dx)))
-         stamp_mask |= 1u << i;
+   for (unsigned s = 0; s < nr_samples; s++) {
+      const uint32_t raw_mask = (uint32_t)(
+         (s < 4 ? (mask0 >> (16 * s)) : (mask1 >> (16 * (s - 4)))) &
+         0xFFFFu);
+      for (unsigned i = 0; i < 16; i++) {
+         const unsigned dx = (i & 1) + ((i & 4) >> 1);
+         const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+         if (raw_mask & (1u << (dy * 4 + dx)))
+            group_mask[s] |= 1u << i;
+      }
+      /* State sample mask (gates item 6): generate_fragment ANDs
+       * each sample plane's mask with the state sample-mask bit
+       * for that sample when it builds mask_store (lp_state_fs.c)
+       * -- before execution, pipeline statistics and stores.
+       * Mirror it here, immediately after the permute and before
+       * the invocation count and the stamp_mask early-out below:
+       * a sample whose state bit is clear contributes no coverage
+       * at all. Native applies the AND only for multisample-keyed
+       * variants, hence the gate on the recorded key flag. */
+      if (lp_lgpu_fs_multisample &&
+          !(context->sample_mask & (1u << s)))
+         group_mask[s] = 0;
+      stamp_mask |= group_mask[s];
    }
    /* Pipeline statistics (FRAGMENT_SHADER_INVOCATIONS): count the
     * invocations the way the JIT-emitted code does. In
@@ -284,8 +446,20 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * the count for the null shader (num_instructions <= 1); that
     * case cannot reach the sim, because the translator declines
     * any FS that writes no color output (lp_lgpu_nir.c) and the
-    * shim is only installed for translated programs. */
-   thread_data->ps_invocations += __builtin_popcount(stamp_mask);
+    * shim is only installed for translated programs. For an MS
+    * variant stamp_mask is the recombined (OR) mask, which is
+    * also the mask the native loop counts with at min_samples
+    * == 1. At min_samples > 1 the native increment sits inside
+    * the sample loop and counts each iteration's forced mask, so
+    * the total is the sum of the groups' popcounts. */
+   if (lp_lgpu_fs_min_samples > 1) {
+      unsigned total = 0;
+      for (unsigned s = 0; s < nr_samples; s++)
+         total += __builtin_popcount(group_mask[s]);
+      thread_data->ps_invocations += total;
+   } else {
+      thread_data->ps_invocations += __builtin_popcount(stamp_mask);
+   }
 
    if (!stamp_mask) {
          return;
@@ -456,105 +630,208 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       return;
    }
 
-   struct lp_lgpu_fs_csr csr;
-   csr.facing = facing;
-   csr.view_index = thread_data->raster_state.view_index;
-   for (unsigned i = 0; i < 16; i++) {
-      const unsigned dx = (i & 1) + ((i & 4) >> 1);
-      const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
-      csr.pix_x[i] = x + dx;
-      csr.pix_y[i] = y + dy;
+   /* Sample iteration (gates item 6). Tier 1 (min_samples == 1):
+    * one execution under the recombined mask, stores replicated
+    * to every covered sample plane. Tier 2 (min_samples ==
+    * coverage_samples > 1): the warp re-runs once per sample with
+    * the state the native sample loop forces -- the iteration's
+    * own coverage group as the execution mask, SAMPLEID = the
+    * sample index, AT_SAMPLE evaluation at that sample's position
+    * -- and stores to that sample's plane only; side effects
+    * re-execute per sample, as natively. The CENTROID deltas
+    * follow llvmpipe's centroid rule (calc_centroid_offsets) over
+    * the stamp's full per-sample coverage in BOTH tiers (the
+    * native offsets read the whole mask store in both modes):
+    * every sample covered -> the center; else the lowest-index
+    * covered sample's position; none covered -> the nonecovered
+    * position (the center when the state sample mask is empty or
+    * covers every sample, else the position of its lowest set
+    * sample).
+    *
+    * Op-level interp convention (pinned, gates item 6): the interp
+    * op evaluates the coefficient planes at the lane pixel's
+    * integer index plus a per-mode delta, add-then-fma. The delta
+    * channels carry ABSOLUTE in-pixel positions in the planes'
+    * window frame -- the same quantities the native builder adds
+    * to its integer pixel offset (lp_bld_interp.c:449-450):
+    * AT_SAMPLE carries sample_pos[k] (sample_pos[0] in Tier 1,
+    * the iteration's own sample in Tier 2); CENTROID carries
+    * calc_centroid_offsets' return value (lp_bld_interp.c:
+    * 205-257) -- the lowest-index covered sample's position, 0.5
+    * (pix_center_offset) when every sample is covered, the
+    * nonecovered position when none is. Plain (unqualified)
+    * inputs carry delta 0: the base point itself is their
+    * evaluation point, exactly as before MS support. That is the
+    * faithful choice, not an approximation -- at coverage 1 the
+    * native builder adds no mode offset at all (every offset in
+    * lp_bld_interp.c is gated on coverage_samples > 1), so the
+    * base point is the native point on the shared planes; and
+    * the qualifier displacements are the only per-mode
+    * displacements the native MS path applies on top of that
+    * same base. The launch therefore leaves both channels zero
+    * at coverage 1 even though the position table's single
+    * entry is the center: a 0.5 delta there would move
+    * single-sample CENTROID/AT_SAMPLE evaluations off the
+    * native point. */
+   const bool per_sample = lp_lgpu_fs_min_samples > 1;
+   const unsigned nr_iterations = per_sample ? nr_samples : 1;
+   float cent_dx[16] = { 0 }, cent_dy[16] = { 0 };
+   if (nr_samples > 1) {
+      const uint32_t all = (1u << nr_samples) - 1;
+      const uint32_t smask = context->sample_mask & all;
+      float none_dx = 0.5f, none_dy = 0.5f;
+      if (smask && smask != all) {
+         const unsigned f = __builtin_ctz(smask);
+         none_dx = lp_lgpu_fs_sample_pos[f][0];
+         none_dy = lp_lgpu_fs_sample_pos[f][1];
+      }
+      for (unsigned i = 0; i < 16; i++) {
+         unsigned covered = 0;
+         for (unsigned s = 0; s < nr_samples; s++)
+            if (group_mask[s] & (1u << i))
+               covered |= 1u << s;
+         if (covered == all) {
+            cent_dx[i] = 0.5f;
+            cent_dy[i] = 0.5f;
+         } else if (covered) {
+            const unsigned f = __builtin_ctz(covered);
+            cent_dx[i] = lp_lgpu_fs_sample_pos[f][0];
+            cent_dy[i] = lp_lgpu_fs_sample_pos[f][1];
+         } else {
+            cent_dx[i] = none_dx;
+            cent_dy[i] = none_dy;
+         }
+      }
    }
-   for (unsigned i = 16; i < LP_LGPU_WARP_WIDTH; i++) {
-      csr.pix_x[i] = x;
-      csr.pix_y[i] = y;
-   }
-   /* Helper = born dead: a stamp lane outside the coverage mask.
-    * Lanes past the stamp width never execute. */
-   for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++)
-      csr.helper[i] = (i < 16 && !(stamp_mask & (1u << i))) ? 1 : 0;
 
+   for (unsigned iter = 0; iter < nr_iterations; iter++) {
+      const uint32_t iter_mask =
+         per_sample ? group_mask[iter] : stamp_mask;
+      const unsigned iter_sample = per_sample ? iter : 0;
 
-   struct lp_lgpu_fb_fetch_env fb_env;
-   fb_env.ctx = &tex_ctx;
-   fb_env.csr = &csr;
+      struct lp_lgpu_fs_csr csr;
+      csr.facing = facing;
+      csr.view_index = thread_data->raster_state.view_index;
+      csr.sample_id = iter_sample;
+      for (unsigned i = 0; i < 16; i++) {
+         const unsigned dx = (i & 1) + ((i & 4) >> 1);
+         const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+         csr.pix_x[i] = x + dx;
+         csr.pix_y[i] = y + dy;
+      }
+      for (unsigned i = 16; i < LP_LGPU_WARP_WIDTH; i++) {
+         csr.pix_x[i] = x;
+         csr.pix_y[i] = y;
+      }
+      /* Helper = born dead: a stamp lane outside the iteration's
+       * coverage mask. Lanes past the stamp width never execute. */
+      for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++)
+         csr.helper[i] = (i < 16 && !(iter_mask & (1u << i))) ? 1 : 0;
 
-   struct lp_lgpu_warp_state w;
-   memset(&w, 0, sizeof(w));
-   /* All 16 stamp lanes execute; lanes outside the stamp mask are
-    * born dead (helpers): they run data flow (interp, tex — quad
-    * derivatives need their true coords) but have no side effects.
-    * The commit loop below still gates on stamp_mask. */
-   w.initial_mask = 0xFFFF;
-   w.initial_dead = (~stamp_mask) & 0xFFFF;
-   w.trace_op = lp_lgpu_fs_trace_op;
-   w.trace_opaque = NULL;
-   if (prog->uses_textures) {
-      w.tex_op = lp_lgpu_tex_op;
-      w.tex_opaque = &tex_ctx;
-      w.fb_fetch = lp_lgpu_fs_fb_fetch;
-      w.fb_fetch_opaque = &fb_env;
-      w.tex_img_table = img_table;
-      w.tex_img_table_bytes = tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
-      w.tex_samp_table = samp_table;
-      w.tex_samp_table_bytes = tex_ctx.nr_samp_entries * LGPU_SAMP_DESC_SIZE;
-   }
-   w.csr_read = lp_lgpu_fs_csr_read;
-   w.csr_opaque = &csr;
-   w.atomic_op = lp_lgpu_host_atomic;
-   w.atomic_opaque = NULL;
-   w.regions = lr->e;
-   w.nr_regions = lr->n;
-   w.region_cache = -1;
-   w.stack_gpu_base = stack_gpu;
-   w.stack_stride = LP_LGPU_STACK_PER_LANE;
-   w.interp_a0 = coef_a0;
-   w.interp_dadx = coef_dadx;
-   w.interp_dady = coef_dady;
-   w.interp_channels = prog->interp_channels;
-   /* Perspective w plane: position slot (0), channel 3. */
-   w.interp_w_a0 = src_a0[3];
-   w.interp_w_dadx = src_dadx[3];
-   w.interp_w_dady = src_dady[3];
-   for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++) {
-      w.interp_pix_x[i] = csr.pix_x[i];
-      w.interp_pix_y[i] = csr.pix_y[i];
-      w.x[i][10] = params_gpu; /* a0 */
-      w.x[i][2] = stack_gpu +
-                  (uint32_t)(i + 1) * LP_LGPU_STACK_PER_LANE; /* sp */
-   }
+      struct lp_lgpu_fb_fetch_env fb_env;
+      fb_env.ctx = &tex_ctx;
+      fb_env.csr = &csr;
 
-   const int rc = lp_lgpu_warp_run(&w, prog->words, prog->n_words);
-   if (rc != 0) {
-      if (w.fault_access)
-         fprintf(stderr, "lp_lgpu: FS memory fault at pc=%u: %s at "
-                 "GPU 0x%08x\n", w.fault_pc,
-                 w.fault_access == LP_LGPU_FAULT_LOAD ? "load" :
-                 w.fault_access == LP_LGPU_FAULT_STORE ? "store" : "amo",
-                 w.fault_addr);
-      else
-         fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u "
-                 "word=0x%08x\n", w.fault_pc, w.fault_word);
-      return;
-   }
-   /* Commit RT 0 through the tile-local color buffer (stamp-relative
-    * pointer; only the in-stamp lane offset is added — S1 finding). */
-   for (unsigned i = 0; i < 16; i++) {
-      if (!(stamp_mask & (1u << i)))
-         continue;
-      if (!(w.rt_written[0] & (1u << i)))
-         continue;
-      const unsigned dx = (i & 1) + ((i & 4) >> 1);
-      const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
-      uint8_t *dst = color[0] + (size_t)dy * stride[0] + (size_t)dx * 4;
-      if (prog->fs_alpha_to_one) {
-         float rgba[4];
-         memcpy(rgba, w.rt_color[0][i], sizeof(rgba));
-         rgba[3] = 1.0f;
-         util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst, rgba, 1);
-      } else {
-         util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst,
-                               w.rt_color[0][i], 1);
+      struct lp_lgpu_warp_state w;
+      memset(&w, 0, sizeof(w));
+      /* All 16 stamp lanes execute; lanes outside the iteration
+       * mask are born dead (helpers): they run data flow (interp,
+       * tex — quad derivatives need their true coords) but have
+       * no side effects. The commit loop below still gates on the
+       * iteration mask. */
+      w.initial_mask = 0xFFFF;
+      w.initial_dead = (~iter_mask) & 0xFFFF;
+      w.trace_op = lp_lgpu_fs_trace_op;
+      w.trace_opaque = NULL;
+      if (prog->uses_textures) {
+         w.tex_op = lp_lgpu_tex_op;
+         w.tex_opaque = &tex_ctx;
+         w.fb_fetch = lp_lgpu_fs_fb_fetch;
+         w.fb_fetch_opaque = &fb_env;
+         w.tex_img_table = img_table;
+         w.tex_img_table_bytes = tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
+         w.tex_samp_table = samp_table;
+         w.tex_samp_table_bytes = tex_ctx.nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+      }
+      w.csr_read = lp_lgpu_fs_csr_read;
+      w.csr_opaque = &csr;
+      w.atomic_op = lp_lgpu_host_atomic;
+      w.atomic_opaque = NULL;
+      w.regions = lr->e;
+      w.nr_regions = lr->n;
+      w.region_cache = -1;
+      w.stack_gpu_base = stack_gpu;
+      w.stack_stride = LP_LGPU_STACK_PER_LANE;
+      w.interp_a0 = coef_a0;
+      w.interp_dadx = coef_dadx;
+      w.interp_dady = coef_dady;
+      w.interp_channels = prog->interp_channels;
+      /* Perspective w plane: position slot (0), channel 3. */
+      w.interp_w_a0 = src_a0[3];
+      w.interp_w_dadx = src_dadx[3];
+      w.interp_w_dady = src_dady[3];
+      for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++) {
+         w.interp_pix_x[i] = csr.pix_x[i];
+         w.interp_pix_y[i] = csr.pix_y[i];
+         w.x[i][10] = params_gpu; /* a0 */
+         w.x[i][2] = stack_gpu +
+                     (uint32_t)(i + 1) * LP_LGPU_STACK_PER_LANE; /* sp */
+      }
+      /* AT_SAMPLE delta: the iteration sample's absolute
+       * in-pixel position (pinned convention above); zero at
+       * coverage 1, where native applies no qualifier
+       * displacement. */
+      w.interp_samp_dx = nr_samples > 1
+         ? lp_lgpu_fs_sample_pos[iter_sample][0] : 0.0f;
+      w.interp_samp_dy = nr_samples > 1
+         ? lp_lgpu_fs_sample_pos[iter_sample][1] : 0.0f;
+      for (unsigned i = 0; i < 16; i++) {
+         w.interp_cent_dx[i] = cent_dx[i];
+         w.interp_cent_dy[i] = cent_dy[i];
+      }
+
+      const int rc = lp_lgpu_warp_run(&w, prog->words, prog->n_words);
+      if (rc != 0) {
+         if (w.fault_access)
+            fprintf(stderr, "lp_lgpu: FS memory fault at pc=%u: %s at "
+                    "GPU 0x%08x\n", w.fault_pc,
+                    w.fault_access == LP_LGPU_FAULT_LOAD ? "load" :
+                    w.fault_access == LP_LGPU_FAULT_STORE ? "store" : "amo",
+                    w.fault_addr);
+         else
+            fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u "
+                    "word=0x%08x\n", w.fault_pc, w.fault_word);
+         return;
+      }
+      /* Commit RT 0 through the tile-local color buffer (stamp-relative
+       * pointer; only the in-stamp lane offset is added — S1 finding).
+       * Tier 1 replicates the single per-pixel result to every sample
+       * plane the pixel is covered in (the native blend epilogue at
+       * min_samples == 1); Tier 2 stores the iteration's result to
+       * its own plane only. Each plane is offset by the color sample
+       * stride. At one sample this is exactly the pre-MS loop. */
+      const unsigned s_begin = per_sample ? iter : 0;
+      const unsigned s_end = per_sample ? iter + 1 : nr_samples;
+      for (unsigned s = s_begin; s < s_end; s++) {
+      for (unsigned i = 0; i < 16; i++) {
+         if (!(group_mask[s] & (1u << i)))
+            continue;
+         if (!(w.rt_written[0] & (1u << i)))
+            continue;
+         const unsigned dx = (i & 1) + ((i & 4) >> 1);
+         const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+         uint8_t *dst = color[0] + (size_t)s * color_sample_stride[0] +
+                        (size_t)dy * stride[0] + (size_t)dx * 4;
+         if (prog->fs_alpha_to_one) {
+            float rgba[4];
+            memcpy(rgba, w.rt_color[0][i], sizeof(rgba));
+            rgba[3] = 1.0f;
+            util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst, rgba, 1);
+         } else {
+            util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst,
+                                  w.rt_color[0][i], 1);
+         }
+      }
       }
    }
 }
