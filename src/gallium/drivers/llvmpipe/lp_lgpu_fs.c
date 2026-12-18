@@ -24,10 +24,11 @@
  * the commit's pack classes, per-output sample counts up to the
  * coverage count, and a depth/stencil surface the shim's ZS
  * machinery implements, with the native depth/stencil test run in
- * the native placement. Still outside: blending, the alpha test's
- * kill path beyond the gate's terms, the output epilogue
- * (colormask / blend / logic-op / alpha-to-coverage), and
- * occlusion queries. Multisample variants execute in the native
+ * the native placement. Gates B-EPI + B-OCC added the output
+ * epilogue (colormask / blend / logic-op / alpha-to-coverage,
+ * executed as a destination read-modify-write in the commit) and
+ * the occlusion visible counter. Still outside: the alpha test.
+ * Multisample variants execute in the native
  * forms described at the mask code below. Translation success is
  * an additional gate at variant creation. */
 
@@ -134,6 +135,13 @@ static _Thread_local struct lp_depth_state lp_lgpu_fs_key_depth;
 static _Thread_local struct pipe_stencil_state
    lp_lgpu_fs_key_stencil[2];
 static _Thread_local enum pipe_format lp_lgpu_fs_key_zsbuf_format;
+
+/* The current variant key's blend state and occlusion flag
+ * (gates B-EPI + B-OCC): the commit's output epilogue (per-output
+ * blend state, the global logic-op and alpha-to-coverage state)
+ * and the visible-counter enable. */
+static _Thread_local struct pipe_blend_state lp_lgpu_fs_key_blend;
+static _Thread_local bool lp_lgpu_fs_key_occlusion;
 static _Thread_local bool lp_lgpu_fs_key_depth_clamp;
 static _Thread_local bool lp_lgpu_fs_key_restrict_depth;
 static _Thread_local unsigned lp_lgpu_fs_zs_mode;
@@ -162,6 +170,8 @@ lp_lgpu_fs_prepare(const void *prog,
          key ? key->cbuf_nr_samples[i] : 1;
    }
    if (key) {
+      lp_lgpu_fs_key_blend = key->blend;
+      lp_lgpu_fs_key_occlusion = key->occlusion_count;
       lp_lgpu_fs_key_depth = key->depth;
       lp_lgpu_fs_key_stencil[0] = key->stencil[0];
       lp_lgpu_fs_key_stencil[1] = key->stencil[1];
@@ -169,6 +179,8 @@ lp_lgpu_fs_prepare(const void *prog,
       lp_lgpu_fs_key_depth_clamp = key->depth_clamp;
       lp_lgpu_fs_key_restrict_depth = key->restrict_depth_values;
    } else {
+      memset(&lp_lgpu_fs_key_blend, 0, sizeof lp_lgpu_fs_key_blend);
+      lp_lgpu_fs_key_occlusion = false;
       memset(&lp_lgpu_fs_key_depth, 0, sizeof lp_lgpu_fs_key_depth);
       memset(lp_lgpu_fs_key_stencil, 0, sizeof lp_lgpu_fs_key_stencil);
       lp_lgpu_fs_key_zsbuf_format = PIPE_FORMAT_NONE;
@@ -511,11 +523,17 @@ lp_lgpu_zs_mode_for(const struct lp_fragment_shader_variant_key *key,
  * item 6 Phase 2 opened the gate to MS variants. */
 #define LP_LGPU_FSVAR_DEPTH             (1u << 5)
 #define LP_LGPU_FSVAR_ALPHA             (1u << 6)
-#define LP_LGPU_FSVAR_BLEND_LOGICOP     (1u << 7)
-#define LP_LGPU_FSVAR_BLEND_A2C         (1u << 8)
-#define LP_LGPU_FSVAR_BLEND_ENABLE      (1u << 9)
-#define LP_LGPU_FSVAR_COLORMASK         (1u << 10)
-#define LP_LGPU_FSVAR_OCCLUSION         (1u << 11)
+/* (1u << 7) retired: key->blend.logicop_enable refused until gates
+ * B-EPI executed the logic-op path in the commit's epilogue. */
+/* (1u << 8) retired: key->blend.alpha_to_coverage refused until
+ * gates B-EPI applied it (with the native dither) to the final
+ * masks. */
+/* (1u << 9) retired: key->blend.rt[0].blend_enable refused until
+ * gates B-EPI executed blending in the commit's epilogue. */
+/* (1u << 10) retired: a non-full key->blend.rt[0].colormask refused
+ * until gates B-EPI applied the per-channel masks at the store. */
+/* (1u << 11) retired: key->occlusion_count refused until gates
+ * B-OCC mirrored the visible counter. */
 #define LP_LGPU_FSVAR_MIN_SAMPLES       (1u << 12)
 
 static unsigned
@@ -561,16 +579,10 @@ lp_lgpu_fs_variant_reasons(const struct lp_fragment_shader_variant_key *key)
       reasons |= LP_LGPU_FSVAR_DEPTH;
    if (key->alpha.enabled)
       reasons |= LP_LGPU_FSVAR_ALPHA;
-   if (key->blend.logicop_enable)
-      reasons |= LP_LGPU_FSVAR_BLEND_LOGICOP;
-   if (key->blend.alpha_to_coverage)
-      reasons |= LP_LGPU_FSVAR_BLEND_A2C;
-   if (key->blend.rt[0].blend_enable)
-      reasons |= LP_LGPU_FSVAR_BLEND_ENABLE;
-   if (key->blend.rt[0].colormask != PIPE_MASK_RGBA)
-      reasons |= LP_LGPU_FSVAR_COLORMASK;
-   if (key->occlusion_count)
-      reasons |= LP_LGPU_FSVAR_OCCLUSION;
+   /* Gates B-EPI + B-OCC: the output epilogue (per-output blend
+    * state, logic ops, colormasks, alpha-to-coverage) and the
+    * occlusion counter are executed by the commit below, so none
+    * of that state refuses any more. */
    return reasons;
 }
 
@@ -599,11 +611,6 @@ lp_lgpu_fs_variant_acct_declined(const struct lp_fragment_shader_variant_key *ke
       { LP_LGPU_FSVAR_MIN_SAMPLES, "variant_min_samples" },
       { LP_LGPU_FSVAR_DEPTH,        "variant_depth" },
       { LP_LGPU_FSVAR_ALPHA,        "variant_alpha" },
-      { LP_LGPU_FSVAR_BLEND_LOGICOP, "variant_blend_logicop" },
-      { LP_LGPU_FSVAR_BLEND_A2C,    "variant_blend_alpha_to_coverage" },
-      { LP_LGPU_FSVAR_BLEND_ENABLE, "variant_blend_enable" },
-      { LP_LGPU_FSVAR_COLORMASK,    "variant_colormask" },
-      { LP_LGPU_FSVAR_OCCLUSION,    "variant_occlusion" },
    };
    const unsigned reasons = lp_lgpu_fs_variant_reasons(key);
    for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
@@ -990,6 +997,1239 @@ lp_lgpu_zs_eval(const void *a0, const void *dadx, const void *dady,
    return z;
 }
 
+/* ------------------------------------------------------------------ */
+/* Gates B-EPI + B-OCC: the FS output epilogue -- blending, logic     */
+/* ops and the per-channel colormask as a destination read-modify-    */
+/* write inside the commit, alpha-to-coverage applied to the final   */
+/* masks, and the occlusion visible counter. The code below is a      */
+/* scalar transcription of the native epilogue: the type/swizzle      */
+/* resolution and conversions of generate_unswizzled_blend            */
+/* (lp_state_fs.c), lp_build_blend_aos with its factor and blend      */
+/* kernels (lp_bld_blend_aos.c, lp_bld_blend.c, lp_bld_arit.c),       */
+/* lp_build_logicop (lp_bld_blend_logicop.c) and the generic          */
+/* lp_build_conv conversions (lp_bld_conv.c). The block model         */
+/* assigns the epilogue to BE; on the CTS sim path there is no BE,    */
+/* so the shim stands in for it, as it already stands in for the      */
+/* depth/stencil test.                                                */
+/* ------------------------------------------------------------------ */
+
+struct lp_lgpu_bv_type {
+   bool floating, sign, norm;
+   unsigned width;    /* element width: 8, 16 or 32 */
+};
+
+/* One blend-domain element. Integer values are kept sign-extended
+ * (signed types) or zero-extended (unsigned types) in i; float
+ * values in f. */
+struct lp_lgpu_bv {
+   float f;
+   int32_t i;
+};
+
+static uint32_t
+lp_lgpu_bv_bits(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv v)
+{
+   if (t->width >= 32)
+      return (uint32_t)v.i;
+   return (uint32_t)v.i & ((1u << t->width) - 1);
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_bv_from_bits(const struct lp_lgpu_bv_type *t, uint32_t bits)
+{
+   struct lp_lgpu_bv v;
+   v.f = 0.0f;
+   if (t->width >= 32) {
+      v.i = (int32_t)bits;
+   } else {
+      bits &= (1u << t->width) - 1;
+      if (t->sign && (bits & (1u << (t->width - 1))))
+         v.i = (int32_t)(bits | ~((1u << t->width) - 1));
+      else
+         v.i = (int32_t)bits;
+   }
+   return v;
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_bv_zero(const struct lp_lgpu_bv_type *t)
+{
+   struct lp_lgpu_bv v = { 0.0f, 0 };
+   (void)t;
+   return v;
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_bv_one(const struct lp_lgpu_bv_type *t)
+{
+   struct lp_lgpu_bv v = { 0.0f, 0 };
+   if (t->floating) {
+      v.f = 1.0f;
+   } else if (t->norm) {
+      v.i = t->sign ? (int32_t)((1u << (t->width - 1)) - 1)
+                    : (int32_t)((1ull << t->width) - 1);
+   } else {
+      v.i = 1;
+   }
+   return v;
+}
+
+static int64_t
+lp_lgpu_sext64(uint64_t v, unsigned w)
+{
+   if (w >= 64)
+      return (int64_t)v;
+   return (int64_t)(v << (64 - w)) >> (64 - w);
+}
+
+/* lp_build_comp (lp_bld_arit.c). */
+static struct lp_lgpu_bv
+lp_lgpu_bv_comp(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv a)
+{
+   if (t->floating) {
+      a.f = 1.0f - a.f;
+      return a;
+   }
+   if (t->norm && !t->sign)
+      return lp_lgpu_bv_from_bits(t, ~lp_lgpu_bv_bits(t, a));
+   struct lp_lgpu_bv one = lp_lgpu_bv_one(t);
+   return lp_lgpu_bv_from_bits(t, lp_lgpu_bv_bits(t, one) -
+                                  lp_lgpu_bv_bits(t, a));
+}
+
+/* lp_build_add / lp_build_sub: saturating for normalized integer
+ * types, wrapping otherwise, plain for floats. */
+static struct lp_lgpu_bv
+lp_lgpu_bv_add(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv a,
+               struct lp_lgpu_bv b)
+{
+   if (t->floating) {
+      a.f += b.f;
+      return a;
+   }
+   if (t->norm) {
+      int64_t r = (int64_t)a.i + b.i;
+      if (t->sign) {
+         const int64_t lo = -(1ll << (t->width - 1));
+         const int64_t hi = (1ll << (t->width - 1)) - 1;
+         r = r < lo ? lo : (r > hi ? hi : r);
+      } else {
+         const int64_t hi = (1ll << t->width) - 1;
+         r = r < 0 ? 0 : (r > hi ? hi : r);
+      }
+      a.i = (int32_t)r;
+      return a;
+   }
+   return lp_lgpu_bv_from_bits(t, lp_lgpu_bv_bits(t, a) +
+                                  lp_lgpu_bv_bits(t, b));
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_bv_sub(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv a,
+               struct lp_lgpu_bv b)
+{
+   if (t->floating) {
+      a.f -= b.f;
+      return a;
+   }
+   if (t->norm) {
+      int64_t r = (int64_t)a.i - b.i;
+      if (t->sign) {
+         const int64_t lo = -(1ll << (t->width - 1));
+         const int64_t hi = (1ll << (t->width - 1)) - 1;
+         r = r < lo ? lo : (r > hi ? hi : r);
+      } else {
+         const int64_t hi = (1ll << t->width) - 1;
+         r = r < 0 ? 0 : (r > hi ? hi : r);
+      }
+      a.i = (int32_t)r;
+      return a;
+   }
+   return lp_lgpu_bv_from_bits(t, lp_lgpu_bv_bits(t, a) -
+                                  lp_lgpu_bv_bits(t, b));
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_bv_min(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv a,
+               struct lp_lgpu_bv b)
+{
+   if (t->floating) {
+      a.f = fminf(a.f, b.f);
+      return a;
+   }
+   a.i = t->sign ? (a.i < b.i ? a.i : b.i)
+                 : ((uint32_t)a.i < (uint32_t)b.i ? a.i : b.i);
+   return a;
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_bv_max(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv a,
+               struct lp_lgpu_bv b)
+{
+   if (t->floating) {
+      a.f = fmaxf(a.f, b.f);
+      return a;
+   }
+   a.i = t->sign ? (a.i > b.i ? a.i : b.i)
+                 : ((uint32_t)a.i > (uint32_t)b.i ? a.i : b.i);
+   return a;
+}
+
+/* lp_build_mul_norm (lp_bld_arit.c) at the wide type W = 2 * narrow
+ * width, on raw wide patterns; returns the wide value (sign-extended
+ * when sign). Transcribed literally, including the second adjustment
+ * comparing the already-updated a. */
+static int64_t
+lp_lgpu_mul_norm_wide(uint64_t a, uint64_t b, unsigned W, bool sign)
+{
+   const uint64_t maskW = W >= 64 ? ~0ull : ((1ull << W) - 1);
+   unsigned n = W / 2;
+   if (sign)
+      n -= 1;
+   a &= maskW;
+   b &= maskW;
+   if (sign) {
+      const int64_t min_value = (int64_t)(1ull << n);
+      int64_t as = lp_lgpu_sext64(a, W);
+      int64_t bs = lp_lgpu_sext64(b, W);
+      as += (as == min_value);
+      bs += (lp_lgpu_sext64((uint64_t)as & maskW, W) == min_value);
+      a = (uint64_t)as & maskW;
+      b = (uint64_t)bs & maskW;
+   }
+   uint64_t ab = (a * b) & maskW;
+   uint64_t rounding = 1ull << (n - 1);
+   if (sign && lp_lgpu_sext64(ab, W) < 0)
+      rounding -= 1;
+   ab = (ab + rounding) & maskW;
+   const uint64_t sh = sign ? (uint64_t)(lp_lgpu_sext64(ab, W) >> n) & maskW
+                            : ab >> n;
+   ab = (ab + sh) & maskW;
+   ab = sign ? (uint64_t)(lp_lgpu_sext64(ab, W) >> n) & maskW : ab >> n;
+   return sign ? lp_lgpu_sext64(ab, W) : (int64_t)ab;
+}
+
+/* Saturating pack from a wide value to the narrow type
+ * (lp_build_pack2_native's clamping packs). */
+static struct lp_lgpu_bv
+lp_lgpu_bv_pack2_sat(const struct lp_lgpu_bv_type *t, int64_t v)
+{
+   struct lp_lgpu_bv r = { 0.0f, 0 };
+   if (t->sign) {
+      const int64_t lo = -(1ll << (t->width - 1));
+      const int64_t hi = (1ll << (t->width - 1)) - 1;
+      v = v < lo ? lo : (v > hi ? hi : v);
+   } else {
+      const int64_t hi = (1ll << t->width) - 1;
+      v = v < 0 ? 0 : (v > hi ? hi : v);
+   }
+   r.i = (int32_t)v;
+   return r;
+}
+
+/* lp_build_mul (lp_bld_arit.c). */
+static struct lp_lgpu_bv
+lp_lgpu_bv_mul(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv a,
+               struct lp_lgpu_bv b)
+{
+   if (t->floating) {
+      a.f *= b.f;
+      return a;
+   }
+   if (t->norm) {
+      const int64_t r = lp_lgpu_mul_norm_wide((uint64_t)(int64_t)a.i,
+                                              (uint64_t)(int64_t)b.i,
+                                              t->width * 2, t->sign);
+      return lp_lgpu_bv_pack2_sat(t, r);
+   }
+   return lp_lgpu_bv_from_bits(t, lp_lgpu_bv_bits(t, a) *
+                                  lp_lgpu_bv_bits(t, b));
+}
+
+/* lp_build_lerp (lp_bld_arit.c): float via FMA (lp_build_mad on this
+ * target), plain integers via lerp_simple, normalized integers via
+ * the widened forms. */
+static struct lp_lgpu_bv
+lp_lgpu_bv_lerp(const struct lp_lgpu_bv_type *t, struct lp_lgpu_bv x,
+                struct lp_lgpu_bv v0, struct lp_lgpu_bv v1)
+{
+   if (t->floating) {
+      struct lp_lgpu_bv r = { 0.0f, 0 };
+      r.f = fmaf(x.f, v1.f - v0.f, v0.f);
+      return r;
+   }
+   if (!t->norm) {
+      const uint32_t delta = lp_lgpu_bv_bits(t, v1) - lp_lgpu_bv_bits(t, v0);
+      const uint32_t res = lp_lgpu_bv_bits(t, x) * delta;
+      return lp_lgpu_bv_from_bits(t, lp_lgpu_bv_bits(t, v0) + res);
+   }
+   const unsigned w = t->width, W = 2 * w;
+   const uint64_t maskW = (1ull << W) - 1;
+   if (!t->sign) {
+      uint64_t xw = lp_lgpu_bv_bits(t, x);
+      const uint64_t delta =
+         (lp_lgpu_bv_bits(t, v1) - lp_lgpu_bv_bits(t, v0)) & maskW;
+      xw += xw >> (w - 1);
+      uint64_t res = (xw * delta) & maskW;
+      const uint64_t is_odd = (res & (1ull << w)) >> w;
+      res = (res + ((1ull << (w - 1)) - 1) + is_odd) & maskW;
+      res >>= w;
+      return lp_lgpu_bv_from_bits(t, lp_lgpu_bv_bits(t, v0) + (uint32_t)res);
+   }
+   const int64_t delta = lp_lgpu_sext64(
+      (uint64_t)(int64_t)(v1.i - v0.i) & maskW, W);
+   const int64_t res = lp_lgpu_mul_norm_wide((uint64_t)(int64_t)x.i,
+                                             (uint64_t)delta, W, true);
+   const int64_t tot = lp_lgpu_sext64(
+      (uint64_t)(int64_t)(v0.i + (int32_t)res) & maskW, W);
+   return lp_lgpu_bv_pack2_sat(t, tot);
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_bv_blend_func(const struct lp_lgpu_bv_type *t, unsigned func,
+                      struct lp_lgpu_bv t1, struct lp_lgpu_bv t2)
+{
+   switch (func) {
+   case PIPE_BLEND_ADD:
+      return lp_lgpu_bv_add(t, t1, t2);
+   case PIPE_BLEND_SUBTRACT:
+      return lp_lgpu_bv_sub(t, t1, t2);
+   case PIPE_BLEND_REVERSE_SUBTRACT:
+      return lp_lgpu_bv_sub(t, t2, t1);
+   case PIPE_BLEND_MIN:
+      return lp_lgpu_bv_min(t, t1, t2);
+   case PIPE_BLEND_MAX:
+      return lp_lgpu_bv_max(t, t1, t2);
+   default:
+      return t1;
+   }
+}
+
+static bool
+lp_lgpu_factor_is_inverse(unsigned factor)
+{
+   /* is_inverse_factor (lp_bld_blend.c): PIPE_BLENDFACTOR_ZERO is
+    * 0x11 and every inverse factor sorts above it. */
+   return factor > PIPE_BLENDFACTOR_ZERO;
+}
+
+/* lp_build_mul_norm_expand's product for one element: the value
+ * widened with the type's signedness, the factor widened with the
+ * flipped signedness when its factor is inverse. */
+static int64_t
+lp_lgpu_mul_norm_expand(const struct lp_lgpu_bv_type *t,
+                        struct lp_lgpu_bv value, struct lp_lgpu_bv factor,
+                        bool signedness_differs)
+{
+   const uint64_t fw = signedness_differs
+      ? lp_lgpu_bv_bits(t, factor)
+      : (uint64_t)(int64_t)factor.i;
+   return lp_lgpu_mul_norm_wide((uint64_t)(int64_t)value.i, fw,
+                                t->width * 2, true);
+}
+
+/* lp_build_blend (lp_bld_blend.c), per element over n elements. */
+static void
+lp_lgpu_bv_blend(const struct lp_lgpu_bv_type *t, unsigned func,
+                 unsigned factor_src, unsigned factor_dst,
+                 const struct lp_lgpu_bv *src, const struct lp_lgpu_bv *dst,
+                 const struct lp_lgpu_bv *src_factor,
+                 const struct lp_lgpu_bv *dst_factor,
+                 bool not_alpha_dependent, unsigned n,
+                 struct lp_lgpu_bv *result)
+{
+   if (not_alpha_dependent) {
+      if (factor_dst == (factor_src ^ 0x10)) {
+         /* lp_build_blend_factor_complementary */
+         if (func == PIPE_BLEND_ADD) {
+            const bool fs_lt = factor_src < factor_dst;
+            for (unsigned j = 0; j < n; j++)
+               result[j] = lp_lgpu_bv_lerp(t,
+                  fs_lt ? src_factor[j] : dst_factor[j],
+                  fs_lt ? dst[j] : src[j],
+                  fs_lt ? src[j] : dst[j]);
+            return;
+         }
+         if (t->floating && func == PIPE_BLEND_SUBTRACT) {
+            const bool fs_lt = factor_src < factor_dst;
+            for (unsigned j = 0; j < n; j++) {
+               struct lp_lgpu_bv r = lp_lgpu_bv_add(t, src[j], dst[j]);
+               result[j] = fs_lt
+                  ? lp_lgpu_bv_sub(t, lp_lgpu_bv_mul(t, r, src_factor[j]), dst[j])
+                  : lp_lgpu_bv_sub(t, src[j], lp_lgpu_bv_mul(t, r, dst_factor[j]));
+            }
+            return;
+         }
+         if (t->floating && func == PIPE_BLEND_REVERSE_SUBTRACT) {
+            const bool fs_lt = factor_src < factor_dst;
+            for (unsigned j = 0; j < n; j++) {
+               struct lp_lgpu_bv r = lp_lgpu_bv_add(t, src[j], dst[j]);
+               result[j] = fs_lt
+                  ? lp_lgpu_bv_sub(t, dst[j], lp_lgpu_bv_mul(t, r, src_factor[j]))
+                  : lp_lgpu_bv_sub(t, lp_lgpu_bv_mul(t, r, dst_factor[j]), src[j]);
+            }
+            return;
+         }
+      }
+      if (t->floating && factor_src == factor_dst &&
+          (func == PIPE_BLEND_ADD || func == PIPE_BLEND_SUBTRACT ||
+           func == PIPE_BLEND_REVERSE_SUBTRACT)) {
+         for (unsigned j = 0; j < n; j++)
+            result[j] = lp_lgpu_bv_mul(t,
+               lp_lgpu_bv_blend_func(t, func, src[j], dst[j]), src_factor[j]);
+         return;
+      }
+   }
+   if (t->norm && t->sign &&
+       (lp_lgpu_factor_is_inverse(factor_src) ||
+        lp_lgpu_factor_is_inverse(factor_dst))) {
+      /* The snorm wide path: clamp the value whose factor is inverse
+       * to >= -1.0 (in domain units), multiply in the wide type via
+       * mul_norm with flipped factor signedness, apply the func in
+       * the wide type (norm = 0: plain ops), pack saturating. */
+      const bool inv_s = lp_lgpu_factor_is_inverse(factor_src);
+      const bool inv_d = lp_lgpu_factor_is_inverse(factor_dst);
+      const unsigned W = t->width * 2;
+      const uint64_t maskW = (1ull << W) - 1;
+      struct lp_lgpu_bv floor_v = { 0.0f, 0 };
+      floor_v.i = -(int32_t)((1u << (t->width - 1)) - 1);
+      for (unsigned j = 0; j < n; j++) {
+         struct lp_lgpu_bv sv = src[j], dv = dst[j];
+         if (inv_s)
+            sv = lp_lgpu_bv_max(t, sv, floor_v);
+         if (inv_d)
+            dv = lp_lgpu_bv_max(t, dv, floor_v);
+         const int64_t st = lp_lgpu_mul_norm_expand(t, sv, src_factor[j], inv_s);
+         const int64_t dt = lp_lgpu_mul_norm_expand(t, dv, dst_factor[j], inv_d);
+         int64_t r;
+         switch (func) {
+         case PIPE_BLEND_ADD:
+            r = lp_lgpu_sext64((uint64_t)(st + dt) & maskW, W);
+            break;
+         case PIPE_BLEND_SUBTRACT:
+            r = lp_lgpu_sext64((uint64_t)(st - dt) & maskW, W);
+            break;
+         case PIPE_BLEND_REVERSE_SUBTRACT:
+            r = lp_lgpu_sext64((uint64_t)(dt - st) & maskW, W);
+            break;
+         case PIPE_BLEND_MIN:
+            r = st < dt ? st : dt;
+            break;
+         case PIPE_BLEND_MAX:
+            r = st > dt ? st : dt;
+            break;
+         default:
+            r = st;
+            break;
+         }
+         result[j] = lp_lgpu_bv_pack2_sat(t, r);
+      }
+      return;
+   }
+   for (unsigned j = 0; j < n; j++)
+      result[j] = lp_lgpu_bv_blend_func(t, func,
+         lp_lgpu_bv_mul(t, src[j], src_factor[j]),
+         lp_lgpu_bv_mul(t, dst[j], dst_factor[j]));
+}
+/* lp_build_logicop (lp_bld_blend_logicop.c), at the element width. */
+static struct lp_lgpu_bv
+lp_lgpu_bv_logicop(const struct lp_lgpu_bv_type *t, unsigned func,
+                   struct lp_lgpu_bv s, struct lp_lgpu_bv d)
+{
+   const uint32_t sv = lp_lgpu_bv_bits(t, s);
+   const uint32_t dv = lp_lgpu_bv_bits(t, d);
+   uint32_t r;
+   switch (func) {
+   case PIPE_LOGICOP_CLEAR:         r = 0; break;
+   case PIPE_LOGICOP_NOR:           r = ~(sv | dv); break;
+   case PIPE_LOGICOP_AND_INVERTED:  r = ~sv & dv; break;
+   case PIPE_LOGICOP_COPY_INVERTED: r = ~sv; break;
+   case PIPE_LOGICOP_AND_REVERSE:   r = sv & ~dv; break;
+   case PIPE_LOGICOP_INVERT:         r = ~dv; break;
+   case PIPE_LOGICOP_XOR:           r = sv ^ dv; break;
+   case PIPE_LOGICOP_NAND:          r = ~(sv & dv); break;
+   case PIPE_LOGICOP_AND:           r = sv & dv; break;
+   case PIPE_LOGICOP_EQUIV:         r = ~(sv ^ dv); break;
+   case PIPE_LOGICOP_NOOP:          r = dv; break;
+   case PIPE_LOGICOP_OR_INVERTED:   r = ~sv | dv; break;
+   case PIPE_LOGICOP_COPY:          r = sv; break;
+   case PIPE_LOGICOP_OR_REVERSE:    r = sv | ~dv; break;
+   case PIPE_LOGICOP_OR:            r = sv | dv; break;
+   case PIPE_LOGICOP_SET:           r = ~0u; break;
+   default:                         r = sv; break;
+   }
+   return lp_lgpu_bv_from_bits(t, r);
+}
+
+/* The blend_aos build context (lp_bld_blend_aos.c): the domain
+ * vectors plus the lazily computed complement/saturate vectors. */
+struct lp_lgpu_factor_ctx {
+   const struct lp_lgpu_bv_type *t;
+   struct lp_lgpu_bv src[4];
+   struct lp_lgpu_bv dst[4];
+   struct lp_lgpu_bv cst[4];
+   struct lp_lgpu_bv src_alpha_v[4]; /* separate alpha broadcast, or src */
+   struct lp_lgpu_bv cst_alpha_v[4]; /* separate alpha broadcast, or cst */
+   bool has_dst_alpha;
+   unsigned alpha_swizzle;           /* PIPE_SWIZZLE_NONE when in-vector */
+   struct lp_lgpu_bv inv_src[4], inv_dst[4], inv_cst[4], inv_cst_alpha[4];
+   struct lp_lgpu_bv saturate[4];
+   bool inv_src_ok, inv_dst_ok, inv_cst_ok, inv_cst_alpha_ok, saturate_ok;
+};
+
+static void
+lp_lgpu_bv_copy4(struct lp_lgpu_bv *dst, const struct lp_lgpu_bv *src)
+{
+   for (unsigned j = 0; j < 4; j++)
+      dst[j] = src[j];
+}
+
+static void
+lp_lgpu_bv_broadcast4(struct lp_lgpu_bv *dst, struct lp_lgpu_bv v)
+{
+   for (unsigned j = 0; j < 4; j++)
+      dst[j] = v;
+}
+
+/* lp_build_blend_factor_unswizzled (lp_bld_blend_aos.c). */
+static void
+lp_lgpu_factor_unswizzled(struct lp_lgpu_factor_ctx *c, unsigned factor,
+                          bool alpha, struct lp_lgpu_bv *out)
+{
+   const struct lp_lgpu_bv_type *t = c->t;
+   switch (factor) {
+   case PIPE_BLENDFACTOR_ZERO:
+      lp_lgpu_bv_broadcast4(out, lp_lgpu_bv_zero(t));
+      return;
+   case PIPE_BLENDFACTOR_ONE:
+      lp_lgpu_bv_broadcast4(out, lp_lgpu_bv_one(t));
+      return;
+   case PIPE_BLENDFACTOR_SRC_COLOR:
+      lp_lgpu_bv_copy4(out, c->src);
+      return;
+   case PIPE_BLENDFACTOR_SRC_ALPHA:
+      lp_lgpu_bv_copy4(out, c->src_alpha_v);
+      return;
+   case PIPE_BLENDFACTOR_DST_COLOR:
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+      lp_lgpu_bv_copy4(out, c->dst);
+      return;
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+      if (alpha) {
+         lp_lgpu_bv_broadcast4(out, lp_lgpu_bv_one(t));
+         return;
+      }
+      if (!c->saturate_ok) {
+         c->saturate_ok = true;
+         for (unsigned j = 0; j < 4; j++) {
+            if (!c->has_dst_alpha) {
+               c->saturate[j] = lp_lgpu_bv_min(t, c->src_alpha_v[j],
+                                               lp_lgpu_bv_zero(t));
+            } else if (t->norm && t->sign) {
+               struct lp_lgpu_bv m = lp_lgpu_bv_max(t, lp_lgpu_bv_zero(t),
+                                                    c->dst[j]);
+               m = lp_lgpu_bv_comp(t, m);
+               c->saturate[j] = lp_lgpu_bv_min(t, c->src_alpha_v[j], m);
+            } else {
+               if (!c->inv_dst_ok) {
+                  c->inv_dst_ok = true;
+                  for (unsigned k = 0; k < 4; k++)
+                     c->inv_dst[k] = lp_lgpu_bv_comp(t, c->dst[k]);
+               }
+               c->saturate[j] = lp_lgpu_bv_min(t, c->src_alpha_v[j],
+                                               c->inv_dst[j]);
+            }
+         }
+      }
+      lp_lgpu_bv_copy4(out, c->saturate);
+      return;
+   case PIPE_BLENDFACTOR_CONST_COLOR:
+      lp_lgpu_bv_copy4(out, c->cst);
+      return;
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+      lp_lgpu_bv_copy4(out, c->cst_alpha_v);
+      return;
+   case PIPE_BLENDFACTOR_SRC1_COLOR:
+      /* Dual-source: unreachable (the translator declines DATA1
+       * stores); src1 is aliased to src by the caller. */
+      lp_lgpu_bv_copy4(out, c->src);
+      return;
+   case PIPE_BLENDFACTOR_SRC1_ALPHA:
+      lp_lgpu_bv_copy4(out, c->src_alpha_v);
+      return;
+   case PIPE_BLENDFACTOR_INV_SRC_COLOR:
+      if (!c->inv_src_ok) {
+         c->inv_src_ok = true;
+         for (unsigned j = 0; j < 4; j++)
+            c->inv_src[j] = lp_lgpu_bv_comp(t, c->src[j]);
+      }
+      lp_lgpu_bv_copy4(out, c->inv_src);
+      return;
+   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
+      if (!c->inv_src_ok) {
+         c->inv_src_ok = true;
+         for (unsigned j = 0; j < 4; j++)
+            c->inv_src[j] = lp_lgpu_bv_comp(t, c->src[j]);
+      }
+      /* inv_src_alpha is comp(src_alpha), cached in the same field
+       * family in the native code (bld->inv_src_alpha is separate
+       * there; the value is comp of the src_alpha vector). */
+      for (unsigned j = 0; j < 4; j++)
+         out[j] = lp_lgpu_bv_comp(t, c->src_alpha_v[j]);
+      return;
+   case PIPE_BLENDFACTOR_INV_DST_COLOR:
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+      if (!c->inv_dst_ok) {
+         c->inv_dst_ok = true;
+         for (unsigned j = 0; j < 4; j++)
+            c->inv_dst[j] = lp_lgpu_bv_comp(t, c->dst[j]);
+      }
+      lp_lgpu_bv_copy4(out, c->inv_dst);
+      return;
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
+      if (!c->inv_cst_ok) {
+         c->inv_cst_ok = true;
+         for (unsigned j = 0; j < 4; j++)
+            c->inv_cst[j] = lp_lgpu_bv_comp(t, c->cst[j]);
+      }
+      lp_lgpu_bv_copy4(out, c->inv_cst);
+      return;
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+      if (!c->inv_cst_alpha_ok) {
+         c->inv_cst_alpha_ok = true;
+         for (unsigned j = 0; j < 4; j++)
+            c->inv_cst_alpha[j] = lp_lgpu_bv_comp(t, c->cst_alpha_v[j]);
+      }
+      lp_lgpu_bv_copy4(out, c->inv_cst_alpha);
+      return;
+   case PIPE_BLENDFACTOR_INV_SRC1_COLOR:
+      for (unsigned j = 0; j < 4; j++)
+         out[j] = lp_lgpu_bv_comp(t, c->src[j]);
+      return;
+   case PIPE_BLENDFACTOR_INV_SRC1_ALPHA:
+      for (unsigned j = 0; j < 4; j++)
+         out[j] = lp_lgpu_bv_comp(t, c->src_alpha_v[j]);
+      return;
+   default:
+      lp_lgpu_bv_broadcast4(out, lp_lgpu_bv_zero(t));
+      return;
+   }
+}
+
+/* lp_build_blend_factor_swizzle's class: RGBA keeps the vector,
+ * AAAA broadcasts the alpha element. */
+static bool
+lp_lgpu_factor_is_aaaa(unsigned factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_SRC_ALPHA:
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+   case PIPE_BLENDFACTOR_SRC1_ALPHA:
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_SRC1_ALPHA:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* lp_build_blend_factor (lp_bld_blend_aos.c). */
+static void
+lp_lgpu_factor_full(struct lp_lgpu_factor_ctx *c, unsigned rgb_factor,
+                    unsigned alpha_factor, unsigned alpha_swizzle,
+                    unsigned num_channels, struct lp_lgpu_bv *out)
+{
+   if (alpha_swizzle == PIPE_SWIZZLE_X && num_channels == 1) {
+      lp_lgpu_factor_unswizzled(c, alpha_factor, true, out);
+      return;
+   }
+   struct lp_lgpu_bv rgb_[4];
+   lp_lgpu_factor_unswizzled(c, rgb_factor, false, rgb_);
+   if (alpha_swizzle == PIPE_SWIZZLE_NONE) {
+      lp_lgpu_bv_copy4(out, rgb_);
+      return;
+   }
+   struct lp_lgpu_bv alpha_[4];
+   lp_lgpu_factor_unswizzled(c, alpha_factor, true, alpha_);
+   if (lp_lgpu_factor_is_aaaa(rgb_factor))
+      lp_lgpu_bv_broadcast4(rgb_, rgb_[alpha_swizzle]);
+   rgb_[alpha_swizzle] = alpha_[alpha_swizzle];
+   lp_lgpu_bv_copy4(out, rgb_);
+}
+
+/* lp_build_blend_aos (lp_bld_blend_aos.c), for one texel. The
+ * context's alpha_swizzle / has_dst_alpha were resolved by the
+ * caller exactly as the native function resolves them. */
+static void
+lp_lgpu_blend_aos(struct lp_lgpu_factor_ctx *c,
+                  const struct pipe_blend_state *blend,
+                  const struct pipe_rt_blend_state *st,
+                  const unsigned char *bswizzle, unsigned nr_channels,
+                  const struct util_format_description *desc,
+                  struct lp_lgpu_bv *result)
+{
+   const struct lp_lgpu_bv_type *t = c->t;
+   const unsigned alpha_swizzle = c->alpha_swizzle;
+   if (blend->logicop_enable) {
+      if (!t->floating) {
+         for (unsigned j = 0; j < nr_channels; j++)
+            result[j] = lp_lgpu_bv_logicop(t, blend->logicop_func,
+                                           c->src[j], c->dst[j]);
+      } else {
+         lp_lgpu_bv_copy4(result, c->src);
+      }
+   } else if (!st->blend_enable) {
+      lp_lgpu_bv_copy4(result, c->src);
+   } else {
+      const bool rgb_alpha_same =
+         (st->rgb_src_factor == st->rgb_dst_factor &&
+          st->alpha_src_factor == st->alpha_dst_factor) ||
+         nr_channels == 1;
+      const bool alpha_only =
+         nr_channels == 1 && alpha_swizzle == PIPE_SWIZZLE_X;
+      struct lp_lgpu_bv src_factor[4], dst_factor[4];
+      lp_lgpu_factor_full(c, st->rgb_src_factor, st->alpha_src_factor,
+                          alpha_swizzle, nr_channels, src_factor);
+      lp_lgpu_factor_full(c, st->rgb_dst_factor, st->alpha_dst_factor,
+                          alpha_swizzle, nr_channels, dst_factor);
+      lp_lgpu_bv_blend(t, st->rgb_func,
+                       alpha_only ? st->alpha_src_factor : st->rgb_src_factor,
+                       alpha_only ? st->alpha_dst_factor : st->rgb_dst_factor,
+                       c->src, c->dst, src_factor, dst_factor,
+                       rgb_alpha_same, nr_channels, result);
+      const bool snorm_split = t->norm && t->sign &&
+         (lp_lgpu_factor_is_inverse(st->rgb_src_factor) !=
+          lp_lgpu_factor_is_inverse(st->alpha_src_factor) ||
+          lp_lgpu_factor_is_inverse(st->rgb_dst_factor) !=
+          lp_lgpu_factor_is_inverse(st->alpha_dst_factor));
+      if ((st->rgb_func != st->alpha_func || snorm_split) &&
+          nr_channels > 1 && alpha_swizzle != PIPE_SWIZZLE_NONE) {
+         struct lp_lgpu_bv ares[4];
+         lp_lgpu_bv_blend(t, st->alpha_func, st->alpha_src_factor,
+                          st->alpha_dst_factor, c->src, c->dst,
+                          src_factor, dst_factor, rgb_alpha_same,
+                          nr_channels, ares);
+         result[alpha_swizzle] = ares[alpha_swizzle];
+      }
+   }
+   if (!util_format_colormask_full(desc, st->colormask)) {
+      for (unsigned j = 0; j < nr_channels; j++)
+         if (!(bswizzle[j] < 4 && (st->colormask & (1u << bswizzle[j]))))
+            result[j] = c->dst[j];
+   }
+}
+/* ------------------------------------------------------------------ */
+/* Conversions between shader/JIT values and the blend domain: the    */
+/* generic lp_build_conv path (lp_bld_conv.c), scale_bits             */
+/* (lp_state_fs.c) and the sRGB decode (lp_bld_format_srgb.c).        */
+/* ------------------------------------------------------------------ */
+
+/* lp_build_clamp via lp_build_max/min: NaN passes through (the
+ * float->snorm evidence: a NaN reaches iround and becomes the
+ * saturating pack's -2^(w-1)). */
+static float
+lp_lgpu_clampf(float x, float lo, float hi)
+{
+   if (!isnan(x)) {
+      x = fmaxf(x, lo);
+      x = fminf(x, hi);
+   }
+   return x;
+}
+
+/* lp_const_min / lp_const_max for an integer blend type, in the
+ * float units the conversion thresholds are built in. */
+static float
+lp_lgpu_bv_dst_min_f(const struct lp_lgpu_bv_type *t)
+{
+   if (t->norm)
+      return t->sign ? -1.0f : 0.0f;
+   if (t->sign)
+      return (float)(-(double)(1ull << (t->width - 1)));
+   return 0.0f;
+}
+
+static float
+lp_lgpu_bv_dst_max_f(const struct lp_lgpu_bv_type *t)
+{
+   if (t->norm)
+      return 1.0f;
+   if (t->sign)
+      return (float)((double)((1ull << (t->width - 1)) - 1));
+   return (float)((double)((1ull << t->width) - 1));
+}
+
+/* Float -> blend domain (lp_build_conv, generic path). */
+static struct lp_lgpu_bv
+lp_lgpu_bv_from_float(const struct lp_lgpu_bv_type *t, float x)
+{
+   struct lp_lgpu_bv v = { 0.0f, 0 };
+   if (t->floating) {
+      v.f = x;
+      return v;
+   }
+   x = lp_lgpu_clampf(x, lp_lgpu_bv_dst_min_f(t), lp_lgpu_bv_dst_max_f(t));
+   if (!t->sign && t->norm) {
+      /* lp_build_clamped_float_to_unsigned_norm */
+      const unsigned w = t->width;
+      if (w <= 23) {
+         float y = x * (float)(((1ull << w) - 1) / (double)(1ull << w));
+         y += (float)(1u << (23 - w));
+         uint32_t bits;
+         memcpy(&bits, &y, sizeof bits);
+         v.i = (int32_t)(bits & ((1u << w) - 1));
+      } else {
+         /* w == 24 (wider widths do not occur for color formats) */
+         v.i = (int32_t)rintf(x * (float)((1u << 24) - 1));
+      }
+      return v;
+   }
+   const float y = x * (t->norm
+      ? (float)((1u << (t->width - 1)) - 1) : 1.0f);
+   if (t->sign && t->norm) {
+      return lp_lgpu_bv_pack2_sat(t, (int32_t)rintf(y));
+   }
+   /* Pure integer: FPToSI with x86 semantics, then the resize's
+    * saturating pack where the width narrows. */
+   int32_t iv;
+   if (isnan(y) || y >= 2147483648.0f || y < -2147483648.0f)
+      iv = INT32_MIN;
+   else
+      iv = (int32_t)y;
+   if (t->width < 32) {
+      if (t->sign) {
+         return lp_lgpu_bv_pack2_sat(t, iv);
+      }
+      const int64_t hi = (1ll << t->width) - 1;
+      const int64_t c = iv < 0 ? 0 : (iv > hi ? hi : iv);
+      v.i = (int32_t)c;
+      return v;
+   }
+   v.i = iv;
+   return v;
+}
+
+/* Integer -> blend domain (lp_build_conv int->int: clamp to the
+ * destination range, then resize). Pure-integer blend types are
+ * never normalized. */
+static struct lp_lgpu_bv
+lp_lgpu_bv_from_int(const struct lp_lgpu_bv_type *t, int32_t v, bool src_sign)
+{
+   const int64_t sv = src_sign ? (int64_t)v : (int64_t)(uint32_t)v;
+   int64_t lo, hi;
+   if (t->sign) {
+      lo = -(1ll << (t->width - 1));
+      hi = (1ll << (t->width - 1)) - 1;
+   } else {
+      lo = 0;
+      hi = (int64_t)((1ull << t->width) - 1);
+   }
+   struct lp_lgpu_bv r = { 0.0f, 0 };
+   r.i = (int32_t)(sv < lo ? lo : (sv > hi ? hi : sv));
+   return r;
+}
+
+/* scale_bits (lp_state_fs.c), on raw patterns. src_sign is the
+ * sign of the type the value is carried in (it only gates the
+ * rounding term of the large-ratio downscale). */
+static uint32_t
+lp_lgpu_scale_bits(unsigned src_bits, unsigned dst_bits, uint32_t src,
+                   bool src_sign)
+{
+   if (src_bits == 0 || dst_bits == 0)
+      return 0;   /* a zero-size channel carries no bits */
+   if (dst_bits < src_bits) {
+      const unsigned delta = src_bits - dst_bits;
+      if (delta <= dst_bits) {
+         if (dst_bits == 4) {
+            const float f = (float)src *
+               (float)(1.0 / (double)((1ull << src_bits) - 1));
+            float y = f * (float)(15.0 / 16.0);
+            y += (float)(1u << (23 - 4));
+            uint32_t bits;
+            memcpy(&bits, &y, sizeof bits);
+            return bits & 0xfu;
+         }
+         return src >> delta;
+      }
+      uint32_t r = src >> dst_bits;
+      r *= (1u << dst_bits) - 1;
+      if (!src_sign)
+         r += 1u << (delta - 1);
+      return r >> delta;
+   }
+   if (dst_bits > src_bits) {
+      const unsigned db = dst_bits - src_bits;
+      uint32_t r = src << db;
+      if (db <= src_bits) {
+         r |= src >> (src_bits - db);
+      } else {
+         for (unsigned n = src_bits; n < dst_bits; n *= 2)
+            r |= r >> n;
+      }
+      return r;
+   }
+   return src;
+}
+
+/* lp_build_srgb_to_linear (lp_bld_format_srgb.c) for an 8-bit
+ * channel: the polynomial form with FMA evaluation. */
+static float
+lp_lgpu_srgb_to_linear(uint32_t byte)
+{
+   const float srcf = (float)byte;
+   const float part_lin = srcf * (1.0f / (12.6f * 255.0f));
+   const float c0 = 0.0023f;
+   const float c1 = 0.0030f / 255.0f;
+   const float c2 = 0.6935f / (255.0f * 255.0f);
+   const float c3 = 0.3012f / (255.0f * 255.0f * 255.0f);
+   const float x2 = srcf * srcf;
+   const float odd = fmaf(x2, c3, c1);
+   const float even = fmaf(x2, c2, c0);
+   const float part_pow = fmaf(odd, srcf, even);
+   return srcf <= 15.0f ? part_lin : part_pow;
+}
+
+/* Exact half -> float (the _mesa_half_to_float bit construction). */
+static float
+lp_lgpu_half_to_float(uint32_t h)
+{
+   const uint32_t sign = (h >> 15) & 1;
+   const uint32_t exp = (h >> 10) & 0x1f;
+   const uint32_t mant = h & 0x3ff;
+   uint32_t bits;
+   if (exp == 0) {
+      if (mant == 0) {
+         bits = sign << 31;
+      } else {
+         int e = -14;
+         uint32_t m = mant;
+         while (!(m & 0x400)) {
+            m <<= 1;
+            e--;
+         }
+         bits = (sign << 31) | ((uint32_t)(e + 127) << 23) |
+                ((m & 0x3ff) << 13);
+      }
+   } else if (exp == 31) {
+      bits = (sign << 31) | 0x7f800000u | (mant << 13);
+   } else {
+      bits = (sign << 31) | ((exp - 15 + 127) << 23) | (mant << 13);
+   }
+   float f;
+   memcpy(&f, &bits, sizeof f);
+   return f;
+}
+
+static uint32_t
+lp_lgpu_texel_channel(const uint8_t *texel,
+                      const struct util_format_channel_description *ch)
+{
+   if (ch->size == 0)
+      return 0;
+   const unsigned byte_off = ch->shift / 8;
+   const unsigned bit_off = ch->shift % 8;
+   uint64_t window = 0;
+   for (unsigned b = 0; b < 8 && byte_off + b < 16; b++)
+      window |= (uint64_t)texel[byte_off + b] << (8 * b);
+   return (uint32_t)((window >> bit_off) & ((1ull << ch->size) - 1));
+}
+
+static void
+lp_lgpu_texel_insert(uint8_t *texel,
+                     const struct util_format_channel_description *ch,
+                     uint32_t v)
+{
+   if (ch->size == 0)
+      return;
+   const unsigned byte_off = ch->shift / 8;
+   const unsigned bit_off = ch->shift % 8;
+   uint64_t window = 0;
+   for (unsigned b = 0; b < 8 && byte_off + b < 16; b++)
+      window |= (uint64_t)texel[byte_off + b] << (8 * b);
+   const uint64_t mask = ((1ull << ch->size) - 1) << bit_off;
+   window = (window & ~mask) | (((uint64_t)v << bit_off) & mask);
+   for (unsigned b = 0; b < 8 && byte_off + b < 16; b++)
+      texel[byte_off + b] = (uint8_t)(window >> (8 * b));
+}
+/* ------------------------------------------------------------------ */
+/* The per-output epilogue: the variant-static resolution (blend      */
+/* type, the local swizzle, channel counts, the converted blend      */
+/* constant) computed once per launch, and the per-lane               */
+/* read-modify-write the commit runs through it.                      */
+/* ------------------------------------------------------------------ */
+
+struct lp_lgpu_epi_rt {
+   bool active;
+   bool srgb;
+   bool is_arith;
+   bool pure_int;
+   struct lp_lgpu_bv_type bt;
+   unsigned char bswizzle[4];
+   unsigned nr_channels;    /* the blend vector length */
+   bool has_alpha;
+   unsigned alpha_swizzle;  /* PIPE_SWIZZLE_NONE when has_alpha */
+   bool has_dst_alpha;
+   struct lp_lgpu_bv const_v[4];
+   struct lp_lgpu_bv const_alpha;
+   const struct pipe_rt_blend_state *st;
+   const struct util_format_description *desc;
+   enum pipe_format fmt;
+};
+
+static bool
+lp_lgpu_is_arithmetic_format(const struct util_format_description *desc)
+{
+   bool arith = false;
+   for (unsigned i = 0; i < desc->nr_channels; ++i) {
+      arith |= desc->channel[i].size != desc->channel[0].size;
+      arith |= (desc->channel[i].size % 8) != 0;
+   }
+   return arith;
+}
+
+/* lp_blend_type_from_format_desc (lp_state_fs.c). */
+static void
+lp_lgpu_blend_type(const struct util_format_description *desc,
+                   struct lp_lgpu_bv_type *bt)
+{
+   if (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB) {
+      /* format_expands_to_float_soa: sRGB (the R11G11B10_FLOAT
+       * member of that class is refused at the gate). */
+      bt->floating = true;
+      bt->sign = true;
+      bt->norm = false;
+      bt->width = 32;
+      return;
+   }
+   const int chan = util_format_get_first_non_void_channel(desc->format);
+   bt->floating = desc->channel[chan].type == UTIL_FORMAT_TYPE_FLOAT;
+   bt->sign = desc->channel[chan].type != UTIL_FORMAT_TYPE_UNSIGNED;
+   bt->norm = desc->channel[chan].normalized;
+   unsigned w = desc->channel[chan].size;
+   for (unsigned i = 1; i < desc->nr_channels; ++i)
+      if (desc->channel[i].size > w)
+         w = desc->channel[i].size;
+   if (bt->floating)
+      bt->width = 32;
+   else if (w <= 8)
+      bt->width = 8;
+   else if (w <= 16)
+      bt->width = 16;
+   else
+      bt->width = 32;
+}
+
+static void
+lp_lgpu_epi_setup_rt(struct lp_lgpu_epi_rt *e, unsigned rt,
+                     const float *blend_color)
+{
+   const struct pipe_blend_state *blend = &lp_lgpu_fs_key_blend;
+   e->fmt = lp_lgpu_fs_key_cbuf_format[rt];
+   e->desc = util_format_description(e->fmt);
+   e->st = &blend->rt[rt];
+   const struct util_format_description *desc = e->desc;
+   e->active = blend->logicop_enable || e->st->blend_enable ||
+               !util_format_colormask_full(desc, e->st->colormask);
+   if (!e->active)
+      return;
+   e->srgb = desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB;
+   e->pure_int = util_format_is_pure_integer(e->fmt);
+   lp_lgpu_blend_type(desc, &e->bt);
+   e->is_arith = lp_lgpu_is_arithmetic_format(desc) && !e->bt.floating;
+   /* The local swizzle and channel counts, exactly as
+    * generate_unswizzled_blend computes them (channel-indexed:
+    * bswizzle[chan] = the component the channel carries). */
+   bool pad_inline;
+   unsigned dst_channels = 0;
+   bool has_alpha = false;
+   if (e->srgb) {
+      e->bswizzle[0] = 0;
+      e->bswizzle[1] = 1;
+      e->bswizzle[2] = 2;
+      e->bswizzle[3] = 3;
+      dst_channels = 4;
+      has_alpha = true;
+      pad_inline = true;
+   } else {
+      for (unsigned i = 0; i < 4; i++)
+         e->bswizzle[i] = 7;    /* LP_BLD_SWIZZLE_DONTCARE */
+      for (unsigned i = 0; i < TGSI_NUM_CHANNELS; ++i) {
+         if (desc->swizzle[i] >= TGSI_NUM_CHANNELS)
+            continue;
+         if (e->bswizzle[desc->swizzle[i]] < TGSI_NUM_CHANNELS)
+            continue;
+         if (dst_channels >= desc->nr_channels)
+            continue;
+         e->bswizzle[desc->swizzle[i]] = i;
+         ++dst_channels;
+         if (i == 3)
+            has_alpha = true;
+      }
+      if (dst_channels == 3) {
+         for (unsigned i = 0; i < TGSI_NUM_CHANNELS; i++)
+            if (e->bswizzle[i] > TGSI_NUM_CHANNELS)
+               e->bswizzle[i] = 3;
+         if (desc->nr_channels == 4) {
+            dst_channels = 4;
+            has_alpha = true;
+         }
+      }
+      pad_inline = lp_lgpu_is_arithmetic_format(desc);
+   }
+   e->nr_channels = pad_inline ? 4 : dst_channels;
+   e->has_alpha = has_alpha;
+   if (has_alpha) {
+      /* blend_aos searches the local swizzle for the channel
+       * carrying W when no separate alpha vector is provided. */
+      e->alpha_swizzle = PIPE_SWIZZLE_NONE;
+      for (unsigned j = 0; j < 4; j++)
+         if (e->bswizzle[j] == PIPE_SWIZZLE_W)
+            e->alpha_swizzle = j;
+      e->has_dst_alpha = desc->swizzle[3] <= PIPE_SWIZZLE_W;
+   } else {
+      e->alpha_swizzle = PIPE_SWIZZLE_NONE;
+      e->has_dst_alpha = false;
+   }
+   /* The blend constant, converted once (lp_build_conv from the
+    * float context value into the blend type, then swizzled by
+    * the local swizzle; sRGB clamps to [0, 1] after conversion). */
+   for (unsigned j = 0; j < e->nr_channels; j++) {
+      float bc = blend_color[e->bswizzle[j]];
+      e->const_v[j] = e->srgb
+         ? lp_lgpu_bv_from_float(&e->bt, lp_lgpu_clampf(bc, 0.0f, 1.0f))
+         : lp_lgpu_bv_from_float(&e->bt, bc);
+   }
+   if (!has_alpha)
+      e->const_alpha = lp_lgpu_bv_from_float(&e->bt, blend_color[3]);
+}
+
+static struct lp_lgpu_bv
+lp_lgpu_epi_src_value(const struct lp_lgpu_epi_rt *e, uint32_t word)
+{
+   if (e->pure_int)
+      return lp_lgpu_bv_from_int(&e->bt, (int32_t)word, e->bt.sign);
+   float f;
+   memcpy(&f, &word, sizeof f);
+   return lp_lgpu_bv_from_float(&e->bt, f);
+}
+
+/* The epilogue store for one lane: read the destination texel,
+ * build the domain vectors, run lp_build_blend_aos, write back. */
+static void
+lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
+                  const uint32_t rgba[4], unsigned blocksize)
+{
+   const struct util_format_description *desc = e->desc;
+   uint8_t texel[16] = { 0 };
+   memcpy(texel, dst_ptr, blocksize);
+   struct lp_lgpu_factor_ctx c;
+   memset(&c, 0, sizeof c);
+   c.t = &e->bt;
+   c.alpha_swizzle = e->alpha_swizzle;
+   c.has_dst_alpha = e->has_dst_alpha;
+   const struct lp_lgpu_bv alpha_src =
+      lp_lgpu_epi_src_value(e, rgba[3]);
+   if (e->srgb) {
+      for (unsigned comp = 0; comp < 4; comp++) {
+         const unsigned chan = desc->swizzle[comp];
+         float v;
+         if (chan >= 4) {
+            v = chan == 4 ? 0.0f : 1.0f;
+         } else {
+            const uint32_t raw = lp_lgpu_texel_channel(texel,
+                                                       &desc->channel[chan]);
+            v = desc->swizzle[3] == chan
+               ? raw * (float)(1.0 / 255.0)
+               : lp_lgpu_srgb_to_linear(raw);
+         }
+         c.dst[comp].f = v;
+         c.dst[comp].i = 0;
+         float x;
+         memcpy(&x, &rgba[comp], sizeof x);
+         /* lp_build_clamp_zero_one_nanzero on the shader color. */
+         c.src[comp].f = isnan(x) ? 0.0f : fmaxf(0.0f, fminf(1.0f, x));
+         c.src[comp].i = 0;
+      }
+   } else if (e->bt.floating) {
+      for (unsigned j = 0; j < 4; j++) {
+         c.dst[j] = lp_lgpu_bv_one(&e->bt);
+         c.src[j] = alpha_src;
+      }
+      for (unsigned j = 0; j < e->nr_channels; j++) {
+         const uint32_t raw = lp_lgpu_texel_channel(texel,
+                                                    &desc->channel[j]);
+         if (desc->channel[j].size == 32) {
+            memcpy(&c.dst[j].f, &raw, sizeof raw);
+         } else {
+            c.dst[j].f = lp_lgpu_half_to_float(raw);
+         }
+         c.dst[j].i = 0;
+         float x;
+         const uint32_t word = rgba[e->bswizzle[j]];
+         memcpy(&x, &word, sizeof x);
+         c.src[j].f = x;
+         c.src[j].i = 0;
+      }
+   } else {
+      for (unsigned j = 0; j < 4; j++) {
+         c.dst[j] = lp_lgpu_bv_one(&e->bt);
+         c.src[j] = alpha_src;
+      }
+      for (unsigned j = 0; j < e->nr_channels; j++) {
+         uint32_t raw = lp_lgpu_texel_channel(texel, &desc->channel[j]);
+         if (e->is_arith && e->bt.norm)
+            raw = lp_lgpu_scale_bits(desc->channel[j].size, e->bt.width,
+                                     raw, e->bt.sign);
+         c.dst[j] = lp_lgpu_bv_from_bits(&e->bt, raw);
+         c.src[j] = lp_lgpu_epi_src_value(e, rgba[e->bswizzle[j]]);
+      }
+   }
+   if (e->has_alpha) {
+      lp_lgpu_bv_copy4(c.src_alpha_v, c.src);
+      lp_lgpu_bv_copy4(c.cst_alpha_v, e->const_v);
+   } else {
+      lp_lgpu_bv_broadcast4(c.src_alpha_v, alpha_src);
+      lp_lgpu_bv_broadcast4(c.cst_alpha_v, e->const_alpha);
+   }
+   lp_lgpu_bv_copy4(c.cst, e->const_v);
+   struct lp_lgpu_bv result[4];
+   lp_lgpu_blend_aos(&c, &lp_lgpu_fs_key_blend, e->st, e->bswizzle,
+                     e->nr_channels, desc, result);
+   if (e->srgb || e->bt.floating) {
+      uint32_t out[4];
+      for (unsigned comp = 0; comp < 4; comp++)
+         out[comp] = rgba[comp];
+      for (unsigned j = 0; j < e->nr_channels; j++) {
+         const float f = result[j].f;
+         memcpy(&out[e->bswizzle[j]], &f, sizeof f);
+      }
+      lp_lgpu_pack_rgba(e->fmt, dst_ptr, out);
+      return;
+   }
+   uint8_t out_texel[16];
+   memcpy(out_texel, texel, sizeof out_texel);
+   for (unsigned j = 0; j < e->nr_channels; j++) {
+      uint32_t v = lp_lgpu_bv_bits(&e->bt, result[j]);
+      const struct util_format_channel_description *ch = &desc->channel[j];
+      if (e->is_arith) {
+         if (e->bt.norm) {
+            v = lp_lgpu_scale_bits(e->bt.width, ch->size, v, e->bt.sign);
+         } else if (ch->size < e->bt.width) {
+            const uint32_t mx = (1u << ch->size) - 1;
+            if (v > mx)
+               v = mx;
+         }
+      }
+      lp_lgpu_texel_insert(out_texel, ch, v);
+   }
+   memcpy(dst_ptr, out_texel, blocksize);
+}
+
 void
 lp_lgpu_frag_func(const struct lp_jit_context *context,
                   const struct lp_jit_resources *res,
@@ -1168,6 +2408,19 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       thread_data->ps_invocations += total;
    } else {
       thread_data->ps_invocations += __builtin_popcount(stamp_mask);
+   }
+
+   /* Gates B-OCC, placement (a): with a genuine early depth test
+    * the native count runs here, inside the first sample loop,
+    * on the post-early-test mask (lp_state_fs.c:1019); discards,
+    * alpha-to-coverage and the sample mask do not reduce it. */
+   if (lp_lgpu_fs_key_occlusion &&
+       (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST) &&
+       !(lp_lgpu_fs_zs_mode & LP_LGPU_ZS_INFERRED)) {
+      unsigned vis = 0;
+      for (unsigned s = 0; s < nr_samples; s++)
+         vis += __builtin_popcount(group_mask[s]);
+      thread_data->vis_counter += vis;
    }
 
    if (!stamp_mask) {
@@ -1422,6 +2675,16 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * single-sample CENTROID/AT_SAMPLE evaluations off the
     * native point. */
    const bool per_sample = lp_lgpu_fs_min_samples > 1;
+   /* Gates B-EPI: the per-output epilogue descriptors, resolved
+    * once per launch from the variant key's blend state. */
+   struct lp_lgpu_epi_rt epi[PIPE_MAX_COLOR_BUFS];
+   memset(epi, 0, sizeof epi);
+   if (context)
+      for (unsigned rt = 0; rt < PIPE_MAX_COLOR_BUFS; rt++)
+         if (lp_lgpu_fs_key_cbuf_format[rt] != PIPE_FORMAT_NONE)
+            lp_lgpu_epi_setup_rt(&epi[rt], rt, context->f_blend_color);
+   const bool a2c_active = lp_lgpu_fs_key_blend.alpha_to_coverage;
+
    const unsigned nr_iterations = per_sample ? nr_samples : 1;
    float cent_dx[16] = { 0 }, cent_dy[16] = { 0 };
    if (nr_samples > 1) {
@@ -1563,9 +2826,50 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
        * reduced by the late depth/stencil test when the placement
        * has one. The deferred early placement writes its stashed
        * texel words under exactly this mask. */
+      /* Gates B-EPI: alpha-to-coverage survival, a lane mask per
+       * sample, computed from the raw shader alpha of output 0
+       * (the alpha_to_one fixup does not apply) with the native
+       * dither applied first; native folds it into the mask the
+       * late depth test and the stores consume
+       * (lp_state_fs.c:1187, lp_bld_blend.c). Tier 2 keeps only
+       * the current iteration's sample meaningful. */
+      uint32_t a2c_mask[LP_MAX_SAMPLES];
+      for (unsigned s = 0; s < LP_MAX_SAMPLES; s++)
+         a2c_mask[s] = ~0u;
+      if (a2c_active) {
+         const bool dither =
+            lp_lgpu_fs_key_blend.alpha_to_coverage_dither;
+         const float step = (float)(1.0 / (double)lp_lgpu_fs_nr_samples);
+         for (unsigned i = 0; i < 16; i++) {
+            float alpha = w.rt_color[0][i][3];
+            if (dither) {
+               static const float thr[4] =
+                  { 0.125f, 0.625f, 0.875f, 0.375f };
+               const unsigned dx = (i & 1) + ((i & 4) >> 1);
+               const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+               const unsigned dix =
+                  ((x + dx) & 1) | (((y + dy) & 1) << 1);
+               alpha -= thr[dix] / (float)lp_lgpu_fs_nr_samples;
+            }
+            if (nr_samples == 1) {
+               if (!(alpha > (dither ? 0.0f : 0.5f)))
+                  a2c_mask[0] &= ~(1u << i);
+            } else if (!per_sample) {
+               for (unsigned smp = 0; smp < nr_samples; smp++)
+                  if (!(alpha > step * (float)smp))
+                     a2c_mask[smp] &= ~(1u << i);
+            } else {
+               const uint32_t ib = iter;
+               float ref_f;
+               memcpy(&ref_f, &ib, sizeof ref_f);
+               if (!(alpha > step * ref_f))
+                  a2c_mask[iter] &= ~(1u << i);
+            }
+         }
+      }
       uint32_t color_mask[LP_MAX_SAMPLES];
       for (unsigned s = 0; s < nr_samples; s++)
-         color_mask[s] = group_mask[s];
+         color_mask[s] = group_mask[s] & a2c_mask[s];
       if (zs_active) {
          const uint32_t alive = ~w.exec_killed & 0xFFFFu;
          if (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_LATE_TEST) {
@@ -1574,7 +2878,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             for (unsigned s = ls_begin; s < ls_end; s++) {
                uint32_t pm = 0;
                for (unsigned i = 0; i < 16; i++) {
-                  if (!((group_mask[s] & alive) & (1u << i)))
+                  if (!((group_mask[s] & alive & a2c_mask[s]) & (1u << i)))
                      continue;
                   const unsigned dx = (i & 1) + ((i & 4) >> 1);
                   const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
@@ -1603,7 +2907,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             }
          } else {
             for (unsigned s = 0; s < nr_samples; s++)
-               color_mask[s] = group_mask[s] & alive;
+               color_mask[s] = group_mask[s] & alive & a2c_mask[s];
             if ((lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST) &&
                 (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_LATE_WRITE)) {
                for (unsigned s = 0; s < nr_samples; s++) {
@@ -1624,6 +2928,27 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             }
          }
       }
+      /* Gates B-OCC, placement (b): every other placement counts
+       * here, on the final mask, after the body and the late
+       * depth test (lp_state_fs.c:1441). Tier 1 sums the
+       * per-sample masks; tier 2 counts the current iteration's
+       * mask inside its sample loop; the plain case counts the
+       * pixel mask. Discarded lanes are excluded through the
+       * warp's kill mask. */
+      if (lp_lgpu_fs_key_occlusion &&
+          !((lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST) &&
+            !(lp_lgpu_fs_zs_mode & LP_LGPU_ZS_INFERRED))) {
+         const uint32_t alive = ~w.exec_killed & 0xFFFFu;
+         unsigned vis = 0;
+         if (per_sample) {
+            vis = __builtin_popcount(color_mask[iter] & alive);
+         } else {
+            for (unsigned s = 0; s < nr_samples; s++)
+               vis += __builtin_popcount(color_mask[s] & alive);
+         }
+         thread_data->vis_counter += vis;
+      }
+
       /* Color commit, generalized (gates B-RT+B-ZS): every output
        * the key carries, packed through its own format's generic
        * pack entry and bounded by its own sample count -- the
@@ -1672,7 +2997,14 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                      UTIL_FORMAT_TYPE_FLOAT ||
                   cd->channel[cd->swizzle[3]].normalized;
                rgba[3] = float_src ? 0x3f800000u : 1u;
-               lp_lgpu_pack_rgba(cfmt, dst, rgba);
+               if (epi[rt].active)
+                  lp_lgpu_epi_store(&epi[rt], dst, rgba, blocksize);
+               else
+                  lp_lgpu_pack_rgba(cfmt, dst, rgba);
+            } else if (epi[rt].active) {
+               uint32_t rgba[4];
+               memcpy(rgba, w.rt_color[rt][i], sizeof rgba);
+               lp_lgpu_epi_store(&epi[rt], dst, rgba, blocksize);
             } else {
                lp_lgpu_pack_rgba(cfmt, dst, w.rt_color[rt][i]);
             }
