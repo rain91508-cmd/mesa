@@ -202,6 +202,14 @@ struct lp_lgpu_program {
     * output alpha before blending). Set by the install site in
     * lp_state_fs.c, which owns the key. */
    bool fs_alpha_to_one;
+   /* FS depth/stencil placement properties (gates B-RT+B-ZS): the
+    * shader-side inputs to llvmpipe's early/late depth-mode
+    * selection (generate_fs_loop in lp_state_fs.c), captured at
+    * translation time from the NIR info so the FS shim can
+    * reproduce the selection for each variant key it serves. */
+   bool fs_early_fragment_tests; /**< early_fragment_tests || post_depth_coverage */
+   bool fs_late_z_forced;        /**< depth/stencil outputs, fb-fetch output, or writes memory */
+   bool fs_deferred_z_write;     /**< uses discard or writes the sample mask */
    /* Set by a shim the first time it refuses to publish this
     * program for a launch (kind=publish accounting emitted once). */
    bool publish_declined_reported;

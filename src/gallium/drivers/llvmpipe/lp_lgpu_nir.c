@@ -7552,6 +7552,21 @@ out:
    }
 
    struct lp_lgpu_program *prog = codegen(x);
+   if (prog && stage == MESA_SHADER_FRAGMENT) {
+      /* The FS shim's depth/stencil placement (gates B-RT+B-ZS)
+       * reproduces generate_fs_loop's early/late selection, whose
+       * shader-side inputs are these NIR properties. */
+      prog->fs_early_fragment_tests =
+         nir->info.fs.early_fragment_tests ||
+         nir->info.fs.post_depth_coverage;
+      prog->fs_late_z_forced =
+         (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) ||
+         (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL)) ||
+         nir->info.fs.uses_fbfetch_output || nir->info.writes_memory;
+      prog->fs_deferred_z_write =
+         nir->info.fs.uses_discard ||
+         (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
+   }
    LLVMDisposeBuilder(x->bld);
    LLVMDisposeModule(x->mod);
    LLVMContextDispose(x->ctx);

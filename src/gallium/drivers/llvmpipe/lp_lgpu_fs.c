@@ -17,15 +17,19 @@
  * slot 0 channel 3, passed as a dedicated triple), then commits the
  * rtwrite results through the same color buffers the JIT code writes.
  *
- * Supported subset (lp_lgpu_fs_variant_supported): a single
- * R8G8B8A8_UNORM color buffer, no depth/stencil, no blending, no
- * alpha test, no occlusion query. Multisample variants are inside
- * the subset since gates item 6 Phase 2, within the sample
- * envelope the gate states (the color buffer's sample count equal
- * to the coverage count, at most LP_MAX_SAMPLES samples,
- * min_samples 1 or equal to the coverage count); they execute in
- * the native forms described at the mask code below. Translation
- * success is an additional gate at variant creation. */
+ * Supported subset (lp_lgpu_fs_variant_supported): the envelope
+ * lp_lgpu_fs_variant_reasons() states -- since gates B-RT+B-ZS:
+ * any color-buffer count (the population's shaders write output 0
+ * only; further outputs stay untouched), per-output formats in
+ * the commit's pack classes, per-output sample counts up to the
+ * coverage count, and a depth/stencil surface the shim's ZS
+ * machinery implements, with the native depth/stencil test run in
+ * the native placement. Still outside: blending, the alpha test's
+ * kill path beyond the gate's terms, the output epilogue
+ * (colormask / blend / logic-op / alpha-to-coverage), and
+ * occlusion queries. Multisample variants execute in the native
+ * forms described at the mask code below. Translation success is
+ * an additional gate at variant creation. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +53,10 @@
 #include "lp_lgpu_nir.h"
 #include "lp_lgpu_tex.h"
 #include "lgpu_enc.h"
+
+#if defined(__x86_64__) && defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 /* Per-lane stack for translated code (SSA slots / spills). The
  * buffer is registered in each launch's region table and the
@@ -117,6 +125,23 @@ static _Thread_local enum pipe_format
 static _Thread_local unsigned
    lp_lgpu_fs_key_cbuf_nr_samples[PIPE_MAX_COLOR_BUFS];
 
+/* The current variant key's depth/stencil state (gates B-RT+B-ZS):
+ * the ZS test state, the zsbuf format and the native early/late
+ * placement the shim reproduces (the mode selection itself is
+ * lp_lgpu_zs_mode_for() below, computed in prepare() from the key
+ * and the program's recorded NIR properties). */
+static _Thread_local struct lp_depth_state lp_lgpu_fs_key_depth;
+static _Thread_local struct pipe_stencil_state
+   lp_lgpu_fs_key_stencil[2];
+static _Thread_local enum pipe_format lp_lgpu_fs_key_zsbuf_format;
+static _Thread_local bool lp_lgpu_fs_key_depth_clamp;
+static _Thread_local bool lp_lgpu_fs_key_restrict_depth;
+static _Thread_local unsigned lp_lgpu_fs_zs_mode;
+
+static unsigned lp_lgpu_zs_mode_for(
+   const struct lp_fragment_shader_variant_key *key,
+   const struct lp_lgpu_program *prog);
+
 void
 lp_lgpu_fs_prepare(const void *prog,
                    const struct lp_fragment_shader_variant_key *key,
@@ -136,6 +161,21 @@ lp_lgpu_fs_prepare(const void *prog,
       lp_lgpu_fs_key_cbuf_nr_samples[i] =
          key ? key->cbuf_nr_samples[i] : 1;
    }
+   if (key) {
+      lp_lgpu_fs_key_depth = key->depth;
+      lp_lgpu_fs_key_stencil[0] = key->stencil[0];
+      lp_lgpu_fs_key_stencil[1] = key->stencil[1];
+      lp_lgpu_fs_key_zsbuf_format = key->zsbuf_format;
+      lp_lgpu_fs_key_depth_clamp = key->depth_clamp;
+      lp_lgpu_fs_key_restrict_depth = key->restrict_depth_values;
+   } else {
+      memset(&lp_lgpu_fs_key_depth, 0, sizeof lp_lgpu_fs_key_depth);
+      memset(lp_lgpu_fs_key_stencil, 0, sizeof lp_lgpu_fs_key_stencil);
+      lp_lgpu_fs_key_zsbuf_format = PIPE_FORMAT_NONE;
+      lp_lgpu_fs_key_depth_clamp = false;
+      lp_lgpu_fs_key_restrict_depth = false;
+   }
+   lp_lgpu_fs_zs_mode = lp_lgpu_zs_mode_for(key, lp_lgpu_fs_prog);
    lp_lgpu_fs_nr_samples = key ? key->coverage_samples : 1;
    lp_lgpu_fs_min_samples = key ? key->min_samples : 1;
    lp_lgpu_fs_multisample = key && key->multisample;
@@ -316,6 +356,153 @@ lp_lgpu_capture_mode(void)
  * any sample shading to the full count, from the pipeline state
  * or the shader's own uses_sample_shading). Any other value
  * stays refused and is counted as variant_min_samples. */
+/* ------------------------------------------------------------------ */
+/* Gates B-RT+B-ZS: the widened envelope's support predicates and    */
+/* the native ZS placement selection.                                */
+/* ------------------------------------------------------------------ */
+
+/* A color format the generalized commit can pack: a plain
+ * (uncompressed) 1x1-block RGB/SRGB format with at most 128 bits
+ * per texel whose channels are unsigned/signed-normalized, integer
+ * or float -- the classes the generic util pack entry points cover
+ * (util_format_pack_rgba dispatches on exactly this). Bit-exactness
+ * against gallivm's lp_build_conv output conversion is directed-
+ * tested per channel class (gates-rtzs record); anything outside
+ * these classes keeps the variant_cbuf_format refusal. */
+static bool lp_lgpu_srgb_manual_class(
+   const struct util_format_description *desc);
+
+static bool
+lp_lgpu_fs_cbuf_format_supported(enum pipe_format fmt)
+{
+   /* No attachment in the slot: nothing is ever packed for it (the
+    * rasterizer hands the shim a NULL color pointer there and the
+    * commit skips it), so it is inside the envelope by construction. */
+   if (fmt == PIPE_FORMAT_NONE)
+      return true;
+   const struct util_format_description *desc =
+      util_format_description(fmt);
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->block.width != 1 || desc->block.height != 1 ||
+       desc->block.bits == 0 || desc->block.bits > 128 ||
+       (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB &&
+        desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB))
+      return false;
+   /* sRGB is packed by the transcribed native approximation, which
+    * is implemented for the 4x8 class only; other sRGB shapes keep
+    * the refusal (none occur in the bundle population). */
+   if (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB &&
+       !lp_lgpu_srgb_manual_class(desc))
+      return false;
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      const unsigned t = desc->channel[c].type;
+      if (t != UTIL_FORMAT_TYPE_VOID &&
+          t != UTIL_FORMAT_TYPE_UNSIGNED &&
+          t != UTIL_FORMAT_TYPE_SIGNED &&
+          t != UTIL_FORMAT_TYPE_FLOAT)
+         return false;
+   }
+   return true;
+}
+
+/* A zsbuf format the shim's ZS machinery implements: a ZS-colorspace
+ * 1x1-block format of 8/16/24/32/64 bits whose depth channel (when
+ * present) is float32 or unsigned-normalized 16/24/32 and whose
+ * stencil channel (when present) is unsigned 8. The surface's own
+ * sample count must equal the coverage count: the shim iterates ZS
+ * planes by the coverage count with the rasterizer's
+ * depth_sample_stride, exactly as the native loop consumes them, so
+ * a mismatched zsbuf stays refused. */
+static bool
+lp_lgpu_fs_zs_format_supported(enum pipe_format fmt,
+                               unsigned zsbuf_nr_samples,
+                               unsigned coverage_samples)
+{
+   if (fmt == PIPE_FORMAT_NONE)
+      return true;
+   const struct util_format_description *desc =
+      util_format_description(fmt);
+   if (!desc || desc->colorspace != UTIL_FORMAT_COLORSPACE_ZS ||
+       desc->block.width != 1 || desc->block.height != 1 ||
+       (desc->block.bits != 8 && desc->block.bits != 16 &&
+        desc->block.bits != 24 && desc->block.bits != 32 &&
+        desc->block.bits != 64))
+      return false;
+   const unsigned zs = desc->swizzle[0];
+   if (zs < 4) {
+      const struct util_format_channel_description *ch =
+         &desc->channel[zs];
+      if (ch->type == UTIL_FORMAT_TYPE_FLOAT) {
+         if (ch->size != 32)
+            return false;
+      } else if (ch->type == UTIL_FORMAT_TYPE_UNSIGNED &&
+                 ch->normalized) {
+         if (ch->size != 16 && ch->size != 24 && ch->size != 32)
+            return false;
+      } else {
+         return false;
+      }
+   }
+   const unsigned ss = desc->swizzle[1];
+   if (ss < 4) {
+      const struct util_format_channel_description *ch =
+         &desc->channel[ss];
+      if (ch->type != UTIL_FORMAT_TYPE_UNSIGNED || ch->size != 8)
+         return false;
+   }
+   if (zs >= 4 && ss >= 4)
+      return false;
+   return zsbuf_nr_samples == coverage_samples;
+}
+
+/* The native ZS placement (generate_fs_loop in lp_state_fs.c):
+ * early/late test and write bits, selected from the variant key and
+ * the shader's recorded NIR properties. */
+#define LP_LGPU_ZS_EARLY_TEST   (1u << 0)
+#define LP_LGPU_ZS_EARLY_WRITE  (1u << 1)
+#define LP_LGPU_ZS_LATE_TEST    (1u << 2)
+#define LP_LGPU_ZS_LATE_WRITE   (1u << 3)
+#define LP_LGPU_ZS_INFERRED     (1u << 4)
+
+static unsigned
+lp_lgpu_zs_mode_for(const struct lp_fragment_shader_variant_key *key,
+                    const struct lp_lgpu_program *prog)
+{
+   if (!key || !prog || key->zsbuf_format == PIPE_FORMAT_NONE ||
+       !(key->depth.enabled || key->depth.depth_bounds_test ||
+         key->stencil[0].enabled))
+      return 0;
+   unsigned mode;
+   if (prog->fs_early_fragment_tests) {
+      mode = LP_LGPU_ZS_EARLY_TEST | LP_LGPU_ZS_EARLY_WRITE;
+   } else if (!prog->fs_late_z_forced) {
+      if (key->alpha.enabled || key->blend.alpha_to_coverage ||
+          prog->fs_deferred_z_write) {
+         /* The depth test can run early, but the write must wait
+          * for the final mask -- unless a stencil write is in play,
+          * in which case the whole test defers. */
+         if (key->stencil[0].enabled &&
+             (key->stencil[0].writemask ||
+              (key->stencil[1].enabled && key->stencil[1].writemask)))
+            mode = LP_LGPU_ZS_LATE_TEST | LP_LGPU_ZS_LATE_WRITE;
+         else
+            mode = LP_LGPU_ZS_EARLY_TEST | LP_LGPU_ZS_LATE_WRITE |
+                   LP_LGPU_ZS_INFERRED;
+      } else {
+         mode = LP_LGPU_ZS_EARLY_TEST | LP_LGPU_ZS_EARLY_WRITE |
+                LP_LGPU_ZS_INFERRED;
+      }
+   } else {
+      mode = LP_LGPU_ZS_LATE_TEST | LP_LGPU_ZS_LATE_WRITE;
+   }
+   if (!(key->depth.enabled && key->depth.writemask) &&
+       !(key->stencil[0].enabled &&
+         (key->stencil[0].writemask ||
+          (key->stencil[1].enabled && key->stencil[1].writemask))))
+      mode &= ~(LP_LGPU_ZS_EARLY_WRITE | LP_LGPU_ZS_LATE_WRITE);
+   return mode;
+}
+
 #define LP_LGPU_FSVAR_NR_CBUFS          (1u << 0)
 #define LP_LGPU_FSVAR_CBUF_FORMAT       (1u << 1)
 #define LP_LGPU_FSVAR_ZSBUF             (1u << 2)
@@ -336,20 +523,41 @@ lp_lgpu_fs_variant_reasons(const struct lp_fragment_shader_variant_key *key)
 {
    const bool capture = lp_lgpu_capture_mode();
    unsigned reasons = 0;
-   if (key->nr_cbufs != 1)
+   /* Gates B-RT+B-ZS widened the envelope: any cbuf count (the
+    * population's shaders write DATA0 only -- DATA1+ stores decline
+    * in the translator, so the extra outputs are never written and
+    * stay untouched, exactly as natively); per-output formats in
+    * the commit's pack classes; a zsbuf the shim's ZS machinery
+    * implements, with the depth test it carries; and per-output
+    * sample counts up to the coverage count (the native blend loop
+    * bounds each output's stores by its own count). */
+   if (key->nr_cbufs > PIPE_MAX_COLOR_BUFS)
       reasons |= LP_LGPU_FSVAR_NR_CBUFS;
-   if (key->cbuf_format[0] != PIPE_FORMAT_R8G8B8A8_UNORM)
-      reasons |= LP_LGPU_FSVAR_CBUF_FORMAT;
-   if (!capture && key->zsbuf_format != PIPE_FORMAT_NONE)
+   for (unsigned rt = 0; rt < key->nr_cbufs &&
+                           rt < PIPE_MAX_COLOR_BUFS; rt++)
+      if (!lp_lgpu_fs_cbuf_format_supported(key->cbuf_format[rt]))
+         reasons |= LP_LGPU_FSVAR_CBUF_FORMAT;
+   if (!capture &&
+       !lp_lgpu_fs_zs_format_supported(key->zsbuf_format,
+                                       key->zsbuf_nr_samples,
+                                       key->coverage_samples))
       reasons |= LP_LGPU_FSVAR_ZSBUF;
-   if (key->cbuf_nr_samples[0] != key->coverage_samples ||
-       key->coverage_samples < 1 ||
+   if (key->coverage_samples < 1 ||
        key->coverage_samples > LP_MAX_SAMPLES)
       reasons |= LP_LGPU_FSVAR_CBUF_SAMPLES;
+   for (unsigned rt = 0; rt < key->nr_cbufs &&
+                           rt < PIPE_MAX_COLOR_BUFS; rt++)
+      if (key->cbuf_format[rt] != PIPE_FORMAT_NONE &&
+          (key->cbuf_nr_samples[rt] < 1 ||
+           key->cbuf_nr_samples[rt] > key->coverage_samples))
+         reasons |= LP_LGPU_FSVAR_CBUF_SAMPLES;
    if (key->min_samples != 1 &&
        key->min_samples != key->coverage_samples)
       reasons |= LP_LGPU_FSVAR_MIN_SAMPLES;
-   if (!capture && key->depth.enabled)
+   if (!capture && key->depth.enabled &&
+       !lp_lgpu_fs_zs_format_supported(key->zsbuf_format,
+                                       key->zsbuf_nr_samples,
+                                       key->coverage_samples))
       reasons |= LP_LGPU_FSVAR_DEPTH;
    if (key->alpha.enabled)
       reasons |= LP_LGPU_FSVAR_ALPHA;
@@ -401,6 +609,385 @@ lp_lgpu_fs_variant_acct_declined(const struct lp_fragment_shader_variant_key *ke
    for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++)
       if (reasons & kinds[i].bit)
          lp_lgpu_acct_declined("FS", kinds[i].kind);
+}
+
+/* ------------------------------------------------------------------ */
+/* Gates B-RT+B-ZS: the shim's depth/stencil test and write, a       */
+/* scalar transcription of gallivm's lp_build_depth_stencil_test     */
+/* (lp_bld_depth.c), driven in the native placement lp_lgpu_zs_      */
+/* mode_for() selected. The block model assigns this function to     */
+/* BE; on the CTS sim path there is no BE, so the shim stands in     */
+/* for it, exactly as it already stands in for SH+BE on the color    */
+/* path.                                                             */
+/* ------------------------------------------------------------------ */
+
+struct lp_lgpu_zs_env {
+   const struct util_format_description *desc;
+   bool have_z, have_s, z_float;
+   unsigned z_shift, z_width, s_shift;
+   struct lp_depth_state depth;
+   struct pipe_stencil_state stencil[2];
+   uint32_t stencil_ref[2];
+   float min_bounds, max_bounds;  /* depth bounds, from the JIT context */
+   bool restrict_depth;           /* key->restrict_depth_values */
+};
+
+/* lp_build_clamped_float_to_unsigned_norm (lp_bld_conv.c), for the
+ * widths a depth channel can have: <= 23 takes the magic-coefficient
+ * form (mantissa 23), 24 the iround form. The input is the value the
+ * native sequence presents (already clamped by the depth-clamp step
+ * when the key restricts depth values); no clamping is added here,
+ * so out-of-range inputs wrap exactly as natively. */
+static uint32_t
+lp_lgpu_float_to_unorm(float z, unsigned width)
+{
+   if (width == 24) {
+      /* scale (2^24 - 1) rounds to 2^24 as an f32 constant, exactly
+       * as lp_build_const_vec presents it; iround is rintf. */
+      return (uint32_t)rintf(z * 16777215.0f);
+   }
+   const uint32_t mask = (1u << width) - 1;
+   const float scale = (float)((double)mask / (double)(1u << width));
+   const float bias = (float)(1u << (23 - width));
+   float t = z * scale;
+   t = t + bias;
+   uint32_t bits;
+   memcpy(&bits, &t, sizeof bits);
+   return bits & mask;
+}
+
+static bool
+lp_lgpu_cmp_func(unsigned func, bool less, bool equal, bool greater)
+{
+   switch (func) {
+   case PIPE_FUNC_NEVER:    return false;
+   case PIPE_FUNC_LESS:     return less;
+   case PIPE_FUNC_EQUAL:    return equal;
+   case PIPE_FUNC_LEQUAL:   return less || equal;
+   case PIPE_FUNC_GREATER:  return greater;
+   case PIPE_FUNC_NOTEQUAL: return !equal;
+   case PIPE_FUNC_GEQUAL:   return greater || equal;
+   case PIPE_FUNC_ALWAYS:   return true;
+   default:                 return false;
+   }
+}
+
+static bool
+lp_lgpu_cmp_f32(unsigned func, float a, float b)
+{
+   /* Ordered predicates, as lp_build_cmp emits for float types
+    * (NOTEQUAL is the ordered-not-equal: true when unordered). */
+   return lp_lgpu_cmp_func(func, a < b, a == b, a > b);
+}
+
+static bool
+lp_lgpu_cmp_u32(unsigned func, uint32_t a, uint32_t b)
+{
+   return lp_lgpu_cmp_func(func, a < b, a == b, a > b);
+}
+
+/* One stencil op with the writemask select lp_build_stencil_op
+ * applies to the lanes in its op mask. `which` indexes the op kind:
+ * 0 = fail_op, 1 = zfail_op, 2 = zpass_op. */
+static uint32_t
+lp_lgpu_stencil_op(const struct pipe_stencil_state *st, unsigned which,
+                   uint32_t ref, uint32_t val)
+{
+   const unsigned op = which == 0 ? st->fail_op :
+                       which == 1 ? st->zfail_op : st->zpass_op;
+   uint32_t res;
+   switch (op) {
+   case PIPE_STENCIL_OP_KEEP:      res = val; break;
+   case PIPE_STENCIL_OP_ZERO:      res = 0; break;
+   case PIPE_STENCIL_OP_REPLACE:   res = ref; break;
+   case PIPE_STENCIL_OP_INCR:      res = val < 255 ? val + 1 : 255; break;
+   case PIPE_STENCIL_OP_DECR:      res = val > 0 ? val - 1 : 0; break;
+   case PIPE_STENCIL_OP_INCR_WRAP: res = (val + 1) & 0xff; break;
+   case PIPE_STENCIL_OP_DECR_WRAP: res = (val - 1) & 0xff; break;
+   case PIPE_STENCIL_OP_INVERT:    res = ~val & 0xff; break;
+   default:                        res = val; break;
+   }
+   return (res & st->writemask) | (val & ~st->writemask & 0xff);
+}
+
+/* Run one lane/sample of the native ZS test against a texel.
+ * word/word2 are the texel's raw storage words (word2 only for
+ * 64-bit formats, where it carries the stencil byte in its low 8
+ * bits). z_src is the fragment depth after the native depth-clamp
+ * step. Returns the pass verdict; the merged write-back value --
+ * stencil ops applied, depth selected -- is returned through
+ * out_word/out_word2 and equals the input in every field no enabled
+ * state touches. The step order is lp_build_depth_stencil_test's:
+ * stencil test (+ fail op), depth bounds (which replaces the
+ * current mask the remaining steps consult), depth test, stencil
+ * zfail/zpass ops. One deviation, by construction: the native
+ * bounds step drops the incoming coverage restriction from the
+ * write masks it derives, which would let a bounds-tested draw
+ * write ZS for lanes outside its own coverage; this transcription
+ * is only ever invoked for covered lanes and its verdict keeps the
+ * coverage restriction, so the op masks below are the native ones
+ * ANDed with coverage -- identical for every covered lane. */
+static bool
+lp_lgpu_zs_test(const struct lp_lgpu_zs_env *zs, bool front_facing,
+                float z_src, uint32_t word, uint32_t word2,
+                uint32_t *out_word, uint32_t *out_word2)
+{
+   const bool is64 = zs->desc->block.bits > 32;
+   /* Extract the framebuffer depth (right-aligned) and stencil. */
+   uint32_t z_dst_i = 0;
+   float z_dst_f = 0.0f;
+   if (zs->have_z) {
+      if (zs->z_float) {
+         const uint32_t bits = is64 ? word :
+            ((word >> zs->z_shift) & 0xffffffffu);
+         memcpy(&z_dst_f, &bits, sizeof bits);
+         z_dst_i = bits;
+      } else {
+         z_dst_i = (word >> zs->z_shift) &
+                   ((1u << zs->z_width) - 1);
+      }
+   }
+   uint32_t s_val = 0;
+   if (zs->have_s)
+      s_val = ((is64 ? word2 : word) >> zs->s_shift) & 0xff;
+
+   const struct pipe_stencil_state *st = &zs->stencil[0];
+   uint32_t ref = zs->stencil_ref[0];
+   if (!front_facing && zs->stencil[1].enabled) {
+      st = &zs->stencil[1];
+      ref = zs->stencil_ref[1];
+   }
+
+   bool cur = true;      /* the current mask (this lane is covered) */
+   bool s_pass = true;
+   if (zs->stencil[0].enabled) {
+      s_pass = lp_lgpu_cmp_u32(st->func,
+                               ref & st->valuemask,
+                               s_val & st->valuemask);
+      if (!s_pass)
+         s_val = lp_lgpu_stencil_op(st, 0, ref, s_val);
+   }
+
+   if (zs->depth.depth_bounds_test) {
+      bool b_pass;
+      if (zs->z_float) {
+         /* lp_build_cmp's OGE/ULE pair: negated ordered compares,
+          * so an unordered (NaN) stored depth passes, as natively. */
+         b_pass = !(z_dst_f < zs->min_bounds) &&
+                  !(z_dst_f > zs->max_bounds);
+      } else {
+         const float fmin = fmaxf(0.0f, zs->min_bounds);
+         const float fmax = fminf(1.0f, zs->max_bounds);
+         const uint32_t bmin = lp_lgpu_float_to_unorm(fmin, zs->z_width);
+         const uint32_t bmax = lp_lgpu_float_to_unorm(fmax, zs->z_width);
+         b_pass = z_dst_i >= bmin && z_dst_i <= bmax;
+      }
+      cur = b_pass;
+   }
+
+   bool pass;
+   uint32_t z_new_i = z_dst_i;  /* right-aligned merged depth */
+   float z_new_f = z_dst_f;
+   if (zs->depth.enabled) {
+      bool z_pass;
+      uint32_t z_src_i = 0;
+      if (zs->z_float) {
+         z_pass = lp_lgpu_cmp_f32(zs->depth.func, z_src, z_dst_f);
+      } else {
+         z_src_i = lp_lgpu_float_to_unorm(z_src, zs->z_width);
+         z_pass = lp_lgpu_cmp_u32(zs->depth.func, z_src_i, z_dst_i);
+      }
+      const bool cur2 = cur && s_pass;
+      if (zs->depth.writemask && cur2 && z_pass) {
+         z_new_i = z_src_i;
+         z_new_f = z_src;
+      }
+      if (zs->stencil[0].enabled) {
+         if (cur2 && !z_pass)
+            s_val = lp_lgpu_stencil_op(st, 1, ref, s_val);
+         if (cur2 && z_pass)
+            s_val = lp_lgpu_stencil_op(st, 2, ref, s_val);
+      }
+      pass = cur2 && z_pass;
+   } else {
+      if (zs->stencil[0].enabled && cur && s_pass)
+         s_val = lp_lgpu_stencil_op(st, 2, ref, s_val);
+      pass = cur && s_pass;
+   }
+
+   /* Merge back, preserving every untouched field. */
+   uint32_t ow = word, ow2 = word2;
+   if (zs->have_z) {
+      if (is64) {
+         memcpy(&ow, &z_new_f, sizeof ow);
+      } else if (zs->z_float) {
+         uint32_t bits;
+         memcpy(&bits, &z_new_f, sizeof bits);
+         ow = (ow & ~(0xffffffffu << zs->z_shift)) |
+              (bits << zs->z_shift);
+      } else {
+         const uint32_t zmask = ((1u << zs->z_width) - 1) << zs->z_shift;
+         ow = (ow & ~zmask) | ((z_new_i << zs->z_shift) & zmask);
+      }
+   }
+   if (zs->have_s) {
+      if (is64)
+         ow2 = (ow2 & ~0xffu) | (s_val & 0xff);
+      else
+         ow = (ow & ~(0xffu << zs->s_shift)) |
+              ((s_val & 0xff) << zs->s_shift);
+   }
+   *out_word = ow;
+   *out_word2 = ow2;
+   return pass;
+}
+
+static void
+lp_lgpu_zs_texel_load(const uint8_t *ptr, unsigned bytes,
+                      uint32_t *word, uint32_t *word2)
+{
+   *word = 0;
+   *word2 = 0;
+   if (bytes == 8) {
+      uint64_t w64;
+      memcpy(&w64, ptr, 8);
+      *word = (uint32_t)w64;
+      *word2 = (uint32_t)(w64 >> 32);
+   } else if (bytes > 0) {
+      memcpy(word, ptr, bytes <= 4 ? bytes : 4);
+   }
+}
+
+static void
+lp_lgpu_zs_texel_store(uint8_t *ptr, unsigned bytes,
+                       uint32_t word, uint32_t word2)
+{
+   if (bytes == 8) {
+      const uint64_t w64 = (uint64_t)word | ((uint64_t)word2 << 32);
+      memcpy(ptr, &w64, 8);
+   } else if (bytes > 0) {
+      memcpy(ptr, &word, bytes <= 4 ? bytes : 4);
+   }
+}
+
+/* ------------------------------------------------------------------ */
+/* sRGB output conversion (gates B-RT+B-ZS).                          */
+/*                                                                    */
+/* The generic util pack encodes sRGB with the exact curve; the       */
+/* native compiler encodes with lp_build_linear_to_srgb's rational-   */
+/* polynomial approximation (lp_bld_format_srgb.c), which differs     */
+/* by 1 ulp on some inputs (0.5 -> 187 native, 188 exact). For the     */
+/* 4x8 sRGB formats the native store path is                          */
+/* lp_build_float_to_srgb_packed: channels 0..2 through that          */
+/* approximation, alpha through iround(clamp01(a) * 255). The two     */
+/* helpers below transcribe that path op for op (the fast rsqrt is    */
+/* the raw SSE rsqrt instruction, no Newton step; lp_build_mad is     */
+/* an FMA on this target; iround is round-to-nearest-even), and the   */
+/* pack entry assembles the texel from the channel shifts. sRGB       */
+/* formats outside this class stay refused at the gate.               */
+/* ------------------------------------------------------------------ */
+
+static float
+lp_lgpu_rsqrt_approx(float x)
+{
+#if defined(__x86_64__) && defined(__SSE__)
+   return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
+#else
+   return 1.0f / sqrtf(x);
+#endif
+}
+
+static uint32_t
+lp_lgpu_linear_to_srgb(float x, unsigned chan_bits)
+{
+   x = fmaxf(0.0f, fminf(1.0f, x));
+   const float x05 = x * lp_lgpu_rsqrt_approx(x);
+   const float t = x05 * x;
+   const float x0375 = lp_lgpu_rsqrt_approx(lp_lgpu_rsqrt_approx(t));
+   const float a_const = (float)(0.675f * 1.0622 * 255.0);
+   const float b_const = (float)(0.325f * 1.0622 * 255.0);
+   const float c_const = -0.0620f * 255.0f;
+   const float pow_final = a_const * x0375 + fmaf(b_const, x05, c_const);
+   const float lin = x * (12.92f * 255.0f);
+   float v = x <= 0.0031308f ? lin : pow_final;
+   if (chan_bits != 8)
+      v *= (float)((1u << chan_bits) - 1) / 255.0f;
+   return (uint32_t)rintf(v);
+}
+
+static bool
+lp_lgpu_srgb_manual_class(const struct util_format_description *desc)
+{
+   if (desc->block.bits != 32 || desc->nr_channels < 3)
+      return false;
+   for (unsigned c = 0; c < desc->nr_channels; c++)
+      if (desc->channel[c].type != UTIL_FORMAT_TYPE_VOID &&
+          desc->channel[c].size != 8)
+         return false;
+   return true;
+}
+
+static void
+lp_lgpu_pack_rgba(enum pipe_format fmt, uint8_t *dst,
+                  const void *rgba_words)
+{
+   const uint32_t *rgba = (const uint32_t *)rgba_words;
+   const struct util_format_description *desc =
+      util_format_description(fmt);
+   if (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB &&
+       lp_lgpu_srgb_manual_class(desc)) {
+      uint32_t word = 0;
+      for (unsigned c = 0; c < 4; c++) {
+         if (desc->swizzle[c] > PIPE_SWIZZLE_W)
+            continue;
+         const struct util_format_channel_description *ch =
+            &desc->channel[desc->swizzle[c]];
+         float v;
+         memcpy(&v, &rgba[c], sizeof v);
+         const uint32_t bits = c < 3
+            ? lp_lgpu_linear_to_srgb(v, ch->size)
+            : (uint32_t)rintf(fmaxf(0.0f, fminf(1.0f, v)) * 255.0f);
+         word |= bits << ch->shift;
+      }
+      memcpy(dst, &word, sizeof word);
+      return;
+   }
+   util_format_pack_rgba(fmt, dst, rgba_words, 1);
+}
+
+/* The fragment depth at (lane, sample): the interpolated-z plane
+ * evaluated exactly as the interp op evaluates it (the pinned
+ * sample-position convention), then lp_build_depth_clamp's steps --
+ * the [0,1] restriction when the key restricts depth values, then
+ * the viewport clamp when the key carries depth_clamp. */
+static float
+lp_lgpu_zs_eval(const void *a0, const void *dadx, const void *dady,
+                int x, int y, unsigned dx, unsigned dy, unsigned s,
+                unsigned nr_samples, const struct lp_lgpu_zs_env *zs,
+                const struct lp_jit_context *context, unsigned vp_index)
+{
+   const float *za0 = (const float *)a0;
+   const float *zdadx = (const float *)dadx;
+   const float *zdady = (const float *)dady;
+   float px = (float)(x + (int)dx), py = (float)(y + (int)dy);
+   if (nr_samples > 1) {
+      px += lp_lgpu_fs_sample_pos[s][0];
+      py += lp_lgpu_fs_sample_pos[s][1];
+   }
+   float z = fmaf(zdadx[2], px, za0[2]);
+   z = fmaf(zdady[2], py, z);
+   /* The polygon offset (depth bias): the setup stores it in the
+    * X component of the position a0 coefficient, and the native
+    * interp adds it to the interpolated z before the depth clamp
+    * (lp_bld_interp.c, attribs[0][2]). */
+   z += za0[0];
+   if (zs->restrict_depth)
+      z = fmaxf(0.0f, fminf(1.0f, z));
+   if (lp_lgpu_fs_key_depth_clamp) {
+      const struct lp_jit_viewport *vp = &context->viewports[vp_index];
+      z = fmaxf(vp->min_depth, fminf(vp->max_depth, z));
+   }
+   return z;
 }
 
 void
@@ -472,6 +1059,86 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
          group_mask[s] = 0;
       stamp_mask |= group_mask[s];
    }
+   /* Coverage snapshot for the centroid computation below: the
+    * native offsets read the coverage mask as handed in, before any
+    * depth/stencil test modifies it. */
+   uint32_t cov_mask[LP_MAX_SAMPLES];
+   memcpy(cov_mask, group_mask, sizeof cov_mask);
+
+   /* Depth/stencil (gates B-RT+B-ZS): the env is the launch's ZS
+    * state; the early test (when the placement selects one) runs
+    * here, before the body -- it updates the group masks the
+    * invocation count and the warp's initial-dead mask are taken
+    * from, exactly as the native early test updates the mask the
+    * JIT counts and executes with. A deferred (early-test /
+    * late-write) placement stashes the merged texel words for the
+    * post-body write under the final mask. */
+   struct lp_lgpu_zs_env zs_env;
+   memset(&zs_env, 0, sizeof zs_env);
+   const bool zs_active = lp_lgpu_fs_zs_mode != 0 && depth != NULL;
+   const unsigned zs_texel_bytes = zs_active
+      ? util_format_description(lp_lgpu_fs_key_zsbuf_format)->block.bits / 8
+      : 0;
+   uint32_t zs_def_word[LP_MAX_SAMPLES][16];
+   uint32_t zs_def_word2[LP_MAX_SAMPLES][16];
+   if (zs_active) {
+      const struct util_format_description *d =
+         util_format_description(lp_lgpu_fs_key_zsbuf_format);
+      zs_env.desc = d;
+      zs_env.depth = lp_lgpu_fs_key_depth;
+      zs_env.stencil[0] = lp_lgpu_fs_key_stencil[0];
+      zs_env.stencil[1] = lp_lgpu_fs_key_stencil[1];
+      zs_env.stencil_ref[0] = context->stencil_ref_front;
+      zs_env.stencil_ref[1] = context->stencil_ref_back;
+      zs_env.min_bounds = context->min_depth_bounds;
+      zs_env.max_bounds = context->max_depth_bounds;
+      zs_env.restrict_depth = lp_lgpu_fs_key_restrict_depth;
+      if (d->swizzle[0] < 4) {
+         const struct util_format_channel_description *ch =
+            &d->channel[d->swizzle[0]];
+         zs_env.have_z = true;
+         zs_env.z_float = ch->type == UTIL_FORMAT_TYPE_FLOAT;
+         zs_env.z_shift = ch->shift;
+         zs_env.z_width = ch->size;
+      }
+      if (d->swizzle[1] < 4) {
+         zs_env.have_s = true;
+         zs_env.s_shift = d->block.bits > 32
+            ? 0 : d->channel[d->swizzle[1]].shift;
+      }
+   }
+   if (zs_active && (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST)) {
+      for (unsigned s = 0; s < nr_samples; s++) {
+         for (unsigned i = 0; i < 16; i++) {
+            if (!(group_mask[s] & (1u << i)))
+               continue;
+            const unsigned dx = (i & 1) + ((i & 4) >> 1);
+            const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+            uint8_t *ptr = depth + (size_t)s * depth_sample_stride +
+                           (size_t)dy * depth_stride +
+                           (size_t)dx * zs_texel_bytes;
+            uint32_t word, word2, ow, ow2;
+            lp_lgpu_zs_texel_load(ptr, zs_texel_bytes, &word, &word2);
+            const float z = lp_lgpu_zs_eval(
+               a0, dadx, dady, x, y, dx, dy, s, nr_samples, &zs_env,
+               context, thread_data->raster_state.viewport_index);
+            const bool pass = lp_lgpu_zs_test(&zs_env, facing != 0, z,
+                                              word, word2, &ow, &ow2);
+            if (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_WRITE) {
+               lp_lgpu_zs_texel_store(ptr, zs_texel_bytes, ow, ow2);
+            } else {
+               zs_def_word[s][i] = ow;
+               zs_def_word2[s][i] = ow2;
+            }
+            if (!pass)
+               group_mask[s] &= ~(1u << i);
+         }
+      }
+      stamp_mask = 0;
+      for (unsigned s = 0; s < nr_samples; s++)
+         stamp_mask |= group_mask[s];
+   }
+
    /* Pipeline statistics (FRAGMENT_SHADER_INVOCATIONS): count the
     * invocations the way the JIT-emitted code does. In
     * generate_fs_loop (lp_state_fs.c) the increment is emitted at
@@ -479,10 +1146,11 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * it adds the popcount of the execution mask -- the coverage
     * mask as modified by the early depth/stencil test -- to
     * thread_data->ps_invocations via lp_build_occlusion_count.
-    * Variants the sim supports have no depth/stencil test, so the
-    * mask at the equivalent point here is exactly the coverage mask
-    * the rasterizer handed in, and the per-stamp total is its
-    * popcount. The count precedes the body in the JIT too, so
+    * The mask at the equivalent point here is the coverage mask
+    * the rasterizer handed in, as modified by the early
+    * depth/stencil test above when the variant's placement has one
+    * (the late placement counts the pre-test mask, as natively),
+    * and the per-stamp total is its popcount. The count precedes the body in the JIT too, so
     * discards in the shader cannot subtract from it. The JIT skips
     * the count for the null shader (num_instructions <= 1); that
     * case cannot reach the sim, because the translator declines
@@ -546,7 +1214,10 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
        * z and w planes are flat indices 2 and 3 (the same indices
        * the interp w triple below reads). */
       float *pos = (float *)&params[LGPU_PARAM_FS_POS_W];
-      pos[0] = src_a0[2];
+      /* Native attribs[0][2] carries the polygon offset (stored in
+       * a0[0]) added to the plane value; fold it into the published
+       * a0 so the interpreter's position z matches. */
+      pos[0] = src_a0[2] + src_a0[0];
       pos[1] = src_dadx[2];
       pos[2] = src_dady[2];
       pos[3] = src_a0[3];
@@ -765,7 +1436,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       for (unsigned i = 0; i < 16; i++) {
          unsigned covered = 0;
          for (unsigned s = 0; s < nr_samples; s++)
-            if (group_mask[s] & (1u << i))
+            if (cov_mask[s] & (1u << i))
                covered |= 1u << s;
          if (covered == all) {
             cent_dx[i] = 0.5f;
@@ -887,28 +1558,126 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
        * min_samples == 1); Tier 2 stores the iteration's result to
        * its own plane only. Each plane is offset by the color sample
        * stride. At one sample this is exactly the pre-MS loop. */
-      const unsigned s_begin = per_sample ? iter : 0;
-      const unsigned s_end = per_sample ? iter + 1 : nr_samples;
-      for (unsigned s = s_begin; s < s_end; s++) {
-      for (unsigned i = 0; i < 16; i++) {
-         if (!(group_mask[s] & (1u << i)))
-            continue;
-         if (!(w.rt_written[0] & (1u << i)))
-            continue;
-         const unsigned dx = (i & 1) + ((i & 4) >> 1);
-         const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
-         uint8_t *dst = color[0] + (size_t)s * color_sample_stride[0] +
-                        (size_t)dy * stride[0] + (size_t)dx * 4;
-         if (prog->fs_alpha_to_one) {
-            float rgba[4];
-            memcpy(rgba, w.rt_color[0][i], sizeof(rgba));
-            rgba[3] = 1.0f;
-            util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst, rgba, 1);
+      /* The iteration's final masks: the group mask minus the
+       * lanes the run killed (discard / helper kill), further
+       * reduced by the late depth/stencil test when the placement
+       * has one. The deferred early placement writes its stashed
+       * texel words under exactly this mask. */
+      uint32_t color_mask[LP_MAX_SAMPLES];
+      for (unsigned s = 0; s < nr_samples; s++)
+         color_mask[s] = group_mask[s];
+      if (zs_active) {
+         const uint32_t alive = ~w.exec_killed & 0xFFFFu;
+         if (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_LATE_TEST) {
+            const unsigned ls_begin = per_sample ? iter : 0;
+            const unsigned ls_end = per_sample ? iter + 1 : nr_samples;
+            for (unsigned s = ls_begin; s < ls_end; s++) {
+               uint32_t pm = 0;
+               for (unsigned i = 0; i < 16; i++) {
+                  if (!((group_mask[s] & alive) & (1u << i)))
+                     continue;
+                  const unsigned dx = (i & 1) + ((i & 4) >> 1);
+                  const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+                  uint8_t *ptr = depth +
+                     (size_t)s * depth_sample_stride +
+                     (size_t)dy * depth_stride +
+                     (size_t)dx * zs_texel_bytes;
+                  uint32_t word, word2, ow, ow2;
+                  lp_lgpu_zs_texel_load(ptr, zs_texel_bytes,
+                                        &word, &word2);
+                  const float z = lp_lgpu_zs_eval(
+                     a0, dadx, dady, x, y, dx, dy, s, nr_samples,
+                     &zs_env, context,
+                     thread_data->raster_state.viewport_index);
+                  if (lp_lgpu_zs_test(&zs_env, facing != 0, z,
+                                      word, word2, &ow, &ow2))
+                     pm |= 1u << i;
+                  /* The merged word is stored for every tested
+                   * lane, passing or not: the stencil fail/zfail
+                   * ops live in it. */
+                  if (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_LATE_WRITE)
+                     lp_lgpu_zs_texel_store(ptr, zs_texel_bytes,
+                                            ow, ow2);
+               }
+               color_mask[s] = group_mask[s] & alive & pm;
+            }
          } else {
-            util_format_pack_rgba(PIPE_FORMAT_R8G8B8A8_UNORM, dst,
-                                  w.rt_color[0][i], 1);
+            for (unsigned s = 0; s < nr_samples; s++)
+               color_mask[s] = group_mask[s] & alive;
+            if ((lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST) &&
+                (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_LATE_WRITE)) {
+               for (unsigned s = 0; s < nr_samples; s++) {
+                  for (unsigned i = 0; i < 16; i++) {
+                     if (!(color_mask[s] & (1u << i)))
+                        continue;
+                     const unsigned dx = (i & 1) + ((i & 4) >> 1);
+                     const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+                     uint8_t *ptr = depth +
+                        (size_t)s * depth_sample_stride +
+                        (size_t)dy * depth_stride +
+                        (size_t)dx * zs_texel_bytes;
+                     lp_lgpu_zs_texel_store(ptr, zs_texel_bytes,
+                                            zs_def_word[s][i],
+                                            zs_def_word2[s][i]);
+                  }
+               }
+            }
          }
       }
+      /* Color commit, generalized (gates B-RT+B-ZS): every output
+       * the key carries, packed through its own format's generic
+       * pack entry and bounded by its own sample count -- the
+       * native loop's shape. Outputs the shader never wrote stay
+       * untouched (rt_written), exactly as natively. The register
+       * block already holds each channel in the representation the
+       * format's pack class consumes (float bits for float and
+       * normalized classes, raw integers for the integer classes);
+       * the alpha-to-one fixup supplies 1.0 in that same
+       * representation. */
+      for (unsigned rt = 0; rt < lp_lgpu_fs_fb_nr_cbufs; rt++) {
+         if (!color[rt])
+            continue;
+         const enum pipe_format cfmt = lp_lgpu_fs_key_cbuf_format[rt];
+         const unsigned rt_samples =
+            lp_lgpu_fs_key_cbuf_nr_samples[rt] >= 1
+               ? lp_lgpu_fs_key_cbuf_nr_samples[rt] : 1;
+         if (per_sample && iter >= rt_samples)
+            continue;
+         const unsigned s_begin = per_sample ? iter : 0;
+         const unsigned s_end = per_sample ? iter + 1 : rt_samples;
+         const unsigned blocksize = util_format_get_blocksize(cfmt);
+         for (unsigned s = s_begin; s < s_end; s++) {
+         for (unsigned i = 0; i < 16; i++) {
+            if (!(color_mask[s] & (1u << i)))
+               continue;
+            if (!(w.rt_written[rt] & (1u << i)))
+               continue;
+            const unsigned dx = (i & 1) + ((i & 4) >> 1);
+            const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+            uint8_t *dst = color[rt] +
+                           (size_t)s * color_sample_stride[rt] +
+                           (size_t)dy * stride[rt] +
+                           (size_t)dx * blocksize;
+            if (prog->fs_alpha_to_one) {
+               uint32_t rgba[4];
+               memcpy(rgba, w.rt_color[rt][i], sizeof rgba);
+               const struct util_format_description *cd =
+                  util_format_description(cfmt);
+               /* The generic pack consumes a float source unless
+                * the format is pure integer: normalized (and
+                * float) alpha takes 1.0f's bits, a pure-integer
+                * alpha takes 1. */
+               const bool float_src = cd->nr_channels <= 3 ||
+                  cd->channel[cd->swizzle[3]].type ==
+                     UTIL_FORMAT_TYPE_FLOAT ||
+                  cd->channel[cd->swizzle[3]].normalized;
+               rgba[3] = float_src ? 0x3f800000u : 1u;
+               lp_lgpu_pack_rgba(cfmt, dst, rgba);
+            } else {
+               lp_lgpu_pack_rgba(cfmt, dst, w.rt_color[rt][i]);
+            }
+         }
+         }
       }
    }
 }
