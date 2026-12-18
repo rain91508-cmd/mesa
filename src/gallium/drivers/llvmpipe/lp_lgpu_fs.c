@@ -907,7 +907,9 @@ lp_lgpu_rsqrt_approx(float x)
 static uint32_t
 lp_lgpu_linear_to_srgb(float x, unsigned chan_bits)
 {
-   x = fmaxf(0.0f, fminf(1.0f, x));
+   /* lp_build_clamp_zero_one_nanzero: NaN lands on 0, not on 1
+    * (the plain fminf/fmaxf pair maps NaN to 1.0). */
+   x = isnan(x) ? 0.0f : fmaxf(0.0f, fminf(1.0f, x));
    const float x05 = x * lp_lgpu_rsqrt_approx(x);
    const float t = x05 * x;
    const float x0375 = lp_lgpu_rsqrt_approx(lp_lgpu_rsqrt_approx(t));
@@ -934,6 +936,82 @@ lp_lgpu_srgb_manual_class(const struct util_format_description *desc)
    return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* Pack substrate (2026-12-18): the native store conversions whose    */
+/* rules differ from the util pack. The native store converts the     */
+/* shader output to the format's blend type with lp_build_conv        */
+/* (lp_bld_conv.c) and then to the memory type with                   */
+/* convert_from_blend_type (lp_state_fs.c); util_format_pack_rgba     */
+/* applies the exact per-channel rule instead. A dense value census   */
+/* over every cbuf format in the CTS population (record               */
+/* tests/cts/runs/pack-substrate-2026-12-18.md in the lgpu repo)      */
+/* shows the two disagree for exactly the classes transcribed here:   */
+/*                                                                    */
+/* - arithmetic UNORM formats (channel widths differ from the blend   */
+/*   width, e.g. A2B10G10R10_UNORM_PACK32, R5G6B5_UNORM_PACK16):      */
+/*   clamp to [0,1], lp_build_clamped_float_to_unsigned_norm at the   */
+/*   blend width, then scale_bits down to each channel width.         */
+/* - 8-bit SNORM formats: the lp_build_conv width-8 special case --   */
+/*   min against +1 only (NaN propagates through it), scale by 127,   */
+/*   iround, saturating pack -- so NaN and x < -1 land on -128,       */
+/*   where the util pack clamps to -127.                              */
+/*                                                                    */
+/* Formats outside these classes keep the util pack: their dense      */
+/* sweeps are bit-identical on both arms.                             */
+/* ------------------------------------------------------------------ */
+
+static uint32_t lp_lgpu_scale_bits(unsigned src_bits, unsigned dst_bits,
+                                   uint32_t src, bool src_sign);
+static bool lp_lgpu_is_arithmetic_format(
+   const struct util_format_description *desc);
+
+/* The lp_build_max/min clamp to [0, 1] of lp_build_conv: the
+ * ordered-compare select form, so a NaN input lands on 0. */
+static float
+lp_lgpu_pack_clamp01(float x)
+{
+   float v = x > 0.0f ? x : 0.0f;
+   return v < 1.0f ? v : 1.0f;
+}
+
+/* lp_build_clamped_float_to_unsigned_norm (lp_bld_conv.c), the
+ * dst_width <= mantissa branch; x is already clamped to [0, 1].
+ * The multiply and the bias add are separate operations (the
+ * native IR carries them uncontracted). */
+static uint32_t
+lp_lgpu_pack_bias_norm(float x, unsigned w)
+{
+   const float scale = (float)((double)((1ull << w) - 1) /
+                               (double)(1ull << w));
+   float y = x * scale;
+   y += (float)(1u << (23 - w));
+   uint32_t bits;
+   memcpy(&bits, &y, sizeof bits);
+   return bits & ((1u << w) - 1);
+}
+
+/* The float -> snorm8 step of the lp_build_conv width-8 special
+ * case: lp_build_min against +1 (NaN propagates), scale by
+ * lp_const_scale (127), lp_build_iround (cvtps2dq: round-to-
+ * nearest-even, invalid -> INT32_MIN), then the saturating pack
+ * to int8. */
+static uint32_t
+lp_lgpu_pack_snorm8(float x)
+{
+   const float y = isnan(x) ? x : fminf(x, 1.0f);
+   const float p = y * 127.0f;
+   int32_t v;
+   if (isnan(p) || p >= 2147483648.0f || p < -2147483648.0f)
+      v = INT32_MIN;
+   else
+      v = (int32_t)rintf(p);
+   if (v > 127)
+      v = 127;
+   else if (v < -128)
+      v = -128;
+   return (uint32_t)v & 0xffu;
+}
+
 static void
 lp_lgpu_pack_rgba(enum pipe_format fmt, uint8_t *dst,
                   const void *rgba_words)
@@ -953,11 +1031,54 @@ lp_lgpu_pack_rgba(enum pipe_format fmt, uint8_t *dst,
          memcpy(&v, &rgba[c], sizeof v);
          const uint32_t bits = c < 3
             ? lp_lgpu_linear_to_srgb(v, ch->size)
-            : (uint32_t)rintf(fmaxf(0.0f, fminf(1.0f, v)) * 255.0f);
+            : (uint32_t)rintf((isnan(v) ? 0.0f
+                                        : fmaxf(0.0f, fminf(1.0f, v)))
+                              * 255.0f);
          word |= bits << ch->shift;
       }
       memcpy(dst, &word, sizeof word);
       return;
+   }
+   if (desc->block.bits <= 32 &&
+       !util_format_is_pure_integer(fmt)) {
+      const int chan = util_format_get_first_non_void_channel(fmt);
+      const struct util_format_channel_description *fc =
+         &desc->channel[chan];
+      if (fc->type != UTIL_FORMAT_TYPE_FLOAT && fc->normalized) {
+         unsigned bw = 0;
+         for (unsigned i = 0; i < desc->nr_channels; i++)
+            if (desc->channel[i].size > bw)
+               bw = desc->channel[i].size;
+         const unsigned blend_w = bw <= 8 ? 8 : (bw <= 16 ? 16 : 32);
+         const bool arith = lp_lgpu_is_arithmetic_format(desc);
+         const bool arith_unorm =
+            arith && blend_w <= 16 &&
+            fc->type == UTIL_FORMAT_TYPE_UNSIGNED;
+         const bool snorm8 =
+            !arith && blend_w == 8 &&
+            fc->type == UTIL_FORMAT_TYPE_SIGNED;
+         if (arith_unorm || snorm8) {
+            uint32_t word = 0;
+            for (unsigned c = 0; c < 4; c++) {
+               if (desc->swizzle[c] > PIPE_SWIZZLE_W)
+                  continue;
+               const struct util_format_channel_description *ch =
+                  &desc->channel[desc->swizzle[c]];
+               float v;
+               memcpy(&v, &rgba[c], sizeof v);
+               const uint32_t bits = arith_unorm
+                  ? lp_lgpu_scale_bits(
+                       blend_w, ch->size,
+                       lp_lgpu_pack_bias_norm(
+                          lp_lgpu_pack_clamp01(v), blend_w),
+                       false)
+                  : lp_lgpu_pack_snorm8(v);
+               word |= bits << ch->shift;
+            }
+            memcpy(dst, &word, desc->block.bits / 8);
+            return;
+         }
+      }
    }
    util_format_pack_rgba(fmt, dst, rgba_words, 1);
 }
