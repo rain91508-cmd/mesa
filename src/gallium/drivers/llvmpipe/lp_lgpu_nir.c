@@ -299,6 +299,12 @@ f32_type(struct lgpu_xlate *x)
 }
 
 static LLVMTypeRef
+f64_type(struct lgpu_xlate *x)
+{
+   return LLVMDoubleTypeInContext(x->ctx);
+}
+
+static LLVMTypeRef
 int_type(struct lgpu_xlate *x, unsigned bit_size)
 {
    return LLVMIntTypeInContext(x->ctx, bit_size);
@@ -402,6 +408,15 @@ fp64_unfold_const(struct lgpu_xlate *x, LLVMValueRef v)
                                    "");
    return LLVMBuildBitCast(x->bld, r,
                            LLVMDoubleTypeInContext(x->ctx), "");
+}
+
+/* A double constant as a runtime value: a bare ConstantFP double
+ * would be pooled by the backend (see fp64_unfold_const), so every
+ * f64 constant the translator synthesises goes through here. */
+static LLVMValueRef
+f64_const(struct lgpu_xlate *x, double v)
+{
+   return fp64_unfold_const(x, LLVMConstReal(f64_type(x), v));
 }
 
 /* Fetch a def's component as the requested kind, bitcasting when the
@@ -1283,10 +1298,12 @@ intrinsic_decl(struct lgpu_xlate *x, const char *name, LLVMTypeRef *types,
 }
 
 static LLVMValueRef
-emit_fma32(struct lgpu_xlate *x, LLVMValueRef a, LLVMValueRef b,
-           LLVMValueRef c)
+emit_fma(struct lgpu_xlate *x, LLVMValueRef a, LLVMValueRef b,
+         LLVMValueRef c)
 {
-   LLVMTypeRef ty = f32_type(x);
+   /* Width from the operand: llvm.fma.f32 -> fmadd.s, llvm.fma.f64
+    * -> fmadd.d, both single native instructions on this target. */
+   LLVMTypeRef ty = LLVMTypeOf(a);
    LLVMValueRef fn = intrinsic_decl(x, "llvm.fma", &ty, 1);
    LLVMTypeRef pty[3] = { ty, ty, ty };
    LLVMValueRef args[3] = { a, b, c };
@@ -1295,15 +1312,16 @@ emit_fma32(struct lgpu_xlate *x, LLVMValueRef a, LLVMValueRef b,
 }
 
 static LLVMValueRef
-emit_minmax32(struct lgpu_xlate *x, bool is_min, LLVMValueRef a,
-              LLVMValueRef b)
+emit_minmax(struct lgpu_xlate *x, bool is_min, LLVMValueRef a,
+            LLVMValueRef b)
 {
-   /* llvm.minnum/maxnum lower to fmin.s/fmax.s, whose semantics are
-    * exactly NIR fmin/fmax and RISC-V: a NaN operand yields the
-    * other operand, both NaN yields the canonical NaN, and
-    * min(+0,-0) = -0 / max(+0,-0) = +0. The interpreter's fmin_s /
-    * fmax_s implement the same rules (verified in S5). */
-   LLVMTypeRef ty = f32_type(x);
+   /* llvm.minnum/maxnum lower to fmin.s/fmax.s (fmin.d/fmax.d at
+    * f64), whose semantics are exactly NIR fmin/fmax and RISC-V:
+    * a NaN operand yields the other operand, both NaN yields the
+    * canonical NaN, and min(+0,-0) = -0 / max(+0,-0) = +0. The
+    * interpreter's fmin_s / fmax_s (and fmin_d / fmax_d) implement
+    * the same rules (verified in S5). */
+   LLVMTypeRef ty = LLVMTypeOf(a);
    LLVMValueRef fn = intrinsic_decl(x, is_min ? "llvm.minnum" : "llvm.maxnum",
                                     &ty, 1);
    LLVMTypeRef pty[2] = { ty, ty };
@@ -1331,9 +1349,10 @@ emit_blend_int(struct lgpu_xlate *x, LLVMValueRef cond,
 }
 
 static LLVMValueRef
-emit_sqrt32(struct lgpu_xlate *x, LLVMValueRef a)
+emit_sqrt(struct lgpu_xlate *x, LLVMValueRef a)
 {
-   LLVMTypeRef ty = f32_type(x);
+   /* llvm.sqrt.f32 -> fsqrt.s, llvm.sqrt.f64 -> fsqrt.d. */
+   LLVMTypeRef ty = LLVMTypeOf(a);
    LLVMValueRef fn = intrinsic_decl(x, "llvm.sqrt", &ty, 1);
    return LLVMBuildCall2(x->bld, LLVMFunctionType(ty, &ty, 1, false), fn,
                          &a, 1, "");
@@ -1399,9 +1418,9 @@ emit_trig_reduce(struct lgpu_xlate *x, LLVMValueRef a)
 {
    LLVMValueRef kf = emit_round32(
       x, LLVMBuildFMul(x->bld, a, f32_const_bits(x, 0x3E22F983u), ""));
-   LLVMValueRef r = emit_fma32(x, LLVMBuildFNeg(x->bld, kf, ""),
+   LLVMValueRef r = emit_fma(x, LLVMBuildFNeg(x->bld, kf, ""),
                                f32_const_bits(x, 0x40C90FDBU), a);
-   r = emit_fma32(x, LLVMBuildFNeg(x->bld, kf, ""),
+   r = emit_fma(x, LLVMBuildFNeg(x->bld, kf, ""),
                   f32_const_bits(x, 0xB43BBD2Eu), r);
    return r;
 }
@@ -1415,6 +1434,18 @@ emit_fabs32(struct lgpu_xlate *x, LLVMValueRef a)
    bits = LLVMBuildAnd(x->bld, bits,
                        LLVMConstInt(i32, 0x7FFFFFFFu, false), "");
    return LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
+}
+
+/* |a| via the integer bit mask at 64 bits (nir_op_fabs at f64). */
+static LLVMValueRef
+emit_fabs64(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, a, i64, "");
+   bits = LLVMBuildAnd(x->bld, bits,
+                       LLVMConstInt(i64, 0x7FFFFFFFFFFFFFFFull, false),
+                       "");
+   return LLVMBuildBitCast(x->bld, bits, f64_type(x), "");
 }
 
 /* nir ftrunc via an i64 round trip: FPToSI lowers to fcvt.l.s with
@@ -1469,6 +1500,159 @@ emit_copysign32(struct lgpu_xlate *x, LLVMValueRef mag, LLVMValueRef sign_src)
       LLVMBuildAnd(x->bld, sb, LLVMConstInt(i32, 0x80000000u, false), ""),
       "");
    return LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
+}
+
+/* copysign(mag, sign_src) from integer bit ops at 64 bits. */
+static LLVMValueRef
+emit_copysign64(struct lgpu_xlate *x, LLVMValueRef mag,
+                LLVMValueRef sign_src)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef mb = LLVMBuildBitCast(x->bld, mag, i64, "");
+   LLVMValueRef sb = LLVMBuildBitCast(x->bld, sign_src, i64, "");
+   LLVMValueRef bits = LLVMBuildOr(
+      x->bld,
+      LLVMBuildAnd(x->bld, mb,
+                   LLVMConstInt(i64, 0x7FFFFFFFFFFFFFFFull, false), ""),
+      LLVMBuildAnd(x->bld, sb,
+                   LLVMConstInt(i64, 0x8000000000000000ull, false), ""),
+      "");
+   return LLVMBuildBitCast(x->bld, bits, f64_type(x), "");
+}
+
+/* nir ftrunc at f64: the emit_ftrunc32 construction at 64 bits.
+ * |x| < 1 (biased exponent < 1023, subnormals and zero included)
+ * truncates to signed zero; exponent >= 1075 means no fractional
+ * bits and the value passes through unchanged (inf/NaN included);
+ * in between, the low (1075 - exp) mantissa bits are masked off.
+ * Selections are emit_blend_int bit blends (the nir_op_bcsel
+ * doctrine: no backend branches in straight-line code).  Outside
+ * the middle range the shift amount leaves [1, 52] and the masked
+ * arm holds poison; the blend masks those bits out, the same
+ * idiom emit_ftrunc32's selects rely on. */
+static LLVMValueRef
+emit_ftrunc64(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, a, i64, "");
+   LLVMValueRef exp = LLVMBuildAnd(
+      x->bld, LLVMBuildLShr(x->bld, bits, LLVMConstInt(i64, 52, false),
+                            ""),
+      LLVMConstInt(i64, 0x7FF, false), "");
+   LLVMValueRef sign = LLVMBuildAnd(
+      x->bld, bits, LLVMConstInt(i64, 0x8000000000000000ull, false),
+      "");
+   LLVMValueRef clear = LLVMBuildSub(x->bld,
+                                     LLVMConstInt(i64, 1075, false),
+                                     exp, "");
+   LLVMValueRef masked = LLVMBuildAnd(
+      x->bld, bits,
+      LLVMBuildShl(x->bld, LLVMConstInt(i64, ~0ull, false), clear,
+                   ""), "");
+   LLVMValueRef is_small = LLVMBuildICmp(x->bld, LLVMIntULT, exp,
+                                         LLVMConstInt(i64, 1023,
+                                                      false), "");
+   LLVMValueRef is_big = LLVMBuildICmp(x->bld, LLVMIntUGE, exp,
+                                       LLVMConstInt(i64, 1075, false),
+                                       "");
+   LLVMValueRef r = emit_blend_int(x, is_small, sign, masked);
+   r = emit_blend_int(x, is_big, bits, r);
+   return LLVMBuildBitCast(x->bld, r, f64_type(x), "");
+}
+
+/* nir ffloor at f64: trunc, minus 1 where trunc overshoots (a
+ * negative non-integer).  NaN passes through: trunc keeps its
+ * bits and the ordered comparison is false. */
+static LLVMValueRef
+emit_ffloor64(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef t = emit_ftrunc64(x, a);
+   LLVMValueRef gt = LLVMBuildFCmp(x->bld, LLVMRealOGT, t, a, "");
+   LLVMValueRef adj = LLVMBuildFSub(x->bld, t, f64_const(x, 1.0), "");
+   LLVMValueRef r = emit_blend_int(
+      x, gt, LLVMBuildBitCast(x->bld, adj, i64, ""),
+      LLVMBuildBitCast(x->bld, t, i64, ""));
+   return LLVMBuildBitCast(x->bld, r, f64_type(x), "");
+}
+
+/* nir fceil at f64: trunc, plus 1 where trunc undershoots. */
+static LLVMValueRef
+emit_fceil64(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef t = emit_ftrunc64(x, a);
+   LLVMValueRef lt = LLVMBuildFCmp(x->bld, LLVMRealOLT, t, a, "");
+   LLVMValueRef adj = LLVMBuildFAdd(x->bld, t, f64_const(x, 1.0), "");
+   LLVMValueRef r = emit_blend_int(
+      x, lt, LLVMBuildBitCast(x->bld, adj, i64, ""),
+      LLVMBuildBitCast(x->bld, t, i64, ""));
+   return LLVMBuildBitCast(x->bld, r, f64_type(x), "");
+}
+
+/* nir fround_even at f64 (round to nearest, ties to even), an
+ * integer construction on the bit pattern: the f64 rounding
+ * intrinsics (llvm.rint / llvm.round / llvm.trunc &c.) are libm
+ * libcalls on this target (f64-probe/PROBE.md), and the f32
+ * case's magic-add route is only exact below 2^51 at this width.
+ * Middle range (1023 <= exp < 1075): add the rounding bias
+ * (half - 1 + the least significant kept bit) and mask off the
+ * low (1075 - exp) bits; the add's carry into the exponent field
+ * is the required renormalisation.  |a| < 1: +-1 when |a| > 1/2,
+ * else signed zero (exactly 1/2 ties to the even zero).
+ * exp >= 1075 (already integral, inf, NaN): unchanged. */
+static LLVMValueRef
+emit_fround_even64(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, a, i64, "");
+   LLVMValueRef exp = LLVMBuildAnd(
+      x->bld, LLVMBuildLShr(x->bld, bits, LLVMConstInt(i64, 52, false),
+                            ""),
+      LLVMConstInt(i64, 0x7FF, false), "");
+   LLVMValueRef sign = LLVMBuildAnd(
+      x->bld, bits, LLVMConstInt(i64, 0x8000000000000000ull, false),
+      "");
+   LLVMValueRef clear = LLVMBuildSub(x->bld,
+                                     LLVMConstInt(i64, 1075, false),
+                                     exp, "");
+   LLVMValueRef half = LLVMBuildShl(
+      x->bld, LLVMConstInt(i64, 1, false),
+      LLVMBuildSub(x->bld, clear, LLVMConstInt(i64, 1, false), ""),
+      "");
+   LLVMValueRef lsb = LLVMBuildAnd(
+      x->bld, LLVMBuildLShr(x->bld, bits, clear, ""),
+      LLVMConstInt(i64, 1, false), "");
+   LLVMValueRef biased = LLVMBuildAdd(
+      x->bld, bits,
+      LLVMBuildAdd(x->bld,
+                   LLVMBuildSub(x->bld, half,
+                                LLVMConstInt(i64, 1, false), ""),
+                   lsb, ""), "");
+   LLVMValueRef rounded = LLVMBuildAnd(
+      x->bld, biased,
+      LLVMBuildShl(x->bld, LLVMConstInt(i64, ~0ull, false), clear,
+                   ""), "");
+   LLVMValueRef mag = LLVMBuildAnd(
+      x->bld, bits, LLVMConstInt(i64, 0x7FFFFFFFFFFFFFFFull, false),
+      "");
+   LLVMValueRef gt_half = LLVMBuildICmp(
+      x->bld, LLVMIntUGT, mag,
+      LLVMConstInt(i64, 0x3FE0000000000000ull, false), "");
+   LLVMValueRef small = emit_blend_int(
+      x, gt_half,
+      LLVMBuildOr(x->bld, sign,
+                  LLVMConstInt(i64, 0x3FF0000000000000ull, false), ""),
+      sign);
+   LLVMValueRef is_small = LLVMBuildICmp(x->bld, LLVMIntULT, exp,
+                                         LLVMConstInt(i64, 1023,
+                                                      false), "");
+   LLVMValueRef is_big = LLVMBuildICmp(x->bld, LLVMIntUGE, exp,
+                                       LLVMConstInt(i64, 1075, false),
+                                       "");
+   LLVMValueRef r = emit_blend_int(x, is_small, small, rounded);
+   r = emit_blend_int(x, is_big, bits, r);
+   return LLVMBuildBitCast(x->bld, r, f64_type(x), "");
 }
 
 /* i64 -> f32 with round-to-nearest-even, spelled out in IR:
@@ -1597,12 +1781,12 @@ xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
                           LLVMConstReal(f32_type(x), 0.5), "");
    all[1] = LLVMBuildFAdd(x->bld, pyf,
                           LLVMConstReal(f32_type(x), 0.5), "");
-   all[2] = emit_fma32(x, param_f32(x, base + 4), pxf,
+   all[2] = emit_fma(x, param_f32(x, base + 4), pxf,
                        param_f32(x, base + 0));
-   all[2] = emit_fma32(x, param_f32(x, base + 8), pyf, all[2]);
-   all[3] = emit_fma32(x, param_f32(x, base + 16), pxf,
+   all[2] = emit_fma(x, param_f32(x, base + 8), pyf, all[2]);
+   all[3] = emit_fma(x, param_f32(x, base + 16), pxf,
                        param_f32(x, base + 12));
-   all[3] = emit_fma32(x, param_f32(x, base + 20), pyf, all[3]);
+   all[3] = emit_fma(x, param_f32(x, base + 20), pyf, all[3]);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < ncomp; i++)
       comps[i] = all[comp0 + i];
@@ -4867,10 +5051,10 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             acc = LLVMBuildFMul(x->bld, acc, contrib, "");
             break;
          case nir_op_fmin:
-            acc = emit_minmax32(x, true, acc, contrib);
+            acc = emit_minmax(x, true, acc, contrib);
             break;
          case nir_op_fmax:
-            acc = emit_minmax32(x, false, acc, contrib);
+            acc = emit_minmax(x, false, acc, contrib);
             break;
          default: UNREACHABLE("float reduce op");
          }
@@ -6107,7 +6291,7 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
             xlate_fail(x, "ffma source missing");
             return;
          }
-         comps[c] = emit_fma32(x, fa, fb, fc);
+         comps[c] = emit_fma(x, fa, fb, fc);
          if (def->bit_size == 16)
             comps[c] = f32_to_f16_bits(x, comps[c]);
       }
@@ -6118,8 +6302,47 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
    const nir_op_info *info = &nir_op_infos[op];
    const bool out_float = (info->output_type & nir_type_float) != 0;
    if (def->bit_size == 64 && out_float) {
-      xlate_fail(x, "64-bit float alu outside S4 subset");
-      return;
+      /* B-F64: f64 ALU over native Zdinx primitives.  The ops
+       * admitted here lower libcall-free on this target (measured
+       * per-op in f64-probe/PROBE.md); everything else keeps an
+       * exact refusal -- frem is libm fmod, the SFU class
+       * (fexp2 / flog2 / fpow / fsin / fcos) is f32-only
+       * hardware, and an op with no case below was never carried.
+       * i2f64 / u2f64 are admitted here and refuse their
+       * 64-bit-source shape (compiler-rt __floatdidf /
+       * __floatundidf) in their cases.  ffma / ffma_weak are
+       * handled before this gate (emit_fma). */
+      switch (op) {
+      case nir_op_fadd:
+      case nir_op_fsub:
+      case nir_op_fmul:
+      case nir_op_fdiv:
+      case nir_op_fneg:
+      case nir_op_fabs:
+      case nir_op_fmin:
+      case nir_op_fmax:
+      case nir_op_fsqrt:
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_ftrunc:
+      case nir_op_ffloor:
+      case nir_op_fceil:
+      case nir_op_fround_even:
+      case nir_op_fsign:
+      case nir_op_ffract:
+      case nir_op_f2f64:
+      case nir_op_i2f64:
+      case nir_op_u2f64:
+      case nir_op_b2f64:
+         break;
+      case nir_op_frem:
+         xlate_fail(x, "frem f64 lowers to libm fmod outside "
+                       "B-F64 subset");
+         return;
+      default:
+         xlate_fail(x, "64-bit float alu outside S4 subset");
+         return;
+      }
    }
 
    for (unsigned c = 0; c < ncomp; c++) {
@@ -6161,6 +6384,10 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       case nir_op_fdiv: r = LLVMBuildFDiv(x->bld, a, b, ""); break;
       case nir_op_fneg: r = LLVMBuildFNeg(x->bld, a, ""); break;
       case nir_op_fabs: {
+         if (def->bit_size == 64) {
+            r = emit_fabs64(x, a);
+            break;
+         }
          LLVMValueRef bits = LLVMBuildBitCast(x->bld, a, int_type(x, 32), "");
          bits = LLVMBuildAnd(x->bld, bits,
                              LLVMConstInt(int_type(x, 32), 0x7FFFFFFF, false),
@@ -6246,6 +6473,25 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildZExt(x->bld, LLVMBuildICmp(x->bld, LLVMIntUGE, a, b, ""),
                            int_type(x, 32), "");
          break;
+      case nir_op_i2f64:
+         /* A 64-bit source lowers to __floatdidf (compiler-rt)
+          * on RV32 -- refuse exactly that shape.  Narrower
+          * sources are a single fcvt.d.w. */
+         if (alu->src[0].src.ssa->bit_size == 64) {
+            xlate_fail(x, "i2f64 from 64-bit source outside "
+                          "B-F64 subset");
+            return;
+         }
+         r = LLVMBuildSIToFP(x->bld, a, f64_type(x), "");
+         break;
+      case nir_op_u2f64:
+         if (alu->src[0].src.ssa->bit_size == 64) {
+            xlate_fail(x, "u2f64 from 64-bit source outside "
+                          "B-F64 subset");
+            return;
+         }
+         r = LLVMBuildUIToFP(x->bld, a, f64_type(x), "");
+         break;
       case nir_op_i2f32:
          /* M5: 64-bit sources occur in the BVH build kernels
           * (emulated-float header fields). On RV32 the IR ops
@@ -6277,6 +6523,15 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          break;
       case nir_op_f2u8:
          r = LLVMBuildFPToUI(x->bld, a, int_type(x, 8), "");
+         break;
+      case nir_op_f2f64:
+         /* The fetch delivers a double (64-bit source), a float
+          * (32), or a float widened exactly from half (16, via
+          * def16_as_f32); each step is one fcvt and exact, and a
+          * 64-bit source is the value itself. */
+         r = LLVMTypeOf(a) == f64_type(x)
+                ? a
+                : LLVMBuildFPExt(x->bld, a, f64_type(x), "");
          break;
       case nir_op_f2f32:
          if (alu->src[0].src.ssa->bit_size == 64) {
@@ -6361,19 +6616,29 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          }
          break;
       }
-      case nir_op_fmin: r = emit_minmax32(x, true, a, b); break;
-      case nir_op_fmax: r = emit_minmax32(x, false, a, b); break;
-      case nir_op_fsqrt: r = emit_sqrt32(x, a); break;
+      case nir_op_fmin: r = emit_minmax(x, true, a, b); break;
+      case nir_op_fmax: r = emit_minmax(x, false, a, b); break;
+      case nir_op_fsqrt: r = emit_sqrt(x, a); break;
       case nir_op_frcp:
          /* Exact: gallivm's lp_build_rcp is an IEEE FDiv in this
-          * build (the RCPPS path is disabled), NOT sfu.rcp. */
-         r = LLVMBuildFDiv(x->bld, LLVMConstReal(f32_type(x), 1.0), a, "");
+          * build (the RCPPS path is disabled), NOT sfu.rcp.  At
+          * f64 the 1.0 goes through f64_const (a ConstantFP
+          * double would be pooled by the backend). */
+         r = LLVMBuildFDiv(x->bld,
+                           def->bit_size == 64
+                              ? f64_const(x, 1.0)
+                              : LLVMConstReal(f32_type(x), 1.0),
+                           a, "");
          break;
       case nir_op_frsq: {
          /* Exact: lp_build_rsqrt is rcp(sqrt(x)) -- an exact divide
           * of the exact sqrt, NOT sfu.rsqrt. */
-         LLVMValueRef sq = emit_sqrt32(x, a);
-         r = LLVMBuildFDiv(x->bld, LLVMConstReal(f32_type(x), 1.0), sq, "");
+         LLVMValueRef sq = emit_sqrt(x, a);
+         r = LLVMBuildFDiv(x->bld,
+                           def->bit_size == 64
+                              ? f64_const(x, 1.0)
+                              : LLVMConstReal(f32_type(x), 1.0),
+                           sq, "");
          break;
       }
       case nir_op_fexp2: r = emit_sfu(x, LGPU_SFU_EXP2_FUNCT7, a); break;
@@ -6392,8 +6657,25 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       case nir_op_fcos:
          r = emit_sfu(x, LGPU_SFU_COS_FUNCT7, emit_trig_reduce(x, a));
          break;
-      case nir_op_ftrunc: r = emit_ftrunc32(x, a); break;
+      case nir_op_ffract:
+         /* x - floor(x), the GLSL definition.  Only the f64 form
+          * is carried (B-F64); narrower widths keep the refusal
+          * they have today. */
+         if (def->bit_size != 64) {
+            xlate_fail(x, "ffract outside B-F64 subset");
+            return;
+         }
+         r = LLVMBuildFSub(x->bld, a, emit_ffloor64(x, a), "");
+         break;
+      case nir_op_ftrunc:
+         r = def->bit_size == 64 ? emit_ftrunc64(x, a)
+                                 : emit_ftrunc32(x, a);
+         break;
       case nir_op_ffloor: {
+         if (def->bit_size == 64) {
+            r = emit_ffloor64(x, a);
+            break;
+         }
          LLVMValueRef t = emit_ftrunc32(x, a);
          LLVMValueRef gt = LLVMBuildFCmp(x->bld, LLVMRealOGT, t, a, "");
          r = LLVMBuildSelect(
@@ -6403,6 +6685,10 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          break;
       }
       case nir_op_fceil: {
+         if (def->bit_size == 64) {
+            r = emit_fceil64(x, a);
+            break;
+         }
          LLVMValueRef t = emit_ftrunc32(x, a);
          LLVMValueRef lt = LLVMBuildFCmp(x->bld, LLVMRealOLT, t, a, "");
          r = LLVMBuildSelect(
@@ -6412,6 +6698,10 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          break;
       }
       case nir_op_fround_even: {
+         if (def->bit_size == 64) {
+            r = emit_fround_even64(x, a);
+            break;
+         }
          /* Round to nearest, ties to even.  The f32 magic add
           * (1.5*2^23) rounds at the granularity of the sum's ULP,
           * which exceeds 1 once |a| >= 2^22, so it is only exact
@@ -6440,6 +6730,23 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          break;
       }
       case nir_op_fsign: {
+         if (def->bit_size == 64) {
+            /* The f32 construction at 64 bits (copysign of 1.0,
+             * +0.0 on the equal arm), with the selection as a
+             * bit blend (see emit_ftrunc64). */
+            LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+            LLVMValueRef eq = LLVMBuildFCmp(x->bld, LLVMRealOEQ, a,
+                                            f64_const(x, 0.0), "");
+            LLVMValueRef cs = emit_copysign64(x, f64_const(x, 1.0),
+                                              a);
+            r = LLVMBuildBitCast(
+               x->bld,
+               emit_blend_int(
+                  x, eq, LLVMConstInt(i64, 0, false),
+                  LLVMBuildBitCast(x->bld, cs, i64, "")),
+               f64_type(x), "");
+            break;
+         }
          LLVMValueRef eq = LLVMBuildFCmp(x->bld, LLVMRealOEQ, a,
                                          LLVMConstReal(f32_type(x), 0.0),
                                          "");
@@ -6456,6 +6763,22 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildSelect(x->bld, ne,
                              LLVMConstReal(f32_type(x), 1.0),
                              LLVMConstReal(f32_type(x), 0.0), "");
+         break;
+      }
+      case nir_op_b2f64: {
+         /* The b2f32 construction with the selection as a bit
+          * blend (see emit_ftrunc64). */
+         LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+         LLVMValueRef ne = LLVMBuildICmp(
+            x->bld, LLVMIntNE, a, LLVMConstInt(LLVMTypeOf(a), 0, false),
+            "");
+         r = LLVMBuildBitCast(
+            x->bld,
+            emit_blend_int(
+               x, ne,
+               LLVMBuildBitCast(x->bld, f64_const(x, 1.0), i64, ""),
+               LLVMConstInt(i64, 0, false)),
+            f64_type(x), "");
          break;
       }
       case nir_op_imin:
