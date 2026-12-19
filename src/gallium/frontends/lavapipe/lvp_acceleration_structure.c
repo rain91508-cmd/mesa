@@ -407,12 +407,16 @@ lvp_encode_as(struct vk_acceleration_structure *dst, VkDeviceAddress intermediat
       case VK_GEOMETRY_TYPE_INSTANCES_KHR: {
          const struct vk_ir_instance_node *ir_instance = ir_leaf;
          struct lvp_bvh_instance_node *output_instance = output_leaf;
-         /* The instance data carries the app-visible (GPU-space)
-          * BLAS address; the encoded BVH is walked by the
-          * traversal service in host space, so the reference is
-          * resolved back to the host pointer it names. */
-         output_instance->bvh_ptr =
-            (uint64_t)(uintptr_t)lvp_lgpu_resolve_bda(ir_instance->base_ptr);
+         /* The instance data carries the app-visible BLAS
+          * address, and the encoded BVH keeps it in that form:
+          * the BVH is walked by shader-side traversal (the
+          * trace-rays dispatcher) in the app-visible address
+          * space -- GPU space while the LGPU sim is enabled,
+          * the host VA natively, which is exactly the form
+          * base_ptr already carries.  The fork's host-side
+          * trace service (lp_lgpu_fs.c) translates the instance
+          * references back when it walks a TLAS in host space. */
+         output_instance->bvh_ptr = ir_instance->base_ptr;
          output_instance->custom_instance_and_mask = ir_instance->custom_instance_and_mask;
          output_instance->sbt_offset_and_flags =
             lvp_pack_sbt_offset_and_flags(ir_instance->sbt_offset_and_flags & 0xFFFFFF,

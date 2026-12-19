@@ -487,6 +487,9 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
       bool is_const;
       if (lvp_lgpu_bind_is_buffer(&set->layout->binding[i], &is_const))
          total += set->layout->binding[i].array_size;
+      else if (set->layout->binding[i].type ==
+               VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+         total += set->layout->binding[i].array_size;
    }
    if (!total)
       return;
@@ -498,8 +501,33 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
       const struct lvp_descriptor_set_binding_layout *bind =
          &set->layout->binding[i];
       bool is_const;
-      if (!lvp_lgpu_bind_is_buffer(bind, &is_const))
+      if (!lvp_lgpu_bind_is_buffer(bind, &is_const)) {
+         if (bind->type != VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+            continue;
+         /* An AS descriptor is a bare u64 device address in set
+          * memory (the host VA of the AS range).  Note it like a
+          * buffer slot so the shadow carries the GPU address the
+          * registry assigns that range; without the note the
+          * shadow kept the host VA and a shader-side traversal
+          * (the trace-rays dispatcher) dereferenced it in GPU
+          * space.  The size is 0: the shadow resolves the pointer
+          * by containment in the AS buffer's registered range,
+          * which the bind-time note already established.  A VA
+          * naming no registered range (capture-replay form) is
+          * left unnoted, keeping the set memory's value, exactly
+          * as the heap-copy publication leaves it. */
+         for (uint32_t j = 0; j < bind->array_size; j++) {
+            uint64_t va;
+            memcpy(&va, base + bind->offset + j * bind->stride, 8);
+            if (!va || !lp_lgpu_gpu_addr_of((const void *)(uintptr_t)va))
+               continue;
+            notes[n].slot_off = bind->offset + j * bind->stride;
+            notes[n].data = (const void *)(uintptr_t)va;
+            notes[n].size = 0;
+            n++;
+         }
          continue;
+      }
       for (uint32_t j = 0; j < bind->array_size; j++) {
          struct lp_buffer_descriptor *desc =
             (struct lp_buffer_descriptor *)(base + bind->offset +

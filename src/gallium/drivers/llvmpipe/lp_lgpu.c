@@ -446,6 +446,69 @@ lp_lgpu_forget_desc_set(const void *base_)
 }
 
 /* ------------------------------------------------------------------ */
+/* Pointer-struct notes (see lp_lgpu.h).                             */
+/* ------------------------------------------------------------------ */
+
+#define LGPU_PTR_STRUCT_MAX_NOTES 64
+static struct lp_lgpu_ptr_struct_note lgpu_ptr_notes[LGPU_PTR_STRUCT_MAX_NOTES];
+static unsigned lgpu_ptr_notes_n;
+
+void
+lp_lgpu_note_ptr_struct(const void *base, size_t size,
+                        const uint32_t *offsets, unsigned n_offsets)
+{
+   if (!base || !size || n_offsets > LP_LGPU_PTR_STRUCT_MAX_OFFSETS)
+      return;
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lp_lgpu_ptr_struct_note *n = NULL;
+   for (unsigned i = 0; i < lgpu_ptr_notes_n; i++)
+      if (lgpu_ptr_notes[i].base == base) {
+         n = &lgpu_ptr_notes[i];
+         break;
+      }
+   if (!n && lgpu_ptr_notes_n < LGPU_PTR_STRUCT_MAX_NOTES)
+      n = &lgpu_ptr_notes[lgpu_ptr_notes_n++];
+   if (n) {
+      n->base = base;
+      n->size = size;
+      n->n_offsets = n_offsets;
+      for (unsigned i = 0; i < n_offsets; i++)
+         n->offsets[i] = offsets[i];
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+void
+lp_lgpu_forget_ptr_struct(const void *base)
+{
+   simple_mtx_lock(&lgpu_reg_lock);
+   for (unsigned i = 0; i < lgpu_ptr_notes_n; i++) {
+      if (lgpu_ptr_notes[i].base == base) {
+         lgpu_ptr_notes[i] = lgpu_ptr_notes[--lgpu_ptr_notes_n];
+         break;
+      }
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+bool
+lp_lgpu_ptr_struct_note_for(const void *base, size_t size,
+                            struct lp_lgpu_ptr_struct_note *out)
+{
+   bool found = false;
+   simple_mtx_lock(&lgpu_reg_lock);
+   for (unsigned i = 0; i < lgpu_ptr_notes_n; i++) {
+      if (lgpu_ptr_notes[i].base == base && lgpu_ptr_notes[i].size == size) {
+         *out = lgpu_ptr_notes[i];
+         found = true;
+         break;
+      }
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+   return found;
+}
+
+/* ------------------------------------------------------------------ */
 /* Per-launch region-table builder.                                  */
 /* ------------------------------------------------------------------ */
 

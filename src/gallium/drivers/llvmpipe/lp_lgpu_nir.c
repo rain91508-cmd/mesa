@@ -208,6 +208,9 @@ struct lgpu_xlate {
    LLVMBasicBlockRef exit_bb;
    bool *def_slotted;              /* [LGPU_MAX_DEFS] */
    LLVMValueRef *def_slots;        /* [LGPU_MAX_DEFS * 4] i64 allocas */
+   LLVMValueRef scratch_alloca;    /* per-lane scratch byte array
+                                    * (mem_scratch), created lazily at
+                                    * the first scratch access */
    LLVMValueRef tex_stage;         /* [24 x i32] Landing 3 tex staging
                                     * alloca, created lazily at the first
                                     * tex-class op (tex_stage_ptr) */
@@ -3568,6 +3571,50 @@ cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
 
 
 /* ------------------------------------------------------------------ */
+/* Scratch memory (nir_intrinsic_load_scratch / store_scratch).       */
+/*                                                                    */
+/* Native gallivm addresses a per-thread private buffer at            */
+/* scratch_ptr + byte offset (visit_load_scratch / visit_store_       */
+/* scratch in lp_bld_nir_soa.c), the buffer sized by the shader's     */
+/* scratch_size. The model's per-lane provision is the lane's own     */
+/* stack frame: the scratch area is one byte-array alloca in the      */
+/* entry block, and accesses go through its integer address -- the    */
+/* per-lane stacks are registered regions -- reusing the              */
+/* cs_load/cs_store component walk. The alloca is uninitialized,      */
+/* matching native scratch, whose initial contents are undefined.     */
+/* ------------------------------------------------------------------ */
+
+static LLVMValueRef
+scratch_addr(struct lgpu_xlate *x, nir_src *off_src)
+{
+   if (!x->scratch_alloca) {
+      const unsigned size = x->nir->scratch_size ? x->nir->scratch_size : 16;
+      LLVMBasicBlockRef cur = LLVMGetInsertBlock(x->bld);
+      LLVMBasicBlockRef entry = x->block_bb[0];
+      LLVMValueRef term = LLVMGetBasicBlockTerminator(entry);
+      if (term)
+         LLVMPositionBuilderBefore(x->bld, term);
+      else
+         LLVMPositionBuilderAtEnd(x->bld, entry);
+      x->scratch_alloca = LLVMBuildArrayAlloca(
+         x->bld, LLVMInt8TypeInContext(x->ctx),
+         LLVMConstInt(LLVMInt32TypeInContext(x->ctx), size, false), "");
+      LLVMSetAlignment(x->scratch_alloca, 16);
+      LLVMPositionBuilderAtEnd(x->bld, cur);
+   }
+   LLVMValueRef off = def_comp_as(x, off_src->ssa, 0, false);
+   if (!off) {
+      xlate_fail(x, "scratch offset missing");
+      return NULL;
+   }
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(off)) != 32)
+      off = LLVMBuildTrunc(x->bld, off, int_type(x, 32), "");
+   LLVMValueRef base = LLVMBuildPtrToInt(x->bld, x->scratch_alloca,
+                                         int_type(x, 32), "");
+   return LLVMBuildAdd(x->bld, base, off, "");
+}
+
+/* ------------------------------------------------------------------ */
 /* Robust buffer access (the ACCESS_IN_BOUNDS checks).                */
 /*                                                                    */
 /* lvp's robustness lowering inserts no checks: lvp_nir_opt_          */
@@ -5467,6 +5514,22 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       break;
    }
+   case nir_intrinsic_load_scratch: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef addr = scratch_addr(x, &instr->src[0]);
+      if (addr)
+         cs_load(x, instr, addr);
+      break;
+   }
+   case nir_intrinsic_store_scratch: {
+      if (!cs_stage(x))
+         break;
+      LLVMValueRef addr = scratch_addr(x, &instr->src[1]);
+      if (addr)
+         cs_store(x, instr, addr, 0);
+      break;
+   }
    case nir_intrinsic_load_global: {
       if (!cs_stage(x))
          break;
@@ -6610,6 +6673,13 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
                f32_type(x), "");
          } else if (def->bit_size == 64) {
             r = blended;
+         } else if (def->bit_size == 1) {
+            /* Bool defs are stored as i32 0/1 lanes (comparisons
+             * zext to i32; the slotted reload assumes that width).
+             * Truncating the blend to i1 here made same-block
+             * consumers build invalid mixed-width IR (an iand of
+             * i32 and i1), which the backend rejects fatally. */
+            r = LLVMBuildTrunc(x->bld, blended, int_type(x, 32), "");
          } else {
             r = LLVMBuildTrunc(x->bld, blended,
                                int_type(x, def->bit_size), "");
@@ -6881,6 +6951,39 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
                              "");
          break;
       }
+      case nir_op_pack_64_2x32_split: {
+         /* (src1 << 32) | src0 over the two 32-bit sources,
+          * normalized to i32 first (the lane storage form may be
+          * wider), then widened into the 64-bit result. */
+         LLVMValueRef lo = a, hi = b;
+         if (LLVMGetIntTypeWidth(LLVMTypeOf(lo)) > 32)
+            lo = LLVMBuildTrunc(x->bld, lo, int_type(x, 32), "");
+         else if (LLVMGetIntTypeWidth(LLVMTypeOf(lo)) < 32)
+            lo = LLVMBuildZExt(x->bld, lo, int_type(x, 32), "");
+         if (LLVMGetIntTypeWidth(LLVMTypeOf(hi)) > 32)
+            hi = LLVMBuildTrunc(x->bld, hi, int_type(x, 32), "");
+         else if (LLVMGetIntTypeWidth(LLVMTypeOf(hi)) < 32)
+            hi = LLVMBuildZExt(x->bld, hi, int_type(x, 32), "");
+         r = LLVMBuildOr(
+            x->bld,
+            LLVMBuildZExt(x->bld, lo, int_type(x, 64), ""),
+            LLVMBuildShl(x->bld,
+                         LLVMBuildZExt(x->bld, hi, int_type(x, 64), ""),
+                         LLVMConstInt(int_type(x, 64), 32, false), ""),
+            "");
+         break;
+      }
+      case nir_op_b2b1:
+         /* Bools live in i32 lanes as clean 0/1 values (the
+          * comparison cases above); b2b1 is the identity on that
+          * form up to the nonzero test, which also covers a
+          * 1-bit source lane verbatim. */
+         r = LLVMBuildZExt(
+            x->bld,
+            LLVMBuildICmp(x->bld, LLVMIntNE, a,
+                          LLVMConstInt(LLVMTypeOf(a), 0, false), ""),
+            int_type(x, 32), "");
+         break;
       default:
          xlate_fail(x, "alu op outside S2 subset");
          return;
@@ -8239,6 +8342,73 @@ codegen(struct lgpu_xlate *x)
    return prog;
 }
 
+/* ------------------------------------------------------------------ */
+/* B-CALL (xlate-outcall): the multi-impl inline pre-pass.         */
+/* nir_inline_functions() cannot inline a recursive callee (it    */
+/* would clone the callee into itself without bound) and needs    */
+/* every callee to carry an impl, so the pre-pass in              */
+/* lp_lgpu_translate_nir runs only when the whole function graph  */
+/* is acyclic and fully implemented; otherwise the shader keeps   */
+/* its multi-impl form and the gate below declines it, exactly as */
+/* before the pre-pass existed.  (Valid SPIR-V and GLSL admit no  */
+/* recursion, so the guard fires only on malformed input.)        */
+/* ------------------------------------------------------------------ */
+
+static int
+lgpu_func_index(nir_function **funcs, unsigned nfuncs, nir_function *f)
+{
+   for (unsigned i = 0; i < nfuncs; i++)
+      if (funcs[i] == f)
+         return (int)i;
+   return -1;
+}
+
+static bool
+lgpu_call_dfs(nir_function **funcs, unsigned nfuncs, uint8_t *state,
+              unsigned idx)
+{
+   state[idx] = 1; /* on the DFS stack */
+   nir_function_impl *impl = funcs[idx]->impl;
+   if (impl) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_call)
+               continue;
+            nir_call_instr *call = nir_instr_as_call(instr);
+            const int ci = lgpu_func_index(funcs, nfuncs, call->callee);
+            if (ci < 0 || !call->callee->impl)
+               return false; /* callee without an impl */
+            if (state[ci] == 1)
+               return false; /* back edge: a call cycle */
+            if (state[ci] == 0 &&
+                !lgpu_call_dfs(funcs, nfuncs, state, (unsigned)ci))
+               return false;
+         }
+      }
+   }
+   state[idx] = 2; /* done */
+   return true;
+}
+
+static bool
+lgpu_inline_prepass_safe(nir_shader *nir)
+{
+   unsigned nfuncs = 0;
+   nir_foreach_function(func, nir)
+      nfuncs++;
+   if (nfuncs < 2)
+      return true;
+   nir_function **funcs = ralloc_array(nir, nir_function *, nfuncs);
+   uint8_t *state = rzalloc_array(nir, uint8_t, nfuncs);
+   unsigned n = 0;
+   nir_foreach_function(func, nir)
+      funcs[n++] = func;
+   for (unsigned i = 0; i < n; i++)
+      if (state[i] == 0 && !lgpu_call_dfs(funcs, nfuncs, state, i))
+         return false;
+   return true;
+}
+
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 {
@@ -8297,6 +8467,57 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
    NIR_PASS(_, x->nir, nir_lower_reg_intrinsics_to_ssa);
    NIR_PASS(_, x->nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
             lgpu_type_size_vec4, 0);
+
+   /* B-CALL: normalize a multi-impl shader to the single-impl
+    * form the walker requires, on the clone, before any analysis
+    * runs.  The population is the ray-tracing dispatch shaders:
+    * a compute dispatcher calling parameterless stage impls that
+    * share shader-scope state.  The canonical inline recipe
+    * (nir_functions.c; the same sequence lvp_pipeline.c runs for
+    * its own late inlining): lower returns, inline every callee
+    * into the entrypoint, clean the deref casts the inliner
+    * leaves, drop the non-entrypoints -- followed by the locals
+    * spine above, because inlining can carry callee locals into
+    * the entrypoint in the memory/register forms the spine
+    * normalizes.  The guard keeps the pre-pass off any shader it
+    * cannot fully inline; those keep the gate's decline below.
+    * Single-impl shaders -- the whole previously translating
+    * population -- never enter this block. */
+   {
+      unsigned n_impls = 0;
+      nir_foreach_function(func, x->nir)
+         if (func->impl)
+            n_impls++;
+      if (n_impls > 1 && lgpu_inline_prepass_safe(x->nir)) {
+         NIR_PASS(_, x->nir, nir_lower_returns);
+         NIR_PASS(_, x->nir, nir_inline_functions);
+         NIR_PASS(_, x->nir, nir_opt_deref);
+         nir_remove_non_entrypoints(x->nir);
+         NIR_PASS(_, x->nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, x->nir, nir_remove_dead_derefs);
+         NIR_PASS(_, x->nir, nir_remove_dead_variables,
+                  nir_var_function_temp, NULL);
+         nir_convert_from_ssa(x->nir, true, true);
+         nir_lower_locals_to_regs(x->nir, 1);
+         NIR_PASS(_, x->nir, nir_lower_reg_intrinsics_to_ssa);
+         /* A surviving call instruction means a callee could not
+          * be inlined after all; decline with the gate's own
+          * reason rather than walking calls. */
+         nir_function_impl *eimpl = nir_shader_get_entrypoint(x->nir);
+         bool call_left = false;
+         if (eimpl) {
+            nir_foreach_block(block, eimpl) {
+               nir_foreach_instr(instr, block)
+                  if (instr->type == nir_instr_type_call)
+                     call_left = true;
+            }
+         }
+         if (!eimpl || call_left) {
+            xlate_fail(x, "multiple function impls");
+            goto out;
+         }
+      }
+   }
 
    collect_io_info(x);
 

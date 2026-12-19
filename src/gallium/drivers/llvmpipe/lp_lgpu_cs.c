@@ -155,6 +155,7 @@ lp_lgpu_cs_func(const void *prog_,
    struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
    bool publish_failed = false;
    void *heap_copy = NULL;
+   void *rt_copy = NULL;
    for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++) {
       const uint8_t *host = (const uint8_t *)(uintptr_t)resources->ssbos[i].u;
       if (!host)
@@ -165,8 +166,56 @@ lp_lgpu_cs_func(const void *prog_,
        * nevertheless makes faults cleanly as unmapped. */
       uint32_t gpu = 0;
       if (resources->ssbos[i].num_elements) {
-         gpu = lp_lgpu_launch_add(lr, host,
-                                  resources->ssbos[i].num_elements);
+         struct lp_lgpu_ptr_struct_note pnote;
+         if (lp_lgpu_ptr_struct_note_for(host,
+                                         resources->ssbos[i].num_elements,
+                                         &pnote)) {
+            /* A driver-built struct whose noted fields hold host
+             * pointers (the trace-rays command struct): publish a
+             * translated copy whose noted fields hold the registry
+             * GPU addresses of the ranges they name, as the CB1
+             * heap copy below translates its pointer fields. The
+             * original stays in host form, so a refused launch
+             * still runs natively on valid pointers. A noted field
+             * naming no registered range refuses the launch: the
+             * registry cannot back the address the shader would
+             * dereference. */
+            uint8_t *copy = NULL;
+            if (rt_copy) {
+               publish_failed = true;
+            } else if (!(copy = malloc(resources->ssbos[i].num_elements))) {
+               publish_failed = true;
+            } else {
+               memcpy(copy, host, resources->ssbos[i].num_elements);
+               for (unsigned f = 0; f < pnote.n_offsets; f++) {
+                  uint64_t v;
+                  memcpy(&v, copy + pnote.offsets[f], sizeof(v));
+                  if (!v)
+                     continue;
+                  const uint32_t g =
+                     lp_lgpu_gpu_addr_of((const void *)(uintptr_t)v);
+                  if (!g) {
+                     publish_failed = true;
+                     break;
+                  }
+                  const uint64_t nv = g;
+                  memcpy(copy + pnote.offsets[f], &nv, sizeof(nv));
+               }
+               if (!publish_failed) {
+                  gpu = lp_lgpu_launch_add(lr, copy,
+                                           resources->ssbos[i].num_elements);
+                  if (gpu)
+                     rt_copy = copy;
+                  else
+                     publish_failed = true;
+               }
+               if (!gpu)
+                  free(copy);
+            }
+         } else {
+            gpu = lp_lgpu_launch_add(lr, host,
+                                     resources->ssbos[i].num_elements);
+         }
          if (!gpu)
             publish_failed = true;
       }
@@ -210,7 +259,7 @@ lp_lgpu_cs_func(const void *prog_,
             true;
          lp_lgpu_acct_declined("CS", "publish");
       }
-      free(heap_copy);
+      free(heap_copy); free(rt_copy);
       return false;
    }
 
@@ -243,7 +292,7 @@ lp_lgpu_cs_func(const void *prog_,
          }
          free(img_table);
          free(samp_table);
-         free(heap_copy);
+         free(heap_copy); free(rt_copy);
          return false;
       }
    }
@@ -258,7 +307,7 @@ lp_lgpu_cs_func(const void *prog_,
    uint8_t *slm_buf = calloc(1, LP_LGPU_CS_SLM_SIZE);
    if (!slm_buf) {
       fprintf(stderr, "lp_lgpu: CS shim SLM alloc failed\n");
-      free(heap_copy);
+      free(heap_copy); free(rt_copy);
       return false;
    }
 
@@ -279,7 +328,7 @@ lp_lgpu_cs_func(const void *prog_,
       free(csrs);
       free(arrivals);
       free(stacks);
-      free(heap_copy);
+      free(heap_copy); free(rt_copy);
       return false;
    }
    /* The stack arena and the param block join the region table. */
@@ -306,7 +355,7 @@ lp_lgpu_cs_func(const void *prog_,
       free(slm_buf);
       free(img_table);
       free(samp_table);
-      free(heap_copy);
+      free(heap_copy); free(rt_copy);
       return false;
    }
 
@@ -443,6 +492,6 @@ lp_lgpu_cs_func(const void *prog_,
    free(slm_buf);
    free(img_table);
    free(samp_table);
-   free(heap_copy);
+   free(heap_copy); free(rt_copy);
    return true;
 }

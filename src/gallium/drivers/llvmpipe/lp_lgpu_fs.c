@@ -267,9 +267,11 @@ lp_lgpu_fs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
  * the AS buffer's GPU address, translated to its host backing
  * through the warp's region table (the traversal core itself
  * addresses the AS by host pointer, including the BLAS addresses
- * stored inside instance nodes, which are driver-internal and
- * never shader-visible). A candidate (non-opaque / AABB) result
- * is outside the pinned one-shot subset and faults the warp. */
+ * stored inside instance nodes; the encoded BVH carries them in
+ * the app-visible (GPU) address space, so this host-space walk
+ * translates them in a private TLAS copy first). A candidate
+ * (non-opaque / AABB) result is outside the pinned one-shot
+ * subset and faults the warp. */
 static bool
 lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
                     const struct lp_lgpu_trace_op *op)
@@ -288,6 +290,42 @@ lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
       const uint8_t *as_host = lp_lgpu_host_ptr(w, handle, 1);
       if (!as_host)
          return false;
+      /* The encoded BVH's instance nodes carry the BLAS address
+       * in the app-visible (GPU) space, but this service walks
+       * the TLAS in host space (space == NULL below).  When the
+       * TLAS has instances, walk a private copy with each
+       * instance reference resolved back to the host pointer it
+       * names; the app-visible BVH is never written.  Header
+       * field offsets and the 120-byte instance node are the
+       * lvp_bvh format (lvp_acceleration_structure.h), the same
+       * layout lp_lgpu_trav.c reads. */
+      uint8_t *tlas_copy = NULL;
+      {
+         uint32_t compacted, inst_count, leaf_off;
+         memcpy(&compacted, as_host + 24, 4);
+         memcpy(&inst_count, as_host + 32, 4);
+         memcpy(&leaf_off, as_host + 36, 4);
+         if (inst_count > 0) {
+            tlas_copy = malloc(compacted);
+            if (!tlas_copy)
+               return false;
+            memcpy(tlas_copy, as_host, compacted);
+            for (uint32_t i = 0; i < inst_count; i++) {
+               uint8_t *node = tlas_copy + leaf_off + i * 120;
+               uint64_t blas_gpu;
+               memcpy(&blas_gpu, node, 8);
+               const uint8_t *blas_host =
+                  lp_lgpu_host_ptr(w, (uint32_t)blas_gpu, 1);
+               if (!blas_host) {
+                  free(tlas_copy);
+                  return false;
+               }
+               uint64_t hv = (uint64_t)(uintptr_t)blas_host;
+               memcpy(node, &hv, 8);
+            }
+            as_host = tlas_copy;
+         }
+      }
       float origin[3], dir[3];
       uint32_t ray_bits[8];
       for (unsigned k = 0; k < 8; k++)
@@ -304,6 +342,7 @@ lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
                                         packed & 0xFFFF,
                                         (packed >> 16) & 0xFF,
                                         &hit, NULL);
+      free(tlas_copy);
       if (rc != LGPU_TRAV_OK)
          return false;
       const uint32_t *hw = (const uint32_t *)&hit;

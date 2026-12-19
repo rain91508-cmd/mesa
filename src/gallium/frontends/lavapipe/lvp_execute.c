@@ -5206,6 +5206,26 @@ lvp_trace_rays(struct rendering_state *state, VkTraceRaysIndirectCommand2KHR *co
    state->trace_rays_info.grid[1] = DIV_ROUND_UP(command->height, state->trace_rays_info.block[1]);
    state->trace_rays_info.grid[2] = DIV_ROUND_UP(command->depth, state->trace_rays_info.block[2]);
 
+   /* LGPU sim: the internal dispatcher may run on the sim instead
+    * of the native JIT, and on the sim the command struct's SBT
+    * fields must hold registry GPU addresses, not the host
+    * pointers resolved above. The struct itself stays in host
+    * form for the native path; note its address fields so the CS
+    * shim publishes a translated copy when it runs the dispatch.
+    * The note lives only for this launch_grid call, which is
+    * synchronous. */
+   const bool lgpu_rt_note = lp_lgpu_sim_enabled();
+   if (lgpu_rt_note) {
+      static const uint32_t rt_addr_offsets[] = {
+         offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress),
+         offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress),
+         offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
+         offsetof(VkTraceRaysIndirectCommand2KHR, callableShaderBindingTableAddress),
+      };
+      lp_lgpu_note_ptr_struct(command, sizeof(*command),
+                              rt_addr_offsets, ARRAY_SIZE(rt_addr_offsets));
+   }
+
    bool conditional_rendering_enabled = state->conditional_rendering.enabled;
    if (conditional_rendering_enabled) {
       state->conditional_rendering.enabled = false;
@@ -5213,6 +5233,9 @@ lvp_trace_rays(struct rendering_state *state, VkTraceRaysIndirectCommand2KHR *co
    }
 
    state->pctx->launch_grid(state->pctx, &state->trace_rays_info);
+
+   if (lgpu_rt_note)
+      lp_lgpu_forget_ptr_struct(command);
 
    if (conditional_rendering_enabled) {
       state->conditional_rendering.enabled = true;

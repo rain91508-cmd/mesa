@@ -155,6 +155,32 @@ void lp_lgpu_note_desc_buffers(const void *set_base,
                                const struct lp_lgpu_desc_note *notes,
                                unsigned n_notes);
 
+/* Pointer-struct notes: a driver-built struct whose fields hold
+ * host pointers the native path dereferences directly (the
+ * trace-rays command struct lvp builds for its internal dispatch:
+ * lvp resolves its SBT addresses to host form because the native
+ * JIT reads them raw). lvp notes the struct's base, exact size and
+ * the byte offsets of its address fields for the duration of the
+ * dispatch; when a shim publishes a buffer whose (base, size)
+ * matches a note, it publishes a translated copy whose noted
+ * fields hold registry GPU addresses instead -- the same
+ * copy-and-translate pattern as lp_lgpu_launch_add_heap for the
+ * CB1 descriptor heap -- while the original stays in host form,
+ * so a launch the shim refuses still runs natively on valid
+ * pointers. */
+#define LP_LGPU_PTR_STRUCT_MAX_OFFSETS 8
+struct lp_lgpu_ptr_struct_note {
+   const void *base;
+   size_t size;
+   unsigned n_offsets;
+   uint32_t offsets[LP_LGPU_PTR_STRUCT_MAX_OFFSETS];
+};
+void lp_lgpu_note_ptr_struct(const void *base, size_t size,
+                             const uint32_t *offsets, unsigned n_offsets);
+void lp_lgpu_forget_ptr_struct(const void *base);
+bool lp_lgpu_ptr_struct_note_for(const void *base, size_t size,
+                                 struct lp_lgpu_ptr_struct_note *out);
+
 /* Per-launch region-table builder. The struct lives in thread-local
  * storage inside lp_lgpu.c; lp_lgpu_launch_begin() resets and
  * returns it. A shim fills it for one launch and points every warp
