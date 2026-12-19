@@ -127,6 +127,9 @@ lgpu_type_size_vec4(const struct glsl_type *type, bool bindless)
  * (cooperative_matrix tensorlayout/spacetodepth) reach ~114K defs. */
 #define LGPU_MAX_DEFS 131072
 #define LGPU_MAX_SLOTS 64
+/* FS render-target slots collected by xlate_store_output: the
+ * interpreter's LP_LGPU_MAX_OUTPUTS, and PIPE_MAX_COLOR_BUFS. */
+#define LGPU_MAX_OUTPUTS 8
 
 struct lgpu_def {
    LLVMValueRef comp[NIR_MAX_VEC_COMPONENTS];
@@ -243,17 +246,31 @@ struct lgpu_xlate {
    unsigned divergent_depth;
    bool have_divergence;
 
-   /* FS color output collected from store_output (FRAG_RESULT_DATA0).
-    * S5: the producing def + component are recorded alongside, so
-    * the exit-block epilogue can reload the value through
-    * def_comp_as (a def used cross-block is slotted; reading the
-    * raw LLVM value in the exit block would not dominate it when
-    * the store sits under divergent control flow -- the S4 FS
-    * limitation the fractal shader hits). */
-   LLVMValueRef fs_color[NIR_MAX_VEC_COMPONENTS];
-   nir_def *fs_color_def[NIR_MAX_VEC_COMPONENTS];
-   unsigned fs_color_comp[NIR_MAX_VEC_COMPONENTS];
-   bool fs_color_written;
+   /* FS color outputs collected from store_output, per
+    * render-target slot (FRAG_RESULT_DATA0 + slot).  S5: the
+    * producing def + component are recorded alongside, so the
+    * exit-block epilogue can reload the value through def_comp_as
+    * (a def used cross-block is slotted; reading the raw LLVM
+    * value in the exit block would not dominate it when the store
+    * sits under divergent control flow -- the S4 FS limitation
+    * the fractal shader hits).  Slots 1..7 are the MRT outputs
+    * (xlate B-OUT): the carriage below the translator -- the
+    * rtwrite runtime RT index, the interpreter's rt_color[8],
+    * the shim's per-RT rt_written-driven commit -- was already
+    * general; only this collection was DATA0-only. */
+   LLVMValueRef fs_color[LGPU_MAX_OUTPUTS][NIR_MAX_VEC_COMPONENTS];
+   nir_def *fs_color_def[LGPU_MAX_OUTPUTS][NIR_MAX_VEC_COMPONENTS];
+   unsigned fs_color_comp[LGPU_MAX_OUTPUTS][NIR_MAX_VEC_COMPONENTS];
+   bool fs_color_written[LGPU_MAX_OUTPUTS];
+
+   /* The fragment depth output (FRAG_RESULT_DEPTH), collected
+    * like a color component and emitted as zwrite in the
+    * epilogue; the shim's late depth test consumes the recorded
+    * value in place of the interpolated z (xlate B-OUT). */
+   LLVMValueRef fs_depth;
+   nir_def *fs_depth_def;
+   unsigned fs_depth_comp;
+   bool fs_depth_written;
 
    /* The dual-source second output: FRAG_RESULT_DATA0 at blend
     * index 1, collected exactly like fs_color and emitted as
@@ -507,6 +524,33 @@ emit_rtwrite(struct lgpu_xlate *x, LLVMValueRef rgba_bits[4],
       args[i] = rgba_bits[i];
    args[4] = LLVMConstInt(int_type(x, 32), rt_index, false);
    LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 5, "");
+}
+
+
+/* zwrite (GFXIO funct3 = ZWRITE): the fragment-depth override
+ * (gl_FragDepth).  The depth bits are staged in x28, the register
+ * the word's rd-position field names; the interpreter records the
+ * value per lane (depth_value / depth_written) and the FS shim's
+ * late depth test consumes it in place of the interpolated z. */
+static void
+emit_zwrite(struct lgpu_xlate *x, LLVMValueRef depth_bits)
+{
+   const uint32_t word =
+      (LGPU_GFXIO_FUNCT7 << 25) | (LGPU_ZWRITE_FUNCT3 << 12) |
+      (28 << 7) /* depth register = x28 */ | LGPU_OP_CUSTOM1;
+   char asm_text[128];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t3, $0\n\t.word 0x%08x", word);
+   LLVMTypeRef param_ty[1] = { int_type(x, 32) };
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 1, false);
+   const char *constraints = "r,~{x28},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[1] = { depth_bits };
+   LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 1, "");
 }
 
 
@@ -2993,30 +3037,57 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
 
-   /* Fragment: FRAG_RESULT_DATA0 in the S2 subset, at blend index
-    * 0 (the color) or 1 (the dual-source second source).  A
-    * dual-source store carries location DATA0 with
-    * dual_source_blend_index == 1 (set by nir_lower_io); it must
-    * land in the second collection, not overwrite the primary one:
-    * before this split both stores wrote fs_color and the second
-    * silently won, so the epilogue emitted the index-1 value as the
-    * color and the commit's src1 alias of src made every
-    * dual_index_0 case produce the index-1 color. */
+   /* Fragment outputs (xlate B-OUT generalized the S2 DATA0-only
+    * surface): the color outputs FRAG_RESULT_DATA0..7 collect per
+    * slot, FRAG_RESULT_DEPTH collects as the fragment depth.
+    * FRAG_RESULT_STENCIL and FRAG_RESULT_SAMPLE_MASK keep
+    * declining below: no side of the model carries a
+    * shader-written stencil reference or sample mask today (the
+    * B-OUT tail, a named leftover in the landing record). */
    const struct nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
-   if (sem.location != FRAG_RESULT_DATA0) {
+   if (sem.location == FRAG_RESULT_DEPTH) {
+      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+         if (!(mask & (1u << i)))
+            continue;
+         LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, i, true);
+         if (!v) {
+            xlate_fail(x, "store_output source missing");
+            return;
+         }
+         x->fs_depth = v;
+         x->fs_depth_def = instr->src[0].ssa;
+         x->fs_depth_comp = i;
+      }
+      x->fs_depth_written = true;
+      return;
+   }
+   if (sem.location < FRAG_RESULT_DATA0 ||
+       sem.location >= FRAG_RESULT_DATA0 + LGPU_MAX_OUTPUTS) {
       xlate_fail(x, "store_output to non-DATA0 FS output");
       return;
    }
-   LLVMValueRef *col = x->fs_color;
-   nir_def **col_def = x->fs_color_def;
-   unsigned *col_comp = x->fs_color_comp;
-   bool *col_written = &x->fs_color_written;
-   if (sem.dual_source_blend_index == 1) {
+   const unsigned slot = sem.location - FRAG_RESULT_DATA0;
+   LLVMValueRef *col = x->fs_color[slot];
+   nir_def **col_def = x->fs_color_def[slot];
+   unsigned *col_comp = x->fs_color_comp[slot];
+   bool *col_written = &x->fs_color_written[slot];
+   /* DATA0 at blend index 0 (the color) or 1 (the dual-source
+    * second source).  A dual-source store carries location DATA0
+    * with dual_source_blend_index == 1 (set by nir_lower_io); it
+    * must land in the second collection, not overwrite the primary
+    * one: before this split both stores wrote fs_color and the
+    * second silently won, so the epilogue emitted the index-1 value
+    * as the color and the commit's src1 alias of src made every
+    * dual_index_0 case produce the index-1 color. */
+   if (slot == 0 && sem.dual_source_blend_index == 1) {
       col = x->fs_color1;
       col_def = x->fs_color1_def;
       col_comp = x->fs_color1_comp;
       col_written = &x->fs_color1_written;
    } else if (sem.dual_source_blend_index != 0) {
+      /* A nonzero blend index on any other slot (or > 1 on DATA0)
+       * names a per-target second source the shim's commit does
+       * not consume; it declines as it did before B-OUT. */
       xlate_fail(x, "store_output dual-source blend index > 1");
       return;
    }
@@ -7342,25 +7413,33 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
    /* Stage epilogue in the shared exit block. */
    LLVMPositionBuilderAtEnd(x->bld, x->exit_bb);
    if (x->stage == MESA_SHADER_FRAGMENT) {
-      if (!x->fs_color_written) {
-         xlate_fail(x, "FS writes no color output");
-         return false;
-      }
-      LLVMValueRef bits[NIR_MAX_VEC_COMPONENTS];
-      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
-         LLVMValueRef v = x->fs_color[i];
-         if (x->fs_color_def[i]) {
-            /* Reload through the def slot (see the fs_color_def
-             * comment): valid here even when the producing def was
-             * computed under divergent control flow. */
-            LLVMValueRef rv = def_comp_as(x, x->fs_color_def[i],
-                                          x->fs_color_comp[i], true);
-            if (rv)
-               v = rv;
+      /* One rtwrite per written output slot (xlate B-OUT
+       * generalized the DATA0-only epilogue).  Slots the shader
+       * never wrote stay unwritten in the interpreter and the
+       * shim's commit is rt_written-driven, so a shader that
+       * writes no color at all -- depth-only, or effects confined
+       * to memory -- is no longer refused here: it commits
+       * exactly what it wrote, as natively. */
+      for (unsigned slot = 0; slot < LGPU_MAX_OUTPUTS; slot++) {
+         if (!x->fs_color_written[slot])
+            continue;
+         LLVMValueRef bits[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+            LLVMValueRef v = x->fs_color[slot][i];
+            if (x->fs_color_def[slot][i]) {
+               /* Reload through the def slot (see the fs_color_def
+                * comment): valid here even when the producing def
+                * was computed under divergent control flow. */
+               LLVMValueRef rv = def_comp_as(x, x->fs_color_def[slot][i],
+                                             x->fs_color_comp[slot][i],
+                                             true);
+               if (rv)
+                  v = rv;
+            }
+            bits[i] = LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
          }
-         bits[i] = LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
+         emit_rtwrite(x, bits, slot);
       }
-      emit_rtwrite(x, bits, 0);
       if (x->fs_color1_written) {
          LLVMValueRef bits1[NIR_MAX_VEC_COMPONENTS];
          for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
@@ -7374,6 +7453,16 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
             bits1[i] = LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
          }
          emit_rtwrite(x, bits1, 1);
+      }
+      if (x->fs_depth_written) {
+         LLVMValueRef v = x->fs_depth;
+         if (x->fs_depth_def) {
+            LLVMValueRef rv = def_comp_as(x, x->fs_depth_def,
+                                          x->fs_depth_comp, true);
+            if (rv)
+               v = rv;
+         }
+         emit_zwrite(x, LLVMBuildBitCast(x->bld, v, int_type(x, 32), ""));
       }
    }
    emit_endpgm(x);
@@ -7930,10 +8019,12 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
        * in NIR block index order. */
    }
 
-   for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
-      x->fs_color[i] = LLVMConstReal(f32_type(x), 0.0);
+   for (unsigned s = 0; s < LGPU_MAX_OUTPUTS; s++)
+      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
+         x->fs_color[s][i] = LLVMConstReal(f32_type(x), 0.0);
    for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
       x->fs_color1[i] = LLVMConstReal(f32_type(x), 0.0);
+   x->fs_depth = LLVMConstReal(f32_type(x), 0.0);
 
    if (!xlate_function(x, impl))
       goto out;

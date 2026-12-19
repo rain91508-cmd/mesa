@@ -1084,6 +1084,26 @@ lp_lgpu_pack_rgba(enum pipe_format fmt, uint8_t *dst,
    util_format_pack_rgba(fmt, dst, rgba_words, 1);
 }
 
+/* lp_build_depth_clamp's steps, shared by the interpolated-z
+ * path (lp_lgpu_zs_eval) and the shader-written depth the late
+ * test consumes (xlate B-OUT): the [0,1] restriction when the key
+ * restricts depth values, then the viewport clamp when the key
+ * carries depth_clamp.  (The polygon offset belongs to the
+ * interpolated path only; native never adds it to a
+ * shader-written depth.) */
+static float
+lp_lgpu_zs_clamp(float z, const struct lp_lgpu_zs_env *zs,
+                 const struct lp_jit_context *context, unsigned vp_index)
+{
+   if (zs->restrict_depth)
+      z = fmaxf(0.0f, fminf(1.0f, z));
+   if (lp_lgpu_fs_key_depth_clamp) {
+      const struct lp_jit_viewport *vp = &context->viewports[vp_index];
+      z = fmaxf(vp->min_depth, fminf(vp->max_depth, z));
+   }
+   return z;
+}
+
 /* The fragment depth at (lane, sample): the interpolated-z plane
  * evaluated exactly as the interp op evaluates it (the pinned
  * sample-position convention), then lp_build_depth_clamp's steps --
@@ -1110,13 +1130,7 @@ lp_lgpu_zs_eval(const void *a0, const void *dadx, const void *dady,
     * interp adds it to the interpolated z before the depth clamp
     * (lp_bld_interp.c, attribs[0][2]). */
    z += za0[0];
-   if (zs->restrict_depth)
-      z = fmaxf(0.0f, fminf(1.0f, z));
-   if (lp_lgpu_fs_key_depth_clamp) {
-      const struct lp_jit_viewport *vp = &context->viewports[vp_index];
-      z = fmaxf(vp->min_depth, fminf(vp->max_depth, z));
-   }
-   return z;
+   return lp_lgpu_zs_clamp(z, zs, context, vp_index);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3056,10 +3070,22 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                   uint32_t word, word2, ow, ow2;
                   lp_lgpu_zs_texel_load(ptr, zs_texel_bytes,
                                         &word, &word2);
-                  const float z = lp_lgpu_zs_eval(
-                     a0, dadx, dady, x, y, dx, dy, s, nr_samples,
-                     &zs_env, context,
-                     thread_data->raster_state.viewport_index);
+                  /* A lane whose shader wrote fragment depth
+                   * (zwrite) is tested on that value, clamped the
+                   * way native's late test clamps it
+                   * (lp_state_fs.c); every other lane on the
+                   * interpolated z.  A depth-writing program
+                   * always selects this late placement
+                   * (lp_lgpu_zs_mode_for, via fs_late_z_forced),
+                   * so this site is depth_value's only consumer. */
+                  const float z = (w.depth_written & (1u << i))
+                     ? lp_lgpu_zs_clamp(
+                          w.depth_value[i], &zs_env, context,
+                          thread_data->raster_state.viewport_index)
+                     : lp_lgpu_zs_eval(
+                          a0, dadx, dady, x, y, dx, dy, s, nr_samples,
+                          &zs_env, context,
+                          thread_data->raster_state.viewport_index);
                   if (lp_lgpu_zs_test(&zs_env, facing != 0, z,
                                       word, word2, &ow, &ow2))
                      pm |= 1u << i;
