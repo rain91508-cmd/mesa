@@ -185,7 +185,9 @@
 /* CS param-block buffer area qwords (isa/lgpu_isa.py). */
 #define LGPU_PARAM_CS_SSBO_BASE_W 0u
 #define LGPU_PARAM_CS_CONST_BASE_W 32u
-#define LGPU_PARAM_CS_WORDS 84u
+#define LGPU_PARAM_CS_WORDS 132u
+#define LGPU_PARAM_CS_CONST_SIZE_W 84u
+#define LGPU_PARAM_CS_SSBO_SIZE_W 100u
 
 /* CS param-block handle area qwords (section 9 amendment,
  * 2026-12-07: the FS-identical area appended after the CS
@@ -240,6 +242,15 @@
  * bases published at param qwords 52..67 (the area reserved
  * through S5, between the const bases and the position area). */
 #define LGPU_PARAM_FS_SSBO_BASE_W 52u
+
+/* Buffer size areas for robust access (2026-12-18,
+ * diverged61 fix; isa/lgpu_isa.py): each buffer's
+ * num_elements published beside its base for the
+ * index address form -- const buffers in 32-bit
+ * units, SSBOs in bytes; unbound slots publish 0. */
+#define LGPU_PARAM_FS_CONST_SIZE_W 74u
+#define LGPU_PARAM_FS_SSBO_SIZE_W 90u
+#define LGPU_PARAM_FS_WORDS 106u
 
 /* Mask + shfl groups (custom-0; pinned M5, E-M5-3). */
 #define LGPU_MASK_FUNCT7 0x02u

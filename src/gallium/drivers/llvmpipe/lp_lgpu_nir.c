@@ -254,6 +254,16 @@ struct lgpu_xlate {
    nir_def *fs_color_def[NIR_MAX_VEC_COMPONENTS];
    unsigned fs_color_comp[NIR_MAX_VEC_COMPONENTS];
    bool fs_color_written;
+
+   /* The dual-source second output: FRAG_RESULT_DATA0 at blend
+    * index 1, collected exactly like fs_color and emitted as
+    * rtwrite slot 1, where the FS shim's commit reads it as the
+    * blend's second source (native: fs_out_color[1] under
+    * dual_source_blend). */
+   LLVMValueRef fs_color1[NIR_MAX_VEC_COMPONENTS];
+   nir_def *fs_color1_def[NIR_MAX_VEC_COMPONENTS];
+   unsigned fs_color1_comp[NIR_MAX_VEC_COMPONENTS];
+   bool fs_color1_written;
 };
 
 static void
@@ -1555,18 +1565,26 @@ xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    def_set(x, &instr->def, comps, ncomp, true);
 }
 
-/* Load param-block word `w` (the a0 pointer plus a word index),
- * with a dynamic index value. */
+/* The GPU address of param-block word `w` (the a0 pointer plus a
+ * word index), with a dynamic index value. */
+static LLVMValueRef
+param_word_addr(struct lgpu_xlate *x, LLVMValueRef w_i32)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   return LLVMBuildAdd(
+      x->bld, x->arg[0], LLVMBuildShl(x->bld, w_i32,
+                                      LLVMConstInt(i32, 2, false), ""), "");
+}
+
+/* Load param-block word `w`, with a dynamic index value. */
 static LLVMValueRef
 param_word_dyn(struct lgpu_xlate *x, LLVMValueRef w_i32)
 {
-   LLVMTypeRef i32 = int_type(x, 32);
-   LLVMValueRef addr = LLVMBuildAdd(
-      x->bld, x->arg[0], LLVMBuildShl(x->bld, w_i32,
-                                      LLVMConstInt(i32, 2, false), ""), "");
+   LLVMValueRef addr = param_word_addr(x, w_i32);
    LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, addr,
-                                        LLVMPointerType(i32, 0), "");
-   LLVMValueRef v = LLVMBuildLoad2(x->bld, i32, ptr, "");
+                                        LLVMPointerType(int_type(x, 32),
+                                                        0), "");
+   LLVMValueRef v = LLVMBuildLoad2(x->bld, int_type(x, 32), ptr, "");
    LLVMSetAlignment(v, 4);
    return v;
 }
@@ -2975,10 +2993,31 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
 
-   /* Fragment: only FRAG_RESULT_DATA0 in the S2 subset. */
+   /* Fragment: FRAG_RESULT_DATA0 in the S2 subset, at blend index
+    * 0 (the color) or 1 (the dual-source second source).  A
+    * dual-source store carries location DATA0 with
+    * dual_source_blend_index == 1 (set by nir_lower_io); it must
+    * land in the second collection, not overwrite the primary one:
+    * before this split both stores wrote fs_color and the second
+    * silently won, so the epilogue emitted the index-1 value as the
+    * color and the commit's src1 alias of src made every
+    * dual_index_0 case produce the index-1 color. */
    const struct nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
    if (sem.location != FRAG_RESULT_DATA0) {
       xlate_fail(x, "store_output to non-DATA0 FS output");
+      return;
+   }
+   LLVMValueRef *col = x->fs_color;
+   nir_def **col_def = x->fs_color_def;
+   unsigned *col_comp = x->fs_color_comp;
+   bool *col_written = &x->fs_color_written;
+   if (sem.dual_source_blend_index == 1) {
+      col = x->fs_color1;
+      col_def = x->fs_color1_def;
+      col_comp = x->fs_color1_comp;
+      col_written = &x->fs_color1_written;
+   } else if (sem.dual_source_blend_index != 0) {
+      xlate_fail(x, "store_output dual-source blend index > 1");
       return;
    }
    for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
@@ -2989,11 +3028,11 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          xlate_fail(x, "store_output source missing");
          return;
       }
-      x->fs_color[comp0 + i] = v;
-      x->fs_color_def[comp0 + i] = instr->src[0].ssa;
-      x->fs_color_comp[comp0 + i] = i;
+      col[comp0 + i] = v;
+      col_def[comp0 + i] = instr->src[0].ssa;
+      col_comp[comp0 + i] = i;
    }
-   x->fs_color_written = true;
+   *col_written = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3048,26 +3087,91 @@ cs_offset(struct lgpu_xlate *x, nir_src *src)
  * form as an index emits a second param-word load through the
  * pointer value, producing a wild address (param_word(base_w +
  * descriptor VA)) that faults the interpreter's load path. */
+/* Load the data base from an lp_buffer_descriptor record at GPU
+ * address desc (the published shadow copy in descriptor-set
+ * memory).  When bound_out is non-NULL, also load the record's
+ * num_elements word (offset 8: lp_jit_buffer's second field) --
+ * the bound native's robust-access checks read from this same
+ * record (lp_llvm_buffer_num_elements on a 64-bit buffer offset
+ * treats the offset as a pointer to the record).  The descriptor
+ * shadow copies the record verbatim apart from the base slot, so
+ * the word survives publishing.  When desc_out is non-NULL it
+ * receives desc itself: the checked load's safe address, the
+ * record being always a mapped, readable region. */
 static LLVMValueRef
-cs_buffer_addr(struct lgpu_xlate *x, unsigned base_w, nir_src *index_src,
-               nir_src *offset_src)
+desc_record_base(struct lgpu_xlate *x, LLVMValueRef desc,
+                 LLVMValueRef *bound_out, LLVMValueRef *desc_out)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef ptr =
+      LLVMBuildIntToPtr(x->bld, desc, LLVMPointerType(i32, 0), "");
+   LLVMValueRef base = LLVMBuildLoad2(x->bld, i32, ptr, "");
+   LLVMSetAlignment(base, 4);
+   if (bound_out) {
+      LLVMValueRef nptr = LLVMBuildIntToPtr(
+         x->bld,
+         LLVMBuildAdd(x->bld, desc, LLVMConstInt(i32, 8, false), ""),
+         LLVMPointerType(i32, 0), "");
+      LLVMValueRef n = LLVMBuildLoad2(x->bld, i32, nptr, "");
+      LLVMSetAlignment(n, 4);
+      *bound_out = n;
+   }
+   if (desc_out)
+      *desc_out = desc;
+   return base;
+}
+
+/* The data base VA of a UBO access (cs_buffer_addr without the
+ * access offset), with bound/desc outputs as in desc_record_base.
+ * The index form publishes the slot's size in the param block at
+ * word size_w + index (shim-published, see the robustness2 note
+ * above cs_ssbo_base): bound_out receives it and desc_out the size
+ * word's own address. */
+static LLVMValueRef
+cs_buffer_base(struct lgpu_xlate *x, unsigned base_w, unsigned size_w,
+               nir_src *index_src, LLVMValueRef *bound_out,
+               LLVMValueRef *desc_out)
 {
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef idx = def_comp_as(x, index_src->ssa, 0, false);
-   LLVMValueRef off = cs_offset(x, offset_src);
-   if (!idx || !off)
+   if (!idx)
       return NULL;
+   if (bound_out)
+      *bound_out = NULL;
+   if (desc_out)
+      *desc_out = NULL;
    if (nir_src_bit_size(*index_src) == 64) {
       LLVMValueRef desc = LLVMBuildTrunc(x->bld, idx, i32, "");
-      LLVMValueRef ptr =
-         LLVMBuildIntToPtr(x->bld, desc, LLVMPointerType(i32, 0), "");
-      LLVMValueRef base = LLVMBuildLoad2(x->bld, i32, ptr, "");
-      LLVMSetAlignment(base, 4);
-      return LLVMBuildAdd(x->bld, base, off, "");
+      return desc_record_base(x, desc, bound_out, desc_out);
    }
    LLVMValueRef w = LLVMBuildAdd(x->bld, idx,
                                  LLVMConstInt(i32, base_w, false), "");
-   LLVMValueRef base = param_word_dyn(x, w);
+   if (bound_out || desc_out) {
+      /* The size area appended beside the bases (PARAM_*_CONST_
+       * SIZE_W) publishes the same num_elements the descriptor
+       * form reads from its record; the checked load's safe
+       * address is the size word itself, in the always-mapped
+       * param block. */
+      LLVMValueRef sw = LLVMBuildAdd(x->bld, idx,
+                                     LLVMConstInt(i32, size_w, false),
+                                     "");
+      if (bound_out)
+         *bound_out = param_word_dyn(x, sw);
+      if (desc_out)
+         *desc_out = param_word_addr(x, sw);
+   }
+   return param_word_dyn(x, w);
+}
+
+static LLVMValueRef
+cs_buffer_addr(struct lgpu_xlate *x, unsigned base_w, unsigned size_w,
+               nir_src *index_src, nir_src *offset_src)
+{
+   LLVMValueRef off = cs_offset(x, offset_src);
+   LLVMValueRef base = cs_buffer_base(x, base_w, size_w, index_src,
+                                      NULL, NULL);
+   if (!base || !off)
+      return NULL;
    return LLVMBuildAdd(x->bld, base, off, "");
 }
 
@@ -3077,9 +3181,14 @@ cs_buffer_addr(struct lgpu_xlate *x, unsigned base_w, nir_src *index_src,
  * (param-block SSBO area). */
 static LLVMValueRef
 cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
-             unsigned addr_idx)
+             unsigned addr_idx, LLVMValueRef *bound_out,
+             LLVMValueRef *desc_out)
 {
    LLVMTypeRef i32 = int_type(x, 32);
+   if (bound_out)
+      *bound_out = NULL;
+   if (desc_out)
+      *desc_out = NULL;
    if (nir_src_bit_size(instr->src[addr_idx]) == 64) {
       LLVMValueRef desc = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
       if (!desc) {
@@ -3087,11 +3196,7 @@ cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
          return NULL;
       }
       LLVMValueRef d32 = LLVMBuildTrunc(x->bld, desc, i32, "");
-      LLVMValueRef ptr =
-         LLVMBuildIntToPtr(x->bld, d32, LLVMPointerType(i32, 0), "");
-      LLVMValueRef base = LLVMBuildLoad2(x->bld, i32, ptr, "");
-      LLVMSetAlignment(base, 4);
-      return base;
+      return desc_record_base(x, d32, bound_out, desc_out);
    }
    LLVMValueRef idx = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
    if (!idx) {
@@ -3101,6 +3206,15 @@ cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
    LLVMValueRef w = LLVMBuildAdd(
       x->bld, idx,
       LLVMConstInt(i32, LGPU_PARAM_CS_SSBO_BASE_W, false), "");
+   if (bound_out || desc_out) {
+      LLVMValueRef sw = LLVMBuildAdd(
+         x->bld, idx,
+         LLVMConstInt(i32, LGPU_PARAM_CS_SSBO_SIZE_W, false), "");
+      if (bound_out)
+         *bound_out = param_word_dyn(x, sw);
+      if (desc_out)
+         *desc_out = param_word_addr(x, sw);
+   }
    return param_word_dyn(x, w);
 }
 
@@ -3109,9 +3223,14 @@ cs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
  * (param qwords LGPU_PARAM_FS_SSBO_BASE_W + binding). */
 static LLVMValueRef
 fs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
-             unsigned addr_idx)
+             unsigned addr_idx, LLVMValueRef *bound_out,
+             LLVMValueRef *desc_out)
 {
    LLVMTypeRef i32 = int_type(x, 32);
+   if (bound_out)
+      *bound_out = NULL;
+   if (desc_out)
+      *desc_out = NULL;
    if (nir_src_bit_size(instr->src[addr_idx]) == 64) {
       LLVMValueRef desc = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
       if (!desc) {
@@ -3119,11 +3238,7 @@ fs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
          return NULL;
       }
       LLVMValueRef d32 = LLVMBuildTrunc(x->bld, desc, i32, "");
-      LLVMValueRef ptr =
-         LLVMBuildIntToPtr(x->bld, d32, LLVMPointerType(i32, 0), "");
-      LLVMValueRef base = LLVMBuildLoad2(x->bld, i32, ptr, "");
-      LLVMSetAlignment(base, 4);
-      return base;
+      return desc_record_base(x, d32, bound_out, desc_out);
    }
    LLVMValueRef idx = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
    if (!idx) {
@@ -3133,6 +3248,15 @@ fs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
    LLVMValueRef w = LLVMBuildAdd(
       x->bld, idx,
       LLVMConstInt(i32, LGPU_PARAM_FS_SSBO_BASE_W, false), "");
+   if (bound_out || desc_out) {
+      LLVMValueRef sw = LLVMBuildAdd(
+         x->bld, idx,
+         LLVMConstInt(i32, LGPU_PARAM_FS_SSBO_SIZE_W, false), "");
+      if (bound_out)
+         *bound_out = param_word_dyn(x, sw);
+      if (desc_out)
+         *desc_out = param_word_addr(x, sw);
+   }
    return param_word_dyn(x, w);
 }
 
@@ -3186,6 +3310,246 @@ cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
       LLVMSetAlignment(st, bs / 8);
    }
 }
+
+
+/* ------------------------------------------------------------------ */
+/* Robust buffer access (the ACCESS_IN_BOUNDS checks).                */
+/*                                                                    */
+/* lvp's robustness lowering inserts no checks: lvp_nir_opt_          */
+/* robustness only SETS ACCESS_IN_BOUNDS on a buffer access when      */
+/* the pipeline's robustness state disables robust access for that    */
+/* class, so an unflagged access obliges the backend to check.        */
+/* Native gallivm checks every component against the descriptor's     */
+/* num_elements and reads 0 / drops the store / skips the atomic      */
+/* out of range (visit_load_ubo, emit_load_mem, emit_store_mem in     */
+/* lp_bld_nir_soa.c; the bound is lp_llvm_buffer_num_elements, for    */
+/* the descriptor-address form read from the descriptor record        */
+/* itself).  The helpers below reproduce that construction in the     */
+/* generated code, with the bound loaded from the record by           */
+/* desc_record_base.  num_elements is in 32-bit units for constant    */
+/* buffers and in bytes for storage buffers (the convention           */
+/* lvp_descriptor_set.c's note machinery uses for the same word).     */
+/*                                                                    */
+/* The index (32-bit) address form's bound comes from the param       */
+/* block's size areas (PARAM_*_SIZE_W, appended to the pinned map    */
+/* 2026-12-18 beside the bases, in the same units); the checked       */
+/* load's safe address in that form is the size word itself, the      */
+/* param block being always mapped.                                   */
+/* ------------------------------------------------------------------ */
+
+/* The component limit in units of the access's element size,
+ * converted from the raw num_elements word exactly as native
+ * converts it (visit_load_ubo's scaling for constant buffers;
+ * ssbo_base_pointer's num_elements >> shift for storage buffers). */
+static LLVMValueRef
+robust_limit(struct lgpu_xlate *x, LLVMValueRef bound_raw,
+             unsigned bit_size, bool raw_is_bytes)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   if (raw_is_bytes) {
+      const unsigned shift = bit_size == 64 ? 3 : bit_size == 32 ? 2 :
+                             bit_size == 16 ? 1 : 0;
+      if (!shift)
+         return bound_raw;
+      return LLVMBuildLShr(x->bld, bound_raw,
+                           LLVMConstInt(i32, shift, false), "");
+   }
+   switch (bit_size) {
+   case 64:
+      return LLVMBuildLShr(x->bld, bound_raw,
+                           LLVMConstInt(i32, 1, false), "");
+   case 16:
+      return LLVMBuildShl(x->bld, bound_raw,
+                          LLVMConstInt(i32, 1, false), "");
+   case 8:
+      return LLVMBuildShl(x->bld, bound_raw,
+                          LLVMConstInt(i32, 2, false), "");
+   default:
+      return bound_raw;
+   }
+}
+
+/* (byte offset in element units) + comp, unsigned-compared against
+ * the limit: native's lp_offset_in_range test. */
+static LLVMValueRef
+robust_in_range(struct lgpu_xlate *x, LLVMValueRef off, unsigned comp,
+                unsigned bit_size, LLVMValueRef limit)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   const unsigned shift = bit_size == 64 ? 3 : bit_size == 32 ? 2 :
+                          bit_size == 16 ? 1 : 0;
+   LLVMValueRef elem = off;
+   if (shift)
+      elem = LLVMBuildLShr(x->bld, off,
+                           LLVMConstInt(i32, shift, false), "");
+   if (comp)
+      elem = LLVMBuildAdd(x->bld, elem,
+                          LLVMConstInt(i32, comp, false), "");
+   return LLVMBuildICmp(x->bld, LLVMIntULT, elem, limit, "");
+}
+
+/* cs_load with the robust check: an out-of-range component reads 0.
+ * The load itself must not run at the wild address (the interp
+ * faults a live lane on an unmapped load), so it is pointed at the
+ * descriptor record -- always a mapped, readable region -- for
+ * out-of-range lanes and the value selected, the shape of native's
+ * select-to-null-pointer load; the record plays the null page. */
+static void
+cs_load_checked(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+                LLVMValueRef base, LLVMValueRef off, LLVMValueRef limit,
+                LLVMValueRef desc)
+{
+   const unsigned bs = instr->def.bit_size;
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(base)) != 32)
+      base = LLVMBuildTrunc(x->bld, base, int_type(x, 32), "");
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < instr->def.num_components; c++) {
+      LLVMValueRef in_range = robust_in_range(x, off, c, bs, limit);
+      LLVMValueRef a = LLVMBuildAdd(
+         x->bld, LLVMBuildAdd(x->bld, base, off, ""),
+         LLVMConstInt(int_type(x, 32), c * (bs / 8), false), "");
+      LLVMValueRef safe = LLVMBuildSelect(x->bld, in_range, a, desc, "");
+      LLVMValueRef ptr = LLVMBuildIntToPtr(
+         x->bld, safe, LLVMPointerType(int_type(x, bs), 0), "");
+      LLVMValueRef v = LLVMBuildLoad2(x->bld, int_type(x, bs), ptr, "");
+      LLVMSetAlignment(v, bs / 8);
+      comps[c] = LLVMBuildSelect(x->bld, in_range, v,
+                                 LLVMConstInt(int_type(x, bs), 0, false),
+                                 "");
+   }
+   def_set(x, &instr->def, comps, instr->def.num_components, false);
+}
+
+/* cs_store with the robust check: an out-of-range component store
+ * is dropped.  A store cannot be value-selected or rerouted (the
+ * rerouted store would still write), so it runs under a
+ * block-split diamond -- the emit_atomic64_rmw idiom: the builder
+ * ends in the continuation block, where the block walker
+ * continues. */
+static void
+cs_store_checked(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+                 LLVMValueRef base, LLVMValueRef off, LLVMValueRef limit,
+                 unsigned val_src_idx)
+{
+   nir_src *val_src = &instr->src[val_src_idx];
+   const unsigned bs = nir_src_bit_size(*val_src);
+   const unsigned nc = nir_src_num_components(*val_src);
+   const unsigned mask = nir_intrinsic_write_mask(instr);
+   if (LLVMGetIntTypeWidth(LLVMTypeOf(base)) != 32)
+      base = LLVMBuildTrunc(x->bld, base, int_type(x, 32), "");
+   for (unsigned c = 0; c < nc; c++) {
+      if (!(mask & (1u << c)))
+         continue;
+      LLVMValueRef v = def_comp_as(x, val_src->ssa, c, false);
+      if (!v) {
+         xlate_fail(x, "store value missing");
+         return;
+      }
+      LLVMValueRef in_range = robust_in_range(x, off, c, bs, limit);
+      LLVMValueRef a = LLVMBuildAdd(
+         x->bld, LLVMBuildAdd(x->bld, base, off, ""),
+         LLVMConstInt(int_type(x, 32), c * (bs / 8), false), "");
+      LLVMValueRef ptr = LLVMBuildIntToPtr(
+         x->bld, a, LLVMPointerType(int_type(x, bs), 0), "");
+      LLVMBasicBlockRef then_bb = LLVMAppendBasicBlockInContext(
+         x->ctx, x->func, "lgpu_robust_then");
+      LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(
+         x->ctx, x->func, "lgpu_robust_cont");
+      LLVMBuildCondBr(x->bld, in_range, then_bb, cont_bb);
+      LLVMPositionBuilderAtEnd(x->bld, then_bb);
+      LLVMValueRef st = LLVMBuildStore(x->bld, v, ptr);
+      LLVMSetAlignment(st, bs / 8);
+      LLVMBuildBr(x->bld, cont_bb);
+      LLVMPositionBuilderAtEnd(x->bld, cont_bb);
+   }
+}
+
+/* load_ubo for one stage's constant-base area: the unchecked path
+ * is the historical cs_buffer_addr + cs_load; an access without
+ * ACCESS_IN_BOUNDS takes the checked path (descriptor-record
+ * bound, or the param-block size word in the index form). */
+static void
+xlate_load_ubo(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+               unsigned base_w, unsigned size_w)
+{
+   if (!(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS)) {
+      LLVMValueRef bound = NULL, desc = NULL;
+      LLVMValueRef base = cs_buffer_base(x, base_w, size_w,
+                                         &instr->src[0], &bound, &desc);
+      LLVMValueRef off = cs_offset(x, &instr->src[1]);
+      if (!base || !off)
+         return;
+      if (!bound) {
+         xlate_fail(x, "robust ubo load: no bound published");
+         return;
+      }
+      cs_load_checked(x, instr, base, off,
+                      robust_limit(x, bound, instr->def.bit_size, false),
+                      desc);
+      return;
+   }
+   LLVMValueRef addr = cs_buffer_addr(x, base_w, size_w, &instr->src[0],
+                                      &instr->src[1]);
+   if (addr)
+      cs_load(x, instr, addr);
+}
+
+/* load_ssbo / store_ssbo for one stage (fs selects the FS base
+ * area): the unchecked path is the historical base + cs_load /
+ * cs_store; an access without ACCESS_IN_BOUNDS takes the checked
+ * path, with the bound from the descriptor record (descriptor
+ * form) or the param-block size word (index form). */
+static void
+xlate_load_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool fs)
+{
+   const bool robust =
+      !(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS);
+   LLVMValueRef bound = NULL, desc = NULL;
+   LLVMValueRef base = fs ? fs_ssbo_base(x, instr, 0,
+                                         robust ? &bound : NULL,
+                                         robust ? &desc : NULL)
+                          : cs_ssbo_base(x, instr, 0,
+                                         robust ? &bound : NULL,
+                                         robust ? &desc : NULL);
+   LLVMValueRef off = cs_offset(x, &instr->src[1]);
+   if (!base || !off)
+      return;
+   if (!robust) {
+      cs_load(x, instr, LLVMBuildAdd(x->bld, base, off, ""));
+   } else if (!bound) {
+      xlate_fail(x, "robust ssbo load: no bound published");
+   } else {
+      cs_load_checked(x, instr, base, off,
+                      robust_limit(x, bound, instr->def.bit_size, true),
+                      desc);
+   }
+}
+
+static void
+xlate_store_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool fs)
+{
+   const bool robust =
+      !(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS);
+   LLVMValueRef bound = NULL;
+   LLVMValueRef base = fs ? fs_ssbo_base(x, instr, 1,
+                                         robust ? &bound : NULL, NULL)
+                          : cs_ssbo_base(x, instr, 1,
+                                         robust ? &bound : NULL, NULL);
+   LLVMValueRef off = cs_offset(x, &instr->src[2]);
+   if (!base || !off)
+      return;
+   if (!robust) {
+      cs_store(x, instr, LLVMBuildAdd(x->bld, base, off, ""), 0);
+   } else if (!bound) {
+      xlate_fail(x, "robust ssbo store: no bound published");
+   } else {
+      cs_store_checked(x, instr, base, off,
+                       robust_limit(x, bound,
+                                    nir_src_bit_size(instr->src[0]), true),
+                       0);
+   }
+}
+
 
 /* Three consecutive CSRs as an i32 vec3 def (system values). */
 static void
@@ -4256,6 +4620,41 @@ emit_atomic_rmw(struct lgpu_xlate *x, LLVMValueRef addr, LLVMValueRef val,
    return old;
 }
 
+
+/* emit_atomic_rmw with the robust check: an out-of-range atomic is
+ * skipped and reads 0.  The RMW runs in the in-range arm of a
+ * block-split diamond (the emit_atomic64_rmw idiom) and the result
+ * is a phi of the RMW's old value and 0. */
+static LLVMValueRef
+emit_atomic_guarded(struct lgpu_xlate *x, LLVMValueRef addr,
+                    LLVMValueRef off, LLVMValueRef limit,
+                    unsigned bit_size, LLVMValueRef val, LLVMValueRef cmp,
+                    unsigned nir_op, bool is_float, bool is_swap)
+{
+   LLVMValueRef in_range = robust_in_range(x, off, 0, bit_size, limit);
+   LLVMBasicBlockRef cur = LLVMGetInsertBlock(x->bld);
+   LLVMBasicBlockRef then_bb = LLVMAppendBasicBlockInContext(
+      x->ctx, x->func, "lgpu_robust_then");
+   LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(
+      x->ctx, x->func, "lgpu_robust_cont");
+   LLVMBuildCondBr(x->bld, in_range, then_bb, cont_bb);
+   LLVMPositionBuilderAtEnd(x->bld, then_bb);
+   LLVMValueRef old = emit_atomic_rmw(x, addr, val, cmp, nir_op,
+                                      bit_size, is_float, is_swap);
+   LLVMBasicBlockRef rmw_exit = LLVMGetInsertBlock(x->bld);
+   LLVMBuildBr(x->bld, cont_bb);
+   LLVMPositionBuilderAtEnd(x->bld, cont_bb);
+   if (!old)
+      return NULL;
+   LLVMValueRef res = LLVMBuildPhi(x->bld, LLVMTypeOf(old), "");
+   LLVMValueRef in_vals[2] = {
+      old, LLVMConstInt(LLVMTypeOf(old), 0, false)
+   };
+   LLVMBasicBlockRef in_bbs[2] = { rmw_exit, cur };
+   LLVMAddIncoming(res, in_vals, in_bbs, 2);
+   return res;
+}
+
 /* Subgroup reduce (nir_intrinsic_reduce), mirroring gallivm's
  * emit_reduce (lp_bld_nir_soa.c) for the subgroup case.  Gallivm
  * masks the input by the exec mask -- inactive lanes contribute
@@ -4718,24 +5117,22 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_ubo: {
+      /* FS (S5): llvmpipe carries the Vulkan push constants as
+       * UBO 0; the FS shim publishes every constant buffer's base
+       * at param qwords LGPU_PARAM_FS_CONST_BASE_W + idx.
+       * cs_buffer_addr discriminates the index form from the
+       * 64-bit base-address form (load_const_buf_base_addr_lvp);
+       * xlate_load_ubo adds the robust check for accesses without
+       * ACCESS_IN_BOUNDS. */
       if (x->stage == MESA_SHADER_FRAGMENT) {
-         /* FS (S5): llvmpipe carries the Vulkan push constants as
-          * UBO 0; the FS shim publishes every constant buffer's base
-          * at param qwords LGPU_PARAM_FS_CONST_BASE_W + idx.
-          * cs_buffer_addr discriminates the index form from the
-          * 64-bit base-address form (load_const_buf_base_addr_lvp). */
-         LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_FS_CONST_BASE_W,
-                                            &instr->src[0], &instr->src[1]);
-         if (addr)
-            cs_load(x, instr, addr);
+         xlate_load_ubo(x, instr, LGPU_PARAM_FS_CONST_BASE_W,
+                        LGPU_PARAM_FS_CONST_SIZE_W);
          break;
       }
       if (!cs_stage(x))
          break;
-      LLVMValueRef addr = cs_buffer_addr(x, LGPU_PARAM_CS_CONST_BASE_W,
-                                         &instr->src[0], &instr->src[1]);
-      if (addr)
-         cs_load(x, instr, addr);
+      xlate_load_ubo(x, instr, LGPU_PARAM_CS_CONST_BASE_W,
+                     LGPU_PARAM_CS_CONST_SIZE_W);
       break;
    }
    case nir_intrinsic_load_ssbo_address: {
@@ -4745,7 +5142,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * materialises for load_ssbo (either address form),
        * zero-extended from the 32-bit GPU address space. */
       if (x->stage == MESA_SHADER_FRAGMENT) {
-         LLVMValueRef base = fs_ssbo_base(x, instr, 0);
+         LLVMValueRef base = fs_ssbo_base(x, instr, 0, NULL, NULL);
          if (base) {
             LLVMValueRef r = LLVMBuildZExt(
                x->bld, base, LLVMInt64TypeInContext(x->ctx), "");
@@ -4755,7 +5152,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       if (!cs_stage(x))
          break;
-      LLVMValueRef base = cs_ssbo_base(x, instr, 0);
+      LLVMValueRef base = cs_ssbo_base(x, instr, 0, NULL, NULL);
       if (base) {
          LLVMValueRef r = LLVMBuildZExt(
             x->bld, base, LLVMInt64TypeInContext(x->ctx), "");
@@ -4767,34 +5164,22 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       if (x->stage == MESA_SHADER_FRAGMENT) {
          /* M5 (E-M5-2): FS SSBO, same two address forms as CS;
           * the index form reads FS param qwords 52 + binding. */
-         LLVMValueRef base = fs_ssbo_base(x, instr, 0);
-         LLVMValueRef off = cs_offset(x, &instr->src[1]);
-         if (base && off)
-            cs_load(x, instr, LLVMBuildAdd(x->bld, base, off, ""));
+         xlate_load_ssbo(x, instr, true);
          break;
       }
       if (!cs_stage(x))
          break;
-      LLVMValueRef base = cs_ssbo_base(x, instr, 0);
-      LLVMValueRef off = cs_offset(x, &instr->src[1]);
-      if (base && off)
-         cs_load(x, instr, LLVMBuildAdd(x->bld, base, off, ""));
+      xlate_load_ssbo(x, instr, false);
       break;
    }
    case nir_intrinsic_store_ssbo: {
       if (x->stage == MESA_SHADER_FRAGMENT) {
-         LLVMValueRef base = fs_ssbo_base(x, instr, 1);
-         LLVMValueRef off = cs_offset(x, &instr->src[2]);
-         if (base && off)
-            cs_store(x, instr, LLVMBuildAdd(x->bld, base, off, ""), 0);
+         xlate_store_ssbo(x, instr, true);
          break;
       }
       if (!cs_stage(x))
          break;
-      LLVMValueRef base = cs_ssbo_base(x, instr, 1);
-      LLVMValueRef off = cs_offset(x, &instr->src[2]);
-      if (base && off)
-         cs_store(x, instr, LLVMBuildAdd(x->bld, base, off, ""), 0);
+      xlate_store_ssbo(x, instr, false);
       break;
    }
    case nir_intrinsic_load_shared: {
@@ -4966,9 +5351,14 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          break;
       const bool is_swap =
          instr->intrinsic == nir_intrinsic_ssbo_atomic_swap;
+      const bool robust =
+         !(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS);
+      LLVMValueRef bound = NULL;
       LLVMValueRef base = x->stage == MESA_SHADER_FRAGMENT
-                             ? fs_ssbo_base(x, instr, 0)
-                             : cs_ssbo_base(x, instr, 0);
+                             ? fs_ssbo_base(x, instr, 0,
+                                            robust ? &bound : NULL, NULL)
+                             : cs_ssbo_base(x, instr, 0,
+                                            robust ? &bound : NULL, NULL);
       LLVMValueRef off = cs_offset(x, &instr->src[1]);
       const bool is_float =
          atomic_op_is_float(nir_intrinsic_atomic_op(instr));
@@ -4986,10 +5376,22 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          xlate_fail(x, "ssbo atomic operand missing");
          break;
       }
-      LLVMValueRef old = emit_atomic_rmw(
-         x, LLVMBuildAdd(x->bld, base, off, ""), val, cmp,
-         nir_intrinsic_atomic_op(instr), instr->def.bit_size, is_float,
-         is_swap);
+      LLVMValueRef addr = LLVMBuildAdd(x->bld, base, off, "");
+      LLVMValueRef old;
+      if (!robust) {
+         old = emit_atomic_rmw(x, addr, val, cmp,
+                               nir_intrinsic_atomic_op(instr),
+                               instr->def.bit_size, is_float, is_swap);
+      } else if (!bound) {
+         xlate_fail(x, "robust ssbo atomic: no bound published");
+         break;
+      } else {
+         old = emit_atomic_guarded(
+            x, addr, off,
+            robust_limit(x, bound, instr->def.bit_size, true),
+            instr->def.bit_size, val, cmp,
+            nir_intrinsic_atomic_op(instr), is_float, is_swap);
+      }
       if (old)
          def_set(x, &instr->def, &old, 1, is_float);
       break;
@@ -6959,6 +7361,20 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
          bits[i] = LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
       }
       emit_rtwrite(x, bits, 0);
+      if (x->fs_color1_written) {
+         LLVMValueRef bits1[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+            LLVMValueRef v = x->fs_color1[i];
+            if (x->fs_color1_def[i]) {
+               LLVMValueRef rv = def_comp_as(x, x->fs_color1_def[i],
+                                             x->fs_color1_comp[i], true);
+               if (rv)
+                  v = rv;
+            }
+            bits1[i] = LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
+         }
+         emit_rtwrite(x, bits1, 1);
+      }
    }
    emit_endpgm(x);
    LLVMBuildRetVoid(x->bld);
@@ -7516,6 +7932,8 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 
    for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
       x->fs_color[i] = LLVMConstReal(f32_type(x), 0.0);
+   for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++)
+      x->fs_color1[i] = LLVMConstReal(f32_type(x), 0.0);
 
    if (!xlate_function(x, impl))
       goto out;

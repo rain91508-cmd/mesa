@@ -171,6 +171,8 @@ lp_lgpu_cs_func(const void *prog_,
             publish_failed = true;
       }
       params[LGPU_PARAM_CS_SSBO_BASE_W + i] = gpu;
+      params[LGPU_PARAM_CS_SSBO_SIZE_W + i] =
+         resources->ssbos[i].num_elements;
    }
    for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++) {
       const uint8_t *host =
@@ -194,6 +196,11 @@ lp_lgpu_cs_func(const void *prog_,
             publish_failed = true;
       }
       params[LGPU_PARAM_CS_CONST_BASE_W + i] = gpu;
+      /* Robust-access bound for the index address form: the
+       * same num_elements (32-bit units) the descriptor form
+       * carries in its record. */
+      params[LGPU_PARAM_CS_CONST_SIZE_W + i] =
+         resources->constants[i].num_elements;
    }
    if (publish_failed) {
       /* Refuse the launch (native fallback), accounted like the

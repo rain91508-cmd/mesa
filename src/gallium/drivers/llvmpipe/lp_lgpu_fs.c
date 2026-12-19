@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "pipe/p_state.h"
+#include "util/u_dual_blend.h"
 #include "util/format/u_format.h"
 
 #include "lp_jit.h"
@@ -1590,12 +1591,16 @@ struct lp_lgpu_factor_ctx {
    struct lp_lgpu_bv dst[4];
    struct lp_lgpu_bv cst[4];
    struct lp_lgpu_bv src_alpha_v[4]; /* separate alpha broadcast, or src */
+   struct lp_lgpu_bv src1[4];        /* dual-source second output */
+   struct lp_lgpu_bv src1_alpha_v[4]; /* its alpha broadcast, or src1 */
    struct lp_lgpu_bv cst_alpha_v[4]; /* separate alpha broadcast, or cst */
    bool has_dst_alpha;
    unsigned alpha_swizzle;           /* PIPE_SWIZZLE_NONE when in-vector */
    struct lp_lgpu_bv inv_src[4], inv_dst[4], inv_cst[4], inv_cst_alpha[4];
+   struct lp_lgpu_bv inv_src1[4];
    struct lp_lgpu_bv saturate[4];
    bool inv_src_ok, inv_dst_ok, inv_cst_ok, inv_cst_alpha_ok, saturate_ok;
+   bool inv_src1_ok;
 };
 
 static void
@@ -1671,12 +1676,13 @@ lp_lgpu_factor_unswizzled(struct lp_lgpu_factor_ctx *c, unsigned factor,
       lp_lgpu_bv_copy4(out, c->cst_alpha_v);
       return;
    case PIPE_BLENDFACTOR_SRC1_COLOR:
-      /* Dual-source: unreachable (the translator declines DATA1
-       * stores); src1 is aliased to src by the caller. */
-      lp_lgpu_bv_copy4(out, c->src);
+      /* Dual-source: the shader's second output, built by the
+       * caller alongside src (and aliased to it when the shader
+       * wrote no second output). */
+      lp_lgpu_bv_copy4(out, c->src1);
       return;
    case PIPE_BLENDFACTOR_SRC1_ALPHA:
-      lp_lgpu_bv_copy4(out, c->src_alpha_v);
+      lp_lgpu_bv_copy4(out, c->src1_alpha_v);
       return;
    case PIPE_BLENDFACTOR_INV_SRC_COLOR:
       if (!c->inv_src_ok) {
@@ -1724,12 +1730,16 @@ lp_lgpu_factor_unswizzled(struct lp_lgpu_factor_ctx *c, unsigned factor,
       lp_lgpu_bv_copy4(out, c->inv_cst_alpha);
       return;
    case PIPE_BLENDFACTOR_INV_SRC1_COLOR:
-      for (unsigned j = 0; j < 4; j++)
-         out[j] = lp_lgpu_bv_comp(t, c->src[j]);
+      if (!c->inv_src1_ok) {
+         c->inv_src1_ok = true;
+         for (unsigned j = 0; j < 4; j++)
+            c->inv_src1[j] = lp_lgpu_bv_comp(t, c->src1[j]);
+      }
+      lp_lgpu_bv_copy4(out, c->inv_src1);
       return;
    case PIPE_BLENDFACTOR_INV_SRC1_ALPHA:
       for (unsigned j = 0; j < 4; j++)
-         out[j] = lp_lgpu_bv_comp(t, c->src_alpha_v[j]);
+         out[j] = lp_lgpu_bv_comp(t, c->src1_alpha_v[j]);
       return;
    default:
       lp_lgpu_bv_broadcast4(out, lp_lgpu_bv_zero(t));
@@ -2243,7 +2253,8 @@ lp_lgpu_epi_src_value(const struct lp_lgpu_epi_rt *e, uint32_t word)
  * build the domain vectors, run lp_build_blend_aos, write back. */
 static void
 lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
-                  const uint32_t rgba[4], unsigned blocksize)
+                  const uint32_t rgba[4], const uint32_t rgba1[4],
+                  unsigned blocksize)
 {
    const struct util_format_description *desc = e->desc;
    uint8_t texel[16] = { 0 };
@@ -2255,6 +2266,13 @@ lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
    c.has_dst_alpha = e->has_dst_alpha;
    const struct lp_lgpu_bv alpha_src =
       lp_lgpu_epi_src_value(e, rgba[3]);
+   /* The dual-source second source (native: fs_src1, loaded from
+    * output slot 1 under dual_source_blend and put through the
+    * same domain construction as src).  rgba1 is NULL when the
+    * shader wrote no second output for this lane; src1 then
+    * aliases src, the pre-dual-source behaviour. */
+   const struct lp_lgpu_bv alpha_src1 = rgba1
+      ? lp_lgpu_epi_src_value(e, rgba1[3]) : alpha_src;
    if (e->srgb) {
       for (unsigned comp = 0; comp < 4; comp++) {
          const unsigned chan = desc->swizzle[comp];
@@ -2275,11 +2293,18 @@ lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
          /* lp_build_clamp_zero_one_nanzero on the shader color. */
          c.src[comp].f = isnan(x) ? 0.0f : fmaxf(0.0f, fminf(1.0f, x));
          c.src[comp].i = 0;
+         if (rgba1) {
+            float x1;
+            memcpy(&x1, &rgba1[comp], sizeof x1);
+            c.src1[comp].f = isnan(x1) ? 0.0f : fmaxf(0.0f, fminf(1.0f, x1));
+            c.src1[comp].i = 0;
+         }
       }
    } else if (e->bt.floating) {
       for (unsigned j = 0; j < 4; j++) {
          c.dst[j] = lp_lgpu_bv_one(&e->bt);
          c.src[j] = alpha_src;
+         c.src1[j] = alpha_src1;
       }
       for (unsigned j = 0; j < e->nr_channels; j++) {
          const uint32_t raw = lp_lgpu_texel_channel(texel,
@@ -2295,11 +2320,19 @@ lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
          memcpy(&x, &word, sizeof x);
          c.src[j].f = x;
          c.src[j].i = 0;
+         if (rgba1) {
+            float x1;
+            const uint32_t word1 = rgba1[e->bswizzle[j]];
+            memcpy(&x1, &word1, sizeof x1);
+            c.src1[j].f = x1;
+            c.src1[j].i = 0;
+         }
       }
    } else {
       for (unsigned j = 0; j < 4; j++) {
          c.dst[j] = lp_lgpu_bv_one(&e->bt);
          c.src[j] = alpha_src;
+         c.src1[j] = alpha_src1;
       }
       for (unsigned j = 0; j < e->nr_channels; j++) {
          uint32_t raw = lp_lgpu_texel_channel(texel, &desc->channel[j]);
@@ -2308,13 +2341,19 @@ lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
                                      raw, e->bt.sign);
          c.dst[j] = lp_lgpu_bv_from_bits(&e->bt, raw);
          c.src[j] = lp_lgpu_epi_src_value(e, rgba[e->bswizzle[j]]);
+         if (rgba1)
+            c.src1[j] = lp_lgpu_epi_src_value(e, rgba1[e->bswizzle[j]]);
       }
    }
+   if (!rgba1)
+      lp_lgpu_bv_copy4(c.src1, c.src);
    if (e->has_alpha) {
       lp_lgpu_bv_copy4(c.src_alpha_v, c.src);
+      lp_lgpu_bv_copy4(c.src1_alpha_v, c.src1);
       lp_lgpu_bv_copy4(c.cst_alpha_v, e->const_v);
    } else {
       lp_lgpu_bv_broadcast4(c.src_alpha_v, alpha_src);
+      lp_lgpu_bv_broadcast4(c.src1_alpha_v, alpha_src1);
       lp_lgpu_bv_broadcast4(c.cst_alpha_v, e->const_alpha);
    }
    lp_lgpu_bv_copy4(c.cst, e->const_v);
@@ -2579,7 +2618,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * descriptor sets are published as their shadow (descriptor
     * fields inside hold GPU addresses), everything else through
     * the registry. */
-   uint32_t params[LGPU_PARAM_FS_POS_W + 6] = { 0 };
+   uint32_t params[LGPU_PARAM_FS_WORDS] = { 0 };
    struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
    bool publish_failed = false;
    {
@@ -2615,6 +2654,11 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                publish_failed = true;
          }
          params[LGPU_PARAM_FS_CONST_BASE_W + i] = gpu;
+         /* Robust-access bound for the index address form: the
+          * same num_elements (32-bit units) the descriptor form
+          * carries in its record. */
+         params[LGPU_PARAM_FS_CONST_SIZE_W + i] =
+            res->constants[i].num_elements;
       }
       /* M5 (E-M5-2): FS SSBO base VAs at words 52 + binding. The
        * pinned FS area holds 16 bases (words 52..67; isa
@@ -2633,6 +2677,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                publish_failed = true;
          }
          params[LGPU_PARAM_FS_SSBO_BASE_W + i] = gpu;
+         params[LGPU_PARAM_FS_SSBO_SIZE_W + i] =
+            res->ssbos[i].num_elements;
       }
       /* M5: acceleration-structure handles. Each AS slot names a
        * u64 inside a constant buffer (the descriptor set's AS
@@ -3070,6 +3116,15 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
          thread_data->vis_counter += vis;
       }
 
+      /* Dual-source blending (native: dual_source_blend in
+       * lp_state_fs.c is rt[0].blend_enable && the rt 0 factors
+       * naming SRC1): output slot 1 then carries the shader's
+       * second output as rt 0's src1, not an attachment -- it is
+       * consumed at rt 0 below and never committed as a target. */
+      const bool dual_src =
+         lp_lgpu_fs_key_blend.rt[0].blend_enable &&
+         util_blend_state_is_dual(&lp_lgpu_fs_key_blend, 0);
+
       /* Color commit, generalized (gates B-RT+B-ZS): every output
        * the key carries, packed through its own format's generic
        * pack entry and bounded by its own sample count -- the
@@ -3082,6 +3137,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
        * representation. */
       for (unsigned rt = 0; rt < lp_lgpu_fs_fb_nr_cbufs; rt++) {
          if (!color[rt])
+            continue;
+         if (rt == 1 && dual_src)
             continue;
          const enum pipe_format cfmt = lp_lgpu_fs_key_cbuf_format[rt];
          const unsigned rt_samples =
@@ -3118,14 +3175,34 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                      UTIL_FORMAT_TYPE_FLOAT ||
                   cd->channel[cd->swizzle[3]].normalized;
                rgba[3] = float_src ? 0x3f800000u : 1u;
-               if (epi[rt].active)
-                  lp_lgpu_epi_store(&epi[rt], dst, rgba, blocksize);
-               else
+               if (epi[rt].active) {
+                  uint32_t rgba1[4];
+                  const uint32_t *src1 = NULL;
+                  if (rt == 0 && dual_src &&
+                      (w.rt_written[1] & (1u << i))) {
+                     memcpy(rgba1, w.rt_color[1][i], sizeof rgba1);
+                     /* alpha_to_one writes the second output too
+                      * (native writes outputs[1][3] under
+                      * dual_source_blend). */
+                     rgba1[3] = float_src ? 0x3f800000u : 1u;
+                     src1 = rgba1;
+                  }
+                  lp_lgpu_epi_store(&epi[rt], dst, rgba, src1,
+                                    blocksize);
+               } else {
                   lp_lgpu_pack_rgba(cfmt, dst, rgba);
+               }
             } else if (epi[rt].active) {
                uint32_t rgba[4];
                memcpy(rgba, w.rt_color[rt][i], sizeof rgba);
-               lp_lgpu_epi_store(&epi[rt], dst, rgba, blocksize);
+               uint32_t rgba1[4];
+               const uint32_t *src1 = NULL;
+               if (rt == 0 && dual_src &&
+                   (w.rt_written[1] & (1u << i))) {
+                  memcpy(rgba1, w.rt_color[1][i], sizeof rgba1);
+                  src1 = rgba1;
+               }
+               lp_lgpu_epi_store(&epi[rt], dst, rgba, src1, blocksize);
             } else {
                lp_lgpu_pack_rgba(cfmt, dst, w.rt_color[rt][i]);
             }
