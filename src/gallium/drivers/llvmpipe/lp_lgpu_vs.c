@@ -11,8 +11,10 @@
  * output mapping in thread-local storage.
  *
  * Marshaling follows the ISA section 9 VS ABI exactly:
- *   a0 = param block pointer (zeroed placeholder; the S2 translator
- *        declines shaders that read the param block)
+ *   a0 = param block pointer (the section 9 VS param block: the
+ *        launch's published buffer bases/sizes and, for texture
+ *        programs, the resident descriptor tables + handles --
+ *        the 2026-12-20 amendment, see lp_lgpu_vs_jit_func)
  *   a1 = per-lane attribute record: one vec4 slot per input location
  *        (slot = NIR driver_location = vertex element index),
  *        missing components filled (0,0,0,1)
@@ -47,9 +49,12 @@
 #include "nir/nir.h"
 #include "compiler/shader_enums.h"
 
+#include "gallivm/lp_bld_limits.h"
+
 #include "lp_lgpu.h"
 #include "lp_lgpu_interp.h"
 #include "lp_lgpu_nir.h"
+#include "lp_lgpu_tex.h"
 #include "lgpu_enc.h"
 
 #define LP_LGPU_VS_MAX_SLOTS 8
@@ -308,17 +313,158 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       return true;
    }
 
-   /* ISA section 9: VS a0 = param block pointer (zeroed placeholder;
-    * the translator declines param-block readers). a1/a2 are the
+   /* ISA section 9: VS a0 = param block pointer. a1/a2 are the
     * per-lane attribute / output record bases: GPU addresses in
-    * the section 6 space, backed by the launch's region table. */
-   static const float params[16] = { 0 };
+    * the section 6 space, backed by the launch's region table.
+    *
+    * Param block (section 9 VS amendment, 2026-12-20, xlate
+    * B-VSMEM + B-VSTEX): the VS block mirrors the CS buffer and
+    * handle areas word-for-word under the LGPU_PARAM_VS_* words,
+    * and this launch publishes them from the draw's own
+    * lp_jit_resources (jit_resources[MESA_SHADER_VERTEX]) exactly
+    * as the CS shim publishes a dispatch's: SSBO bases/sizes with
+    * ptr-struct translated copies, constant bases through the
+    * descriptor-set shadow (the CB1 heap copy translating record
+    * bases), and -- when the program uses textures -- the resident
+    * descriptor tables + handles from the shared builder. A
+    * binding that cannot be published refuses the launch: there
+    * is no native pointer to fall back to at this call site (the
+    * FS shim's situation), so the refusal is accounted once per
+    * program and the batch is dropped through the clip-all
+    * fail-safe below. No descriptor is ever fabricated. */
+   uint32_t params[LGPU_PARAM_VS_WORDS];
+   memset(params, 0, sizeof(params));
    struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
+   bool publish_failed = false;
+   void *heap_copy = NULL;
+   void *rt_copy = NULL;
+   for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++) {
+      const uint8_t *host = (const uint8_t *)(uintptr_t)resources->ssbos[i].u;
+      if (!host)
+         continue;
+      /* A zero-size binding publishes base 0 and is not a refusal:
+       * no region backs it, so any access the shader nevertheless
+       * makes faults cleanly as unmapped (the CS shim's rule). */
+      uint32_t gpu = 0;
+      if (resources->ssbos[i].num_elements) {
+         struct lp_lgpu_ptr_struct_note pnote;
+         if (lp_lgpu_ptr_struct_note_for(host,
+                                         resources->ssbos[i].num_elements,
+                                         &pnote)) {
+            uint8_t *copy = NULL;
+            if (rt_copy) {
+               publish_failed = true;
+            } else if (!(copy = malloc(resources->ssbos[i].num_elements))) {
+               publish_failed = true;
+            } else {
+               memcpy(copy, host, resources->ssbos[i].num_elements);
+               for (unsigned f = 0; f < pnote.n_offsets; f++) {
+                  uint64_t v;
+                  memcpy(&v, copy + pnote.offsets[f], sizeof(v));
+                  if (!v)
+                     continue;
+                  const uint32_t g =
+                     lp_lgpu_gpu_addr_of((const void *)(uintptr_t)v);
+                  if (!g) {
+                     publish_failed = true;
+                     break;
+                  }
+                  const uint64_t nv = g;
+                  memcpy(copy + pnote.offsets[f], &nv, sizeof(nv));
+               }
+               if (!publish_failed) {
+                  gpu = lp_lgpu_launch_add(lr, copy,
+                                           resources->ssbos[i].num_elements);
+                  if (gpu)
+                     rt_copy = copy;
+                  else
+                     publish_failed = true;
+               }
+               if (!gpu)
+                  free(copy);
+            }
+         } else {
+            gpu = lp_lgpu_launch_add(lr, host,
+                                     resources->ssbos[i].num_elements);
+         }
+         if (!gpu)
+            publish_failed = true;
+      }
+      params[LGPU_PARAM_VS_SSBO_BASE_W + i] = gpu;
+      params[LGPU_PARAM_VS_SSBO_SIZE_W + i] =
+         resources->ssbos[i].num_elements;
+   }
+   for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++) {
+      const uint8_t *host =
+         (const uint8_t *)(uintptr_t)resources->constants[i].u;
+      if (!host)
+         continue;
+      const size_t bytes = (size_t)resources->constants[i].num_elements * 4;
+      uint32_t gpu = 0;
+      if (bytes) {
+         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes);
+         if (!gpu && i == 1)
+            /* CB1 is llvmpipe's descriptor heap, as in the CS
+             * shim: publish the translated copy (field 0 -> GPU
+             * address) or descriptor-form reads dereference host
+             * values as GPU addresses. */
+            gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &heap_copy);
+         if (!gpu)
+            gpu = lp_lgpu_launch_add(lr, host, bytes);
+         if (!gpu)
+            publish_failed = true;
+      }
+      params[LGPU_PARAM_VS_CONST_BASE_W + i] = gpu;
+      params[LGPU_PARAM_VS_CONST_SIZE_W + i] =
+         resources->constants[i].num_elements;
+   }
+
+   /* Handle area: when the program uses textures, publish the
+    * resident tables + handles at the VS words with the builder
+    * shared with the FS/CS shims. Index-form slots are refused by
+    * the builder without launch unit states (the draw variant key
+    * publishes none to this shim; the VS texture population is
+    * descriptor-form), and fb-output slots cannot occur at VS. */
+   uint8_t *img_table = NULL;
+   uint8_t *samp_table = NULL;
+   struct lp_lgpu_tex_ctx tex_ctx;
+   memset(&tex_ctx, 0, sizeof(tex_ctx));
+   if (!publish_failed && prog->uses_textures) {
+      img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
+      samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
+      if (!img_table || !samp_table ||
+          !lp_lgpu_tex_build_tables(prog, resources, NULL, NULL,
+                                     LGPU_PARAM_VS_IMG_TABLE_BASE_W,
+                                     LGPU_PARAM_VS_FIRST_HANDLE_W,
+                                     params, &tex_ctx,
+                                     img_table, samp_table, lr)) {
+         fprintf(stderr, "lp_lgpu: VS tex table build failed\n");
+         publish_failed = true;
+      }
+   }
+   if (publish_failed) {
+      if (!prog->publish_declined_reported) {
+         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
+            true;
+         lp_lgpu_acct_declined("VS", "publish");
+      }
+      free(img_table);
+      free(samp_table);
+      free(heap_copy);
+      free(rt_copy);
+      lp_lgpu_vs_clip_all(io, count, stride);
+      return true;
+   }
+
    const uint32_t params_gpu =
       lp_lgpu_launch_add(lr, params, sizeof(params));
    const uint32_t stack_gpu =
       lp_lgpu_launch_add(lr, lp_lgpu_vs_stack, sizeof(lp_lgpu_vs_stack));
    if (!params_gpu || !stack_gpu) {
+      free(img_table);
+      free(samp_table);
+      free(heap_copy);
+      free(rt_copy);
       lp_lgpu_vs_clip_all(io, count, stride);
       return true;
    }
@@ -372,10 +518,20 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             if (ncomp > 4)
                ncomp = 4;
             /* The gate restricts elements to float32 formats; copy
-             * the raw float components verbatim. */
+             * the raw float components verbatim. The address is
+             * the native fetch's: buffer base + the binding's
+             * buffer_offset + index * stride + src_offset (cf.
+             * draw_llvm.c's buf_offset = vb_buffer_offset +
+             * src_offset). The buffer_offset term was missing
+             * here until the 2026-12-20 B-VSMEM landing exposed
+             * it: every VS that could reach this fetch with a
+             * non-zero binding offset previously declined at the
+             * VS UBO gate, so the fetch never ran on such a draw. */
             const uint8_t *map =
                (const uint8_t *)vbuffers[elem->vertex_buffer_index].map;
-            memcpy(rec, map + (size_t)vi * elem->src_stride +
+            memcpy(rec, map +
+                   vertex_buffers[elem->vertex_buffer_index].buffer_offset +
+                   (size_t)vi * elem->src_stride +
                    elem->src_offset, ncomp * sizeof(float));
          }
          w.x[i][10] = params_gpu; /* a0 */
@@ -397,6 +553,16 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
       w.stack_stride = LP_LGPU_STACK_PER_LANE;
+      if (prog->uses_textures) {
+         w.tex_op = lp_lgpu_tex_op;
+         w.tex_opaque = &tex_ctx;
+         w.tex_img_table = img_table;
+         w.tex_img_table_bytes =
+            tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
+         w.tex_samp_table = samp_table;
+         w.tex_samp_table_bytes =
+            tex_ctx.nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+      }
 
       if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
          if (w.fault_access)
@@ -451,5 +617,9 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          any_clip = any_clip || mask != 0;
       }
    }
+   free(img_table);
+   free(samp_table);
+   free(heap_copy);
+   free(rt_copy);
    return any_clip;
 }

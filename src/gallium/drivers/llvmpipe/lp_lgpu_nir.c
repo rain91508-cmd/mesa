@@ -1947,14 +1947,19 @@ param_word_dyn(struct lgpu_xlate *x, LLVMValueRef w_i32)
 
 /* The param-block qword of tex slot 0's handle, by stage: the FS
  * handle area sits at qword 4; the CS handle area appended by the
- * 2026-12-07 section 9 amendment sits at qword 52. Both shims
- * publish through the shared builder (lp_lgpu_tex.c) at their
- * stage's base. */
+ * 2026-12-07 section 9 amendment sits at qword 52, and the VS
+ * handle area pinned by the 2026-12-20 amendment (xlate B-VSTEX)
+ * at qword 52 under its own constant. All three shims publish
+ * through the shared builder (lp_lgpu_tex.c) at their stage's
+ * base. */
 static unsigned
 handle_base_w(struct lgpu_xlate *x)
 {
-   return x->stage == MESA_SHADER_COMPUTE ? LGPU_PARAM_CS_FIRST_HANDLE_W
-                                          : LGPU_PARAM_FIRST_HANDLE_W;
+   if (x->stage == MESA_SHADER_COMPUTE)
+      return LGPU_PARAM_CS_FIRST_HANDLE_W;
+   if (x->stage == MESA_SHADER_VERTEX)
+      return LGPU_PARAM_VS_FIRST_HANDLE_W;
+   return LGPU_PARAM_FIRST_HANDLE_W;
 }
 
 /* The runtime handle value for a tex slot.  A static slot's param
@@ -2466,7 +2471,8 @@ static void
 xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
 {
    if (x->stage != MESA_SHADER_FRAGMENT &&
-       x->stage != MESA_SHADER_COMPUTE) {
+       x->stage != MESA_SHADER_COMPUTE &&
+       x->stage != MESA_SHADER_VERTEX) {
       xlate_fail(x, "tex outside FS/CS subset");
       return;
    }
@@ -3841,7 +3847,11 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 /* 32-bit SSBO binding index; shared accesses are byte offsets into   */
 /* the SLM aperture. All bases come from the CS param block (spec     */
 /* section 9 CS ABI, isa PARAM_CS_*), which the CS shim publishes     */
-/* from the same lp_jit_resources the native path reads.              */
+/* from the same lp_jit_resources the native path reads. The          */
+/* 2026-12-20 section 9 amendment (xlate B-VSMEM) mirrors the buffer  */
+/* areas for the VS stage under isa PARAM_VS_*: the VS shim          */
+/* publishes the same state for VS launches, and the buffer surface  */
+/* below runs at the VS stage against the VS words.                   */
 /* ------------------------------------------------------------------ */
 
 static bool
@@ -4055,6 +4065,63 @@ fs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
          *desc_out = param_word_addr(x, sw);
    }
    return param_word_dyn(x, w);
+}
+
+/* VS form of cs_ssbo_base (2026-12-20, xlate B-VSMEM): identical
+ * descriptor handling; the binding-index form reads the VS SSBO
+ * base area the section 9 VS amendment pins at the CS-identical
+ * words (param qwords LGPU_PARAM_VS_SSBO_BASE_W + binding). */
+static LLVMValueRef
+vs_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+             unsigned addr_idx, LLVMValueRef *bound_out,
+             LLVMValueRef *desc_out)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   if (bound_out)
+      *bound_out = NULL;
+   if (desc_out)
+      *desc_out = NULL;
+   if (nir_src_bit_size(instr->src[addr_idx]) == 64) {
+      LLVMValueRef desc = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
+      if (!desc) {
+         xlate_fail(x, "ssbo descriptor address missing");
+         return NULL;
+      }
+      LLVMValueRef d32 = LLVMBuildTrunc(x->bld, desc, i32, "");
+      return desc_record_base(x, d32, bound_out, desc_out);
+   }
+   LLVMValueRef idx = def_comp_as(x, instr->src[addr_idx].ssa, 0, false);
+   if (!idx) {
+      xlate_fail(x, "ssbo index missing");
+      return NULL;
+   }
+   LLVMValueRef w = LLVMBuildAdd(
+      x->bld, idx,
+      LLVMConstInt(i32, LGPU_PARAM_VS_SSBO_BASE_W, false), "");
+   if (bound_out || desc_out) {
+      LLVMValueRef sw = LLVMBuildAdd(
+         x->bld, idx,
+         LLVMConstInt(i32, LGPU_PARAM_VS_SSBO_SIZE_W, false), "");
+      if (bound_out)
+         *bound_out = param_word_dyn(x, sw);
+      if (desc_out)
+         *desc_out = param_word_addr(x, sw);
+   }
+   return param_word_dyn(x, w);
+}
+
+/* The SSBO base for the calling stage's param area (FS and VS are
+ * their own areas; CS is the original). */
+static LLVMValueRef
+stage_ssbo_base(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+                unsigned addr_idx, LLVMValueRef *bound_out,
+                LLVMValueRef *desc_out)
+{
+   if (x->stage == MESA_SHADER_FRAGMENT)
+      return fs_ssbo_base(x, instr, addr_idx, bound_out, desc_out);
+   if (x->stage == MESA_SHADER_VERTEX)
+      return vs_ssbo_base(x, instr, addr_idx, bound_out, desc_out);
+   return cs_ssbo_base(x, instr, addr_idx, bound_out, desc_out);
 }
 
 static void
@@ -4335,23 +4402,21 @@ xlate_load_ubo(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       cs_load(x, instr, addr);
 }
 
-/* load_ssbo / store_ssbo for one stage (fs selects the FS base
- * area): the unchecked path is the historical base + cs_load /
- * cs_store; an access without ACCESS_IN_BOUNDS takes the checked
- * path, with the bound from the descriptor record (descriptor
- * form) or the param-block size word (index form). */
+/* load_ssbo / store_ssbo for the calling stage (stage_ssbo_base
+ * selects the stage's base area): the unchecked path is the
+ * historical base + cs_load / cs_store; an access without
+ * ACCESS_IN_BOUNDS takes the checked path, with the bound from
+ * the descriptor record (descriptor form) or the param-block size
+ * word (index form). */
 static void
-xlate_load_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool fs)
+xlate_load_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
    const bool robust =
       !(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS);
    LLVMValueRef bound = NULL, desc = NULL;
-   LLVMValueRef base = fs ? fs_ssbo_base(x, instr, 0,
-                                         robust ? &bound : NULL,
-                                         robust ? &desc : NULL)
-                          : cs_ssbo_base(x, instr, 0,
-                                         robust ? &bound : NULL,
-                                         robust ? &desc : NULL);
+   LLVMValueRef base = stage_ssbo_base(x, instr, 0,
+                                       robust ? &bound : NULL,
+                                       robust ? &desc : NULL);
    LLVMValueRef off = cs_offset(x, &instr->src[1]);
    if (!base || !off)
       return;
@@ -4367,15 +4432,13 @@ xlate_load_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool fs)
 }
 
 static void
-xlate_store_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool fs)
+xlate_store_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
    const bool robust =
       !(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS);
    LLVMValueRef bound = NULL;
-   LLVMValueRef base = fs ? fs_ssbo_base(x, instr, 1,
-                                         robust ? &bound : NULL, NULL)
-                          : cs_ssbo_base(x, instr, 1,
-                                         robust ? &bound : NULL, NULL);
+   LLVMValueRef base = stage_ssbo_base(x, instr, 1,
+                                        robust ? &bound : NULL, NULL);
    LLVMValueRef off = cs_offset(x, &instr->src[2]);
    if (!base || !off)
       return;
@@ -6048,7 +6111,12 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          def_set(x, &instr->def, &base_w, 1, false);
          break;
       }
-      if (!cs_stage(x))
+      unsigned cb_base_w;
+      if (x->stage == MESA_SHADER_VERTEX)
+         cb_base_w = LGPU_PARAM_VS_CONST_BASE_W;
+      else if (cs_stage(x))
+         cb_base_w = LGPU_PARAM_CS_CONST_BASE_W;
+      else
          break;
       LLVMValueRef idx = def_comp_as(x, instr->src[0].ssa, 0, false);
       if (!idx) {
@@ -6057,8 +6125,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       LLVMValueRef w = LLVMBuildAdd(
          x->bld, idx,
-         LLVMConstInt(int_type(x, 32), LGPU_PARAM_CS_CONST_BASE_W,
-                      false), "");
+         LLVMConstInt(int_type(x, 32), cb_base_w, false), "");
       LLVMValueRef base = param_word_dyn(x, w);
       LLVMValueRef base_w = instr->def.bit_size > 32
          ? LLVMBuildZExt(x->bld, base,
@@ -6080,6 +6147,11 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
                         LGPU_PARAM_FS_CONST_SIZE_W);
          break;
       }
+      if (x->stage == MESA_SHADER_VERTEX) {
+         xlate_load_ubo(x, instr, LGPU_PARAM_VS_CONST_BASE_W,
+                        LGPU_PARAM_VS_CONST_SIZE_W);
+         break;
+      }
       if (!cs_stage(x))
          break;
       xlate_load_ubo(x, instr, LGPU_PARAM_CS_CONST_BASE_W,
@@ -6092,18 +6164,14 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * pointer).  Here that is exactly the base VA cs_ssbo_base
        * materialises for load_ssbo (either address form),
        * zero-extended from the 32-bit GPU address space. */
-      if (x->stage == MESA_SHADER_FRAGMENT) {
-         LLVMValueRef base = fs_ssbo_base(x, instr, 0, NULL, NULL);
-         if (base) {
-            LLVMValueRef r = LLVMBuildZExt(
-               x->bld, base, LLVMInt64TypeInContext(x->ctx), "");
-            def_set(x, &instr->def, &r, 1, false);
-         }
+      LLVMValueRef base;
+      if (x->stage == MESA_SHADER_FRAGMENT ||
+          x->stage == MESA_SHADER_VERTEX)
+         base = stage_ssbo_base(x, instr, 0, NULL, NULL);
+      else if (cs_stage(x))
+         base = cs_ssbo_base(x, instr, 0, NULL, NULL);
+      else
          break;
-      }
-      if (!cs_stage(x))
-         break;
-      LLVMValueRef base = cs_ssbo_base(x, instr, 0, NULL, NULL);
       if (base) {
          LLVMValueRef r = LLVMBuildZExt(
             x->bld, base, LLVMInt64TypeInContext(x->ctx), "");
@@ -6120,8 +6188,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * robust_limit at bit_size 8 is the identity.  A launch
        * that published no bound has no truthful size: decline. */
       LLVMValueRef bound = NULL;
-      if (x->stage == MESA_SHADER_FRAGMENT) {
-         (void)fs_ssbo_base(x, instr, 0, &bound, NULL);
+      if (x->stage == MESA_SHADER_FRAGMENT ||
+          x->stage == MESA_SHADER_VERTEX) {
+         (void)stage_ssbo_base(x, instr, 0, &bound, NULL);
       } else if (cs_stage(x)) {
          (void)cs_ssbo_base(x, instr, 0, &bound, NULL);
       }
@@ -6136,25 +6205,27 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_ssbo: {
-      if (x->stage == MESA_SHADER_FRAGMENT) {
-         /* M5 (E-M5-2): FS SSBO, same two address forms as CS;
-          * the index form reads FS param qwords 52 + binding. */
-         xlate_load_ssbo(x, instr, true);
+      if (x->stage == MESA_SHADER_FRAGMENT ||
+          x->stage == MESA_SHADER_VERTEX) {
+         /* FS (M5, E-M5-2) and VS (2026-12-20, B-VSMEM): the
+          * stage's own SSBO area, same two address forms as CS. */
+         xlate_load_ssbo(x, instr);
          break;
       }
       if (!cs_stage(x))
          break;
-      xlate_load_ssbo(x, instr, false);
+      xlate_load_ssbo(x, instr);
       break;
    }
    case nir_intrinsic_store_ssbo: {
-      if (x->stage == MESA_SHADER_FRAGMENT) {
-         xlate_store_ssbo(x, instr, true);
+      if (x->stage == MESA_SHADER_FRAGMENT ||
+          x->stage == MESA_SHADER_VERTEX) {
+         xlate_store_ssbo(x, instr);
          break;
       }
       if (!cs_stage(x))
          break;
-      xlate_store_ssbo(x, instr, false);
+      xlate_store_ssbo(x, instr);
       break;
    }
    case nir_intrinsic_load_shared: {
@@ -6338,18 +6409,16 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap: {
       if (x->stage != MESA_SHADER_COMPUTE &&
-          x->stage != MESA_SHADER_FRAGMENT)
+          x->stage != MESA_SHADER_FRAGMENT &&
+          x->stage != MESA_SHADER_VERTEX)
          break;
       const bool is_swap =
          instr->intrinsic == nir_intrinsic_ssbo_atomic_swap;
       const bool robust =
          !(nir_intrinsic_access(instr) & ACCESS_IN_BOUNDS);
       LLVMValueRef bound = NULL;
-      LLVMValueRef base = x->stage == MESA_SHADER_FRAGMENT
-                             ? fs_ssbo_base(x, instr, 0,
-                                            robust ? &bound : NULL, NULL)
-                             : cs_ssbo_base(x, instr, 0,
-                                            robust ? &bound : NULL, NULL);
+      LLVMValueRef base = stage_ssbo_base(x, instr, 0,
+                                          robust ? &bound : NULL, NULL);
       LLVMValueRef off = cs_offset(x, &instr->src[1]);
       const bool is_float =
          atomic_op_is_float(nir_intrinsic_atomic_op(instr));

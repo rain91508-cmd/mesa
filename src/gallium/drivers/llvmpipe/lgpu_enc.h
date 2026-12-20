@@ -198,6 +198,24 @@
 #define LGPU_PARAM_CS_SAMP_TABLE_BYTES_W 51u
 #define LGPU_PARAM_CS_FIRST_HANDLE_W 52u
 
+/* VS param-block buffer area qwords (section 9 amendment,
+ * 2026-12-20: the CS-identical areas under VS constants;
+ * isa/lgpu_isa.py). */
+#define LGPU_PARAM_VS_SSBO_BASE_W 0u
+#define LGPU_PARAM_VS_CONST_BASE_W 32u
+#define LGPU_PARAM_VS_WORDS 132u
+#define LGPU_PARAM_VS_CONST_SIZE_W 84u
+#define LGPU_PARAM_VS_SSBO_SIZE_W 100u
+
+/* VS param-block handle area qwords (section 9 amendment,
+ * 2026-12-20: the CS-identical area appended after the VS
+ * buffer area; isa/lgpu_isa.py). */
+#define LGPU_PARAM_VS_IMG_TABLE_BASE_W 48u
+#define LGPU_PARAM_VS_IMG_TABLE_BYTES_W 49u
+#define LGPU_PARAM_VS_SAMP_TABLE_BASE_W 50u
+#define LGPU_PARAM_VS_SAMP_TABLE_BYTES_W 51u
+#define LGPU_PARAM_VS_FIRST_HANDLE_W 52u
+
 /* Xlgpu CSR addresses used by the Mesa shims (spec section 4). */
 #define LGPU_CSR_LANEID 0x8C0u
 #define LGPU_CSR_TID_X 0x8C1u
