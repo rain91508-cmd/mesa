@@ -4004,9 +4004,11 @@ generate_variant(struct llvmpipe_context *lp,
    if (lp_lgpu_sim_enabled() &&
        lp_lgpu_fs_variant_supported(&variant->key) &&
        lp_lgpu_nir_has_ray_queries(shader->base.ir.nir)) {
+      lp_lgpu_translate_set_fs_multisample(variant->key.multisample);
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(shader->base.ir.nir,
                                MESA_SHADER_FRAGMENT);
+      lp_lgpu_translate_set_fs_multisample(false);
       if (prog) {
          prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
          variant->lgpu_prog = prog;
@@ -4100,9 +4102,11 @@ generate_variant(struct llvmpipe_context *lp,
        * too -- the shim executes them in the native min_samples
        * == 1 form (single execution under the recombined mask,
        * stores replicated to every covered sample plane). */
+      lp_lgpu_translate_set_fs_multisample(variant->key.multisample);
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(shader->base.ir.nir,
                                MESA_SHADER_FRAGMENT);
+      lp_lgpu_translate_set_fs_multisample(false);
       if (prog) {
          prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
          variant->lgpu_prog = prog;

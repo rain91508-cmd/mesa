@@ -227,6 +227,12 @@ bool lp_lgpu_debug_enabled(void);
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage);
 
+/* Publish the FS variant key's multisample fact for the
+ * translation that follows on this thread (lp_state_fs.c install
+ * sites, which own the key); reset to false after the call.  Read
+ * by the B-DERIV multisample gate in the translator. */
+void lp_lgpu_translate_set_fs_multisample(bool multisample);
+
 /* LGPU-ACCT accounting (see lp_lgpu_nir.c): the shims emit
  * kind=publish through this when a translated program cannot be
  * published for a launch and the launch falls back to native. */

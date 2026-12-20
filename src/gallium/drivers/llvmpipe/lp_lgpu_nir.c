@@ -45,6 +45,21 @@ void LLVMInitializeRISCVTargetMC(void);
 void LLVMInitializeRISCVAsmPrinter(void);
 void LLVMInitializeRISCVAsmParser(void);
 
+/* The FS variant key's multisample fact for the translation in
+ * flight on this thread, published by the lp_state_fs.c install
+ * sites (which own the key) around lp_lgpu_translate_nir() through
+ * lp_lgpu_translate_set_fs_multisample().  The translator proper is
+ * key-agnostic; this one fact is the input to the B-DERIV gate in
+ * xlate_deriv (a derivative of a texture sample under a multisample
+ * launch is outside the subset -- see the xlate-derivtxd record). */
+static _Thread_local bool lp_lgpu_fs_multisample_hint;
+
+void
+lp_lgpu_translate_set_fs_multisample(bool multisample)
+{
+   lp_lgpu_fs_multisample_hint = multisample;
+}
+
 bool
 lp_lgpu_debug_enabled(void)
 {
@@ -137,6 +152,9 @@ struct lgpu_def {
    unsigned bit_size;
    bool is_float;
    bool valid;
+   /* The value derives from a texture instruction's result
+    * (compute_tex_derived): the B-DERIV multisample gate reads it. */
+   bool tex_derived;
 };
 
 struct lgpu_xlate {
@@ -2055,6 +2073,288 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
 }
 
 
+
+/* Explicit-gradient sampling (B-TXD, 2026-12-19). The helpers
+ * below compute, per lane, the lod the native backend's derivs
+ * path hands its lod selector, so the tex service's explicit-lod
+ * form reproduces the native result: the service's selector
+ * applies the same tail to an explicit lod (sampler lod bias,
+ * apply_max_lod, apply_min_lod, view min lod, then the shader
+ * min-lod operand, then lod_positive and the ifloor/iround
+ * split). The math transcribes lp_build_rho and
+ * lp_build_lod_selector's general path under the default
+ * gallivm_perf (no_rho_approx set, brilinear off):
+ *   dims == 1: rho = w * max(|ddx|, |ddy|); rho2 = rho * rho
+ *   dims >= 2: rho2 = max(sum_i (dim_i*ddx_i)^2,
+ *                         sum_i (dim_i*ddy_i)^2)
+ *   rho inf/NaN -> 0 (lp_build_rho's exponent-field fixup)
+ *   lod = 0.5 * fast_log2(rho2) (lp_build_fast_log2: exponent
+ *         extraction biased by -128, mantissa rebiased to [1,2))
+ * floatdim is the view's level-0 size (int_size minified by
+ * first_level), read through dquery.size at lod 0 -- the same
+ * values a txs at lod 0 returns. max() uses the SSE MAXPS form
+ * select(ogt(a,b), a, b) that lp_build_max emits on this host.
+ * The lod is per lane from the lane's own gradient operands: the
+ * native SOA path forms per-element rho/lod for explicit
+ * gradients, and its AoS sub-path packs element 0 exactly as the
+ * service's explicit-lod AoS path does.
+ * One native sub-path is NOT reproduced: with mip NEAREST and no
+ * lod adjustments at all, the native selector shortcuts to
+ * ilog2_sqrt(rho) (an exact integer iround) instead of the float
+ * lod; 0.5*fast_log2(rho2) can straddle a .5 boundary the exact
+ * form does not (fast_log2 undershoots log2 by up to 0.087).
+ * The mip filter is sampler state, invisible at translate time,
+ * so the shape cannot be refused at the gate either; mip NONE
+ * stays exact (fast_log2(rho2) > 0 iff rho > 1, so lod_positive
+ * agrees). */
+static LLVMValueRef
+txd_fabs(struct lgpu_xlate *x, LLVMValueRef v)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, v, i32, "");
+   bits = LLVMBuildAnd(x->bld, bits,
+                       LLVMConstInt(i32, 0x7fffffffu, false), "");
+   return LLVMBuildBitCast(x->bld, bits, f32_type(x), "");
+}
+
+static LLVMValueRef
+txd_fmax(struct lgpu_xlate *x, LLVMValueRef a, LLVMValueRef b)
+{
+   LLVMValueRef cond = LLVMBuildFCmp(x->bld, LLVMRealOGT, a, b, "");
+   return LLVMBuildSelect(x->bld, cond, a, b, "");
+}
+
+/* select3(sel0, sel1, v0, v1, v2) = sel1 ? v2 : (sel0 ? v0 : v1),
+ * lp_build_select3; type-generic (float and int bit forms). */
+static LLVMValueRef
+txd_sel3(struct lgpu_xlate *x, LLVMValueRef sel0, LLVMValueRef sel1,
+         LLVMValueRef v0, LLVMValueRef v1, LLVMValueRef v2)
+{
+   LLVMValueRef tmp = LLVMBuildSelect(x->bld, sel0, v0, v1, "");
+   return LLVMBuildSelect(x->bld, sel1, v2, tmp, "");
+}
+
+static LLVMValueRef
+txd_xor_sign(struct lgpu_xlate *x, LLVMValueRef bits)
+{
+   return LLVMBuildXor(x->bld, bits,
+                       LLVMConstInt(int_type(x, 32), 0x80000000u,
+                                    false), "");
+}
+
+/* lp_build_cube_lookup's derivative branch, transcribed: given
+ * the direction coords (s, t, r) and their gradients, produce the
+ * per-face 2D gradients. The major axis is the largest magnitude
+ * component (z wins ties over y over x, per the compares below);
+ * the minor axes are mirrored by the major axis' sign bit, and
+ * the quotient rule corrects for the major-axis division:
+ *   d.s = 0.5 * (d.sc - sc * d.ma / ma) / ma, likewise d.t.
+ * The transform is outcome-equivalent in the configurations
+ * where the native path skips it (need_derivs false): with mip
+ * NONE and equal min/mag filters the lod never steers filtering,
+ * and with min == max lod the selector overrides the lod. */
+static void
+txd_cube_derivs(struct lgpu_xlate *x, LLVMValueRef s, LLVMValueRef t,
+                LLVMValueRef r, LLVMValueRef ddx[3], LLVMValueRef ddy[3],
+                LLVMValueRef out_ddx[2], LLVMValueRef out_ddy[2])
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef f32 = f32_type(x);
+   LLVMValueRef signmask = LLVMConstInt(i32, 0x80000000u, false);
+   LLVMValueRef as = txd_fabs(x, s), at = txd_fabs(x, t),
+                ar = txd_fabs(x, r);
+   LLVMValueRef as_ge_at = LLVMBuildFCmp(x->bld, LLVMRealOGT, as, at, "");
+   LLVMValueRef maxasat = txd_fmax(x, as, at);
+   LLVMValueRef ar_ge = LLVMBuildFCmp(x->bld, LLVMRealOGE, ar, maxasat, "");
+
+   LLVMValueRef ma = txd_sel3(x, as_ge_at, ar_ge, s, t, r);
+   LLVMValueRef mai = LLVMBuildBitCast(x->bld, ma, i32, "");
+   LLVMValueRef signmabit = LLVMBuildAnd(x->bld, mai, signmask, "");
+   LLVMValueRef ima = LLVMBuildFDiv(x->bld, LLVMConstReal(f32, 1.0), ma, "");
+   LLVMValueRef imahalf = LLVMBuildFMul(x->bld, LLVMConstReal(f32, 0.5),
+                                        ima, "");
+   LLVMValueRef madx = txd_sel3(x, as_ge_at, ar_ge, ddx[0], ddx[1], ddx[2]);
+   LLVMValueRef mady = txd_sel3(x, as_ge_at, ar_ge, ddy[0], ddy[1], ddy[2]);
+
+   LLVMValueRef si = LLVMBuildBitCast(x->bld, s, i32, "");
+   LLVMValueRef ti = LLVMBuildBitCast(x->bld, t, i32, "");
+   LLVMValueRef ri = LLVMBuildBitCast(x->bld, r, i32, "");
+   LLVMValueRef dxi[3], dyi[3];
+   for (unsigned i = 0; i < 3; i++) {
+      dxi[i] = LLVMBuildBitCast(x->bld, ddx[i], i32, "");
+      dyi[i] = LLVMBuildBitCast(x->bld, ddy[i], i32, "");
+   }
+   /* Mirrored minor axes (sign-bit form): for the x face
+    * (s,t) = (-signma*r, -t); y face (s, signma*r); z face
+    * (signma*s, -t); the same forms apply to the gradients. */
+   LLVMValueRef tnegi = txd_xor_sign(x, ti), rnegi = txd_xor_sign(x, ri);
+   LLVMValueRef snew[3], tnew[3], sdxnew[3], tdxnew[3], sdynew[3], tdynew[3];
+   snew[0] = LLVMBuildXor(x->bld, signmabit, rnegi, "");
+   tnew[0] = tnegi;
+   sdxnew[0] = LLVMBuildXor(x->bld, signmabit, txd_xor_sign(x, dxi[2]), "");
+   tdxnew[0] = txd_xor_sign(x, dxi[1]);
+   sdynew[0] = LLVMBuildXor(x->bld, signmabit, txd_xor_sign(x, dyi[2]), "");
+   tdynew[0] = txd_xor_sign(x, dyi[1]);
+   snew[1] = si;
+   tnew[1] = LLVMBuildXor(x->bld, signmabit, ri, "");
+   sdxnew[1] = dxi[0];
+   tdxnew[1] = LLVMBuildXor(x->bld, signmabit, dxi[2], "");
+   sdynew[1] = dyi[0];
+   tdynew[1] = LLVMBuildXor(x->bld, signmabit, dyi[2], "");
+   snew[2] = LLVMBuildXor(x->bld, signmabit, si, "");
+   tnew[2] = tnegi;
+   sdxnew[2] = LLVMBuildXor(x->bld, signmabit, dxi[0], "");
+   tdxnew[2] = txd_xor_sign(x, dxi[1]);
+   sdynew[2] = LLVMBuildXor(x->bld, signmabit, dyi[0], "");
+   tdynew[2] = txd_xor_sign(x, dyi[1]);
+
+   LLVMValueRef face_s = txd_sel3(x, as_ge_at, ar_ge,
+                                  snew[0], snew[1], snew[2]);
+   LLVMValueRef face_t = txd_sel3(x, as_ge_at, ar_ge,
+                                  tnew[0], tnew[1], tnew[2]);
+   LLVMValueRef face_sdx = txd_sel3(x, as_ge_at, ar_ge,
+                                    sdxnew[0], sdxnew[1], sdxnew[2]);
+   LLVMValueRef face_tdx = txd_sel3(x, as_ge_at, ar_ge,
+                                    tdxnew[0], tdxnew[1], tdxnew[2]);
+   LLVMValueRef face_sdy = txd_sel3(x, as_ge_at, ar_ge,
+                                    sdynew[0], sdynew[1], sdynew[2]);
+   LLVMValueRef face_tdy = txd_sel3(x, as_ge_at, ar_ge,
+                                    tdynew[0], tdynew[1], tdynew[2]);
+   face_s = LLVMBuildBitCast(x->bld, face_s, f32, "");
+   face_t = LLVMBuildBitCast(x->bld, face_t, f32, "");
+   face_sdx = LLVMBuildBitCast(x->bld, face_sdx, f32, "");
+   face_tdx = LLVMBuildBitCast(x->bld, face_tdx, f32, "");
+   face_sdy = LLVMBuildBitCast(x->bld, face_sdy, f32, "");
+   face_tdy = LLVMBuildBitCast(x->bld, face_tdy, f32, "");
+
+   LLVMValueRef madxdivma = LLVMBuildFMul(x->bld, madx, ima, "");
+   LLVMValueRef tmp = LLVMBuildFMul(x->bld, madxdivma, face_s, "");
+   tmp = LLVMBuildFSub(x->bld, face_sdx, tmp, "");
+   out_ddx[0] = LLVMBuildFMul(x->bld, tmp, imahalf, "");
+   tmp = LLVMBuildFMul(x->bld, madxdivma, face_t, "");
+   tmp = LLVMBuildFSub(x->bld, face_tdx, tmp, "");
+   out_ddx[1] = LLVMBuildFMul(x->bld, tmp, imahalf, "");
+   LLVMValueRef madydivma = LLVMBuildFMul(x->bld, mady, ima, "");
+   tmp = LLVMBuildFMul(x->bld, madydivma, face_s, "");
+   tmp = LLVMBuildFSub(x->bld, face_sdy, tmp, "");
+   out_ddy[0] = LLVMBuildFMul(x->bld, tmp, imahalf, "");
+   tmp = LLVMBuildFMul(x->bld, madydivma, face_t, "");
+   tmp = LLVMBuildFSub(x->bld, face_tdy, tmp, "");
+   out_ddy[1] = LLVMBuildFMul(x->bld, tmp, imahalf, "");
+}
+
+/* The explicit-gradient lod for a txd op, or NULL (with the fail
+ * recorded) when a shape is outside the subset. slots[] carries
+ * the staged coord bit patterns (sampled form), used for the
+ * cube transform's coords. */
+static LLVMValueRef
+emit_txd_lod(struct lgpu_xlate *x, nir_tex_instr *t,
+             LLVMValueRef img_handle, int img_slot,
+             nir_src *ddx_src, nir_src *ddy_src, LLVMValueRef *slots)
+{
+   if (x->tex_slots[img_slot].is_dynamic) {
+      /* The dynamic run publishes one entry per element, with no
+       * per-level entries for a level walk (gates item 4 scope),
+       * so the level-0 size the footprint needs cannot be
+       * queried. */
+      xlate_fail(x, "txd size on a dynamically-indexed handle "
+                    "outside subset");
+      return NULL;
+   }
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef f32 = f32_type(x);
+   LLVMValueRef packed = emit_dquery(x, LGPU_DQUERY_F3_SIZE,
+                                     LLVMConstInt(i32, 0, false),
+                                     img_handle);
+   LLVMValueRef fd[3];
+   for (unsigned i = 0; i < 3; i++)
+      fd[i] = LLVMBuildSIToFP(x->bld, tex_size_comp(x, packed, i),
+                              f32, "");
+   unsigned dims;
+   switch (t->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D: dims = 1; break;
+   case GLSL_SAMPLER_DIM_3D: dims = 3; break;
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_CUBE: dims = 2; break;
+   default:
+      xlate_fail(x, "txd dim outside subset");
+      return NULL;
+   }
+   /* The gradient component count (lp_bld_nir_soa): the coord
+    * components minus the array layer. */
+   const unsigned nderiv = t->coord_components - (t->is_array ? 1 : 0);
+   if (nderiv > 3 || (t->sampler_dim != GLSL_SAMPLER_DIM_CUBE &&
+                      nderiv != dims)) {
+      xlate_fail(x, "txd gradient components outside subset");
+      return NULL;
+   }
+   LLVMValueRef ddx[3] = { NULL, NULL, NULL };
+   LLVMValueRef ddy[3] = { NULL, NULL, NULL };
+   for (unsigned i = 0; i < nderiv; i++) {
+      ddx[i] = def_comp_as(x, ddx_src->ssa, i, true);
+      ddy[i] = def_comp_as(x, ddy_src->ssa, i, true);
+      if (!ddx[i] || !ddy[i]) {
+         xlate_fail(x, "txd gradient source missing");
+         return NULL;
+      }
+   }
+   if (t->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
+      if (nderiv != 3) {
+         xlate_fail(x, "txd cube gradient components outside subset");
+         return NULL;
+      }
+      LLVMValueRef coord[3];
+      for (unsigned i = 0; i < 3; i++)
+         coord[i] = LLVMBuildBitCast(x->bld, slots[i], f32, "");
+      LLVMValueRef cdx[2], cdy[2];
+      txd_cube_derivs(x, coord[0], coord[1], coord[2], ddx, ddy,
+                      cdx, cdy);
+      ddx[0] = cdx[0]; ddx[1] = cdx[1];
+      ddy[0] = cdy[0]; ddy[1] = cdy[1];
+   }
+   LLVMValueRef rho;
+   if (dims == 1) {
+      LLVMValueRef m = txd_fmax(x, txd_fabs(x, ddx[0]),
+                                txd_fabs(x, ddy[0]));
+      rho = LLVMBuildFMul(x->bld, fd[0], m, "");
+   } else {
+      LLVMValueRef rx = NULL, ry = NULL;
+      for (unsigned i = 0; i < dims; i++) {
+         LLVMValueRef tx = LLVMBuildFMul(x->bld, fd[i], ddx[i], "");
+         tx = LLVMBuildFMul(x->bld, tx, tx, "");
+         LLVMValueRef ty = LLVMBuildFMul(x->bld, fd[i], ddy[i], "");
+         ty = LLVMBuildFMul(x->bld, ty, ty, "");
+         rx = rx ? LLVMBuildFAdd(x->bld, rx, tx, "") : tx;
+         ry = ry ? LLVMBuildFAdd(x->bld, ry, ty, "") : ty;
+      }
+      rho = txd_fmax(x, rx, ry);
+   }
+   /* inf/NaN -> 0 (lp_build_is_inf_or_nan on the exponent field). */
+   LLVMValueRef rbits = LLVMBuildBitCast(x->bld, rho, i32, "");
+   LLVMValueRef expf = LLVMBuildAnd(x->bld, rbits,
+                                    LLVMConstInt(i32, 0x7f800000u,
+                                                 false), "");
+   LLVMValueRef bad = LLVMBuildICmp(x->bld, LLVMIntEQ, expf,
+                                    LLVMConstInt(i32, 0x7f800000u,
+                                                 false), "");
+   rho = LLVMBuildSelect(x->bld, bad, LLVMConstReal(f32, 0.0), rho, "");
+   LLVMValueRef rho2 = dims == 1
+      ? LLVMBuildFMul(x->bld, rho, rho, "") : rho;
+   /* fast_log2(rho2) = (expfield - 128) + mantissa rebiased. */
+   LLVMValueRef bits = LLVMBuildBitCast(x->bld, rho2, i32, "");
+   LLVMValueRef e = LLVMBuildLShr(x->bld, bits,
+                                  LLVMConstInt(i32, 23, false), "");
+   e = LLVMBuildAnd(x->bld, e, LLVMConstInt(i32, 0xff, false), "");
+   e = LLVMBuildSub(x->bld, e, LLVMConstInt(i32, 128, false), "");
+   LLVMValueRef ipart = LLVMBuildSIToFP(x->bld, e, f32, "");
+   LLVMValueRef mb = LLVMBuildAnd(x->bld, bits,
+                                  LLVMConstInt(i32, 0x7fffffu, false), "");
+   mb = LLVMBuildOr(x->bld, mb, LLVMConstInt(i32, 0x3f800000u, false), "");
+   LLVMValueRef fpart = LLVMBuildBitCast(x->bld, mb, f32, "");
+   LLVMValueRef fl = LLVMBuildFAdd(x->bld, ipart, fpart, "");
+   return LLVMBuildFMul(x->bld, fl, LLVMConstReal(f32, 0.5), "");
+}
+
 static void
 xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
 {
@@ -2072,6 +2372,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    switch (t->op) {
    case nir_texop_tex: funct3 = LGPU_TEX_F3_SAMPLE; break;
    case nir_texop_txl: funct3 = LGPU_TEX_F3_SAMPLE_LOD; break;
+   case nir_texop_txd: funct3 = LGPU_TEX_F3_SAMPLE_LOD; break;
    case nir_texop_txb: funct3 = LGPU_TEX_F3_SAMPLE_BIAS; break;
    case nir_texop_tg4:
       funct3 = LGPU_TEX_F3_GATHER;
@@ -2083,6 +2384,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex op outside S3 subset");
       return;
    }
+   const bool is_txd = t->op == nir_texop_txd;
    /* Sparse forms emit in the stex group (pinned 2026-12-07):
     * the funct3/aux selection above is the tex-mirrored one, and
     * the residency code comes back at f[base+4] as the def's
@@ -2112,7 +2414,8 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    }
    const unsigned ntexel = t->def.num_components - (sparse ? 1 : 0);
    nir_src *coord_src = NULL, *lod_src = NULL, *off_src = NULL,
-           *ms_src = NULL, *cmp_src = NULL, *minlod_src = NULL;
+           *ms_src = NULL, *cmp_src = NULL, *minlod_src = NULL,
+           *ddx_src = NULL, *ddy_src = NULL;
    nir_def *img_def = NULL, *samp_def = NULL;
    for (unsigned i = 0; i < t->num_srcs; i++) {
       switch (t->src[i].src_type) {
@@ -2124,6 +2427,12 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
          break;
       case nir_tex_src_ms_index:
          ms_src = &t->src[i].src;
+         break;
+      case nir_tex_src_ddx:
+         ddx_src = &t->src[i].src;
+         break;
+      case nir_tex_src_ddy:
+         ddy_src = &t->src[i].src;
          break;
       case nir_tex_src_comparator:
          cmp_src = &t->src[i].src;
@@ -2174,6 +2483,10 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       xlate_fail(x, "tex coord outside S3 subset");
       return;
    }
+   if (is_txd && (!ddx_src || !ddy_src)) {
+      xlate_fail(x, "txd gradient src missing");
+      return;
+   }
    if (t->is_shadow && !cmp_src) {
       /* Old-style shadow (the comparator packed into the coord's
        * last component) is not produced by the SPIR-V/GLSL
@@ -2200,6 +2513,7 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    for (unsigned c = 0; c < 16; c++)
       slots[c] = zero;
    unsigned pos = 0;
+   int lod_slot = -1;
    for (unsigned c = 0; c < t->coord_components; c++) {
       LLVMValueRef v = def_comp_as(x, coord_src->ssa, c, !is_fetch);
       if (!v) {
@@ -2228,18 +2542,27 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
       }
       slots[pos++] = v;
    } else if (lod_operand) {
-      if (!lod_src) {
-         xlate_fail(x, "tex lod/bias src missing");
-         return;
+      if (is_txd) {
+         /* The lod is computed from the gradient operands once
+          * the image handle is resolved (emit_txd_lod needs it
+          * for the level-0 size query); stage a placeholder here
+          * and overwrite the slot below. */
+         lod_slot = (int)pos;
+         slots[pos++] = zero;
+      } else {
+         if (!lod_src) {
+            xlate_fail(x, "tex lod/bias src missing");
+            return;
+         }
+         LLVMValueRef v = def_comp_as(x, lod_src->ssa, 0, !is_fetch);
+         if (!v) {
+            xlate_fail(x, "tex lod source missing");
+            return;
+         }
+         slots[pos++] = is_fetch ? v
+                                 : LLVMBuildBitCast(x->bld, v,
+                                                    int_type(x, 32), "");
       }
-      LLVMValueRef v = def_comp_as(x, lod_src->ssa, 0, !is_fetch);
-      if (!v) {
-         xlate_fail(x, "tex lod source missing");
-         return;
-      }
-      slots[pos++] = is_fetch ? v
-                              : LLVMBuildBitCast(x->bld, v,
-                                                 int_type(x, 32), "");
    }
    if (cmp_src) {
       LLVMValueRef cv = def_comp_as(x, cmp_src->ssa, 0, true);
@@ -2306,6 +2629,14 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    if (shtgt)
       x->tex_slots[img_slot].shader_target = shtgt;
    LLVMValueRef img_handle = tex_handle_value(x, img_slot, img_def);
+   if (is_txd) {
+      LLVMValueRef lod = emit_txd_lod(x, t, img_handle, img_slot,
+                                      ddx_src, ddy_src, slots);
+      if (!lod)
+         return;
+      slots[lod_slot] = LLVMBuildBitCast(x->bld, lod,
+                                         int_type(x, 32), "");
+   }
    LLVMValueRef samp_handle;
    if (samp_def) {
       if (samp_def->index >= LGPU_MAX_DEFS ||
@@ -5300,6 +5631,76 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    def_set(x, &instr->def, &r, 1, false);
 }
 
+
+/* Fragment derivatives (B-DERIV, 2026-12-19): the six NIR
+ * derivative intrinsics. The native backend maps all three
+ * x-forms to lp_build_ddx and all three y-forms to lp_build_ddy
+ * (lp_bld_nir_soa.c, lp_bld_quad.c): a_right - a_left over the 2x2
+ * quad, resp. a_bottom - a_top, with the quad in TL,TR,BL,BR
+ * order. The FS launch maps lanes to the 4x4 stamp so that quads
+ * are lanes {4k,4k+1,4k+2,4k+3} in exactly that order (measured
+ * in lp_lgpu_fs.c: dx = (i&1) + ((i&4)>>1), dy = ((i&2)>>1) +
+ * ((i&8)>>2); lane^1 is +x within the quad, lane^2 is +y), hence
+ * two broadcast shuffles per component: the pair's left/top lane
+ * is lane & ~1 (resp. lane & ~2), the right/bottom lane is
+ * lane | 1 (resp. lane | 2). Helper lanes are born dead but
+ * execute data flow with their true coordinates (the
+ * interpreter's deferred-kill model), and shfl.idx snapshots
+ * every lane's source register, so the differences see the same
+ * helper values the native vector path computes with. f32 only:
+ * the population carries no other width. */
+static void
+xlate_deriv(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool is_y)
+{
+   /* B-DERIV multisample gate: under a multisample launch the
+    * shim's varying-evaluation point sits at the sample position,
+    * not the pixel centre, and for this population's 1:1 texture
+    * mapping that point straddles NEAREST texel boundaries; the
+    * tex service's two quads then resolve the boundary
+    * inconsistently and the sampled operand itself carries
+    * +-1-texel noise, which the derivative amplifies into a
+    * divergence (measured in the xlate-derivtxd record: the
+    * operand values are wrong before any shuffle runs, in the
+    * multisample launch only).  A derivative of an interpolated
+    * input carries no such operand and translates.  Refuse the
+    * shape exactly here; the variant falls back to the native
+    * JIT, as it did before B-DERIV. */
+   if (x->stage == MESA_SHADER_FRAGMENT &&
+       lp_lgpu_fs_multisample_hint &&
+       instr->src[0].ssa->index < LGPU_MAX_DEFS &&
+       x->defs[instr->src[0].ssa->index].tex_derived) {
+      xlate_fail(x, "derivative of a texture sample under a "
+                    "multisample launch outside subset");
+      return;
+   }
+   if (instr->def.bit_size != 32 || instr->def.num_components > 4) {
+      xlate_fail(x, "deriv width outside subset");
+      return;
+   }
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef lane = LLVMBuildTrunc(
+      x->bld, emit_csrr(x, LGPU_CSR_LANEID), i32, "");
+   LLVMValueRef lo_lane = LLVMBuildAnd(
+      x->bld, lane, LLVMConstInt(i32, is_y ? ~2u : ~1u, false), "");
+   LLVMValueRef hi_lane = LLVMBuildOr(
+      x->bld, lane, LLVMConstInt(i32, is_y ? 2 : 1, false), "");
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < instr->def.num_components; c++) {
+      LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, c, true);
+      if (!v) {
+         xlate_fail(x, "deriv operand missing");
+         return;
+      }
+      LLVMValueRef bits = LLVMBuildBitCast(x->bld, v, i32, "");
+      LLVMValueRef lo = LLVMBuildBitCast(
+         x->bld, emit_shfl_idx(x, bits, lo_lane), f32_type(x), "");
+      LLVMValueRef hi = LLVMBuildBitCast(
+         x->bld, emit_shfl_idx(x, bits, hi_lane), f32_type(x), "");
+      comps[c] = LLVMBuildFSub(x->bld, hi, lo, "");
+   }
+   def_set(x, &instr->def, comps, instr->def.num_components, true);
+}
+
 static void
 xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
@@ -6221,6 +6622,16 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_bindless_image_levels:
    case nir_intrinsic_bindless_image_samples:
       xlate_bindless_image_size(x, instr);
+      break;
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddx_fine:
+      xlate_deriv(x, instr, false);
+      break;
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_ddy_fine:
+      xlate_deriv(x, instr, true);
       break;
    default:
       if (lp_lgpu_debug_enabled())
@@ -8409,6 +8820,55 @@ lgpu_inline_prepass_safe(nir_shader *nir)
    return true;
 }
 
+struct tex_taint_chk {
+   struct lgpu_xlate *x;
+   bool tainted;
+};
+
+static bool
+tex_taint_src_cb(nir_src *src, void *state)
+{
+   struct tex_taint_chk *chk = state;
+   nir_def *d = src->ssa;
+   if (d && d->index < LGPU_MAX_DEFS &&
+       chk->x->defs[d->index].tex_derived)
+      chk->tainted = true;
+   return true;
+}
+
+/* Mark every SSA def whose value derives from a texture
+ * instruction's result, through ALU moves/compositions and phis
+ * (a fixpoint: phi sources can be defined later in the walk).
+ * Consumed by the B-DERIV multisample gate in xlate_deriv. */
+static void
+compute_tex_derived(struct lgpu_xlate *x, nir_function_impl *impl)
+{
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *dest = nir_instr_def(instr);
+            if (!dest || dest->index >= LGPU_MAX_DEFS ||
+                x->defs[dest->index].tex_derived)
+               continue;
+            bool tainted = instr->type == nir_instr_type_tex;
+            if (!tainted &&
+                (instr->type == nir_instr_type_alu ||
+                 instr->type == nir_instr_type_phi)) {
+               struct tex_taint_chk chk = { x, false };
+               nir_foreach_src(instr, tex_taint_src_cb, &chk);
+               tainted = chk.tainted;
+            }
+            if (tainted) {
+               x->defs[dest->index].tex_derived = true;
+               changed = true;
+            }
+         }
+      }
+   }
+}
+
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 {
@@ -8546,6 +9006,7 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
    x->have_divergence = true;
 
    x->defs = calloc(LGPU_MAX_DEFS, sizeof(struct lgpu_def));
+   compute_tex_derived(x, impl);
    x->ctx = LLVMContextCreate();
    x->mod = LLVMModuleCreateWithNameInContext("lgpu_shader", x->ctx);
    LLVMSetTarget(x->mod, "riscv32-unknown-elf");
