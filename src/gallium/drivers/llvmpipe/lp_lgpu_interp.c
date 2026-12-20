@@ -1262,24 +1262,29 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (!(active & (1u << l)))
                continue;
             const uint32_t addr = w->x[l][rs1];
-            if (!mem_check(w, addr, size, LP_LGPU_FAULT_AMO))
-               FAULT();
             uint64_t old;
             if (killed & (1u << l)) {
                /* Emulated read side of a killed lane's AMO: the
-                * mem_check above validated the full access size,
-                * so these loads cannot miss. Atomics are outside
-                * ruling A: lane_dead=false. */
+                * access is suppressed, so the read takes the
+                * ruling-A miss rule (lane_dead=true) -- an
+                * out-of-range address (a helper invocation's
+                * undefined operand, where the native JIT issues
+                * nothing) reads as 0, the robust-atomic result,
+                * instead of faulting on an access that is never
+                * performed.  In range it reads the current value,
+                * exactly as before. */
                uint32_t lo;
-               if (!load_mem(w, addr, 4, false, false, &lo))
+               if (!load_mem(w, addr, 4, false, true, &lo))
                   FAULT();
                old = lo;
                if (size == 8) {
                   uint32_t hi;
-                  if (!load_mem(w, addr + 4, 4, false, false, &hi))
+                  if (!load_mem(w, addr + 4, 4, false, true, &hi))
                      FAULT();
                   old |= (uint64_t)hi << 32;
                }
+            } else if (!mem_check(w, addr, size, LP_LGPU_FAULT_AMO)) {
+               FAULT();
             } else if (cas) {
                const uint64_t newv = size == 8
                      ? (w->x[l][rs2] | ((uint64_t)w->x[l][rs2 + 1] << 32))
@@ -1619,6 +1624,17 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                 * see it, so it is served here. (Writing forms
                 * faulted above, as for every Xlgpu CSR.) */
                v = w->spr_base[l];
+            } else if (csr == LGPU_CSR_HELPER) {
+               /* Helper state is warp state for the same reason:
+                * the callback sees only the launch-time coverage
+                * (the born-dead mask), but a lane demoted or
+                * discarded earlier in this warp is a helper from
+                * that point on (xlate-smalls: the
+                * draw.shader_invocation.helper_invocation cases
+                * read IsHelperInvocation after a demote).  `dead`
+                * is exactly the born-dead mask plus every lane
+                * killed so far. */
+               v = (dead >> l) & 1;
             } else {
                if (!w->csr_read(w->csr_opaque, l, csr, &v))
                   FAULT();

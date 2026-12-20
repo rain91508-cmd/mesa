@@ -4005,10 +4005,19 @@ generate_variant(struct llvmpipe_context *lp,
        lp_lgpu_fs_variant_supported(&variant->key) &&
        lp_lgpu_nir_has_ray_queries(shader->base.ir.nir)) {
       lp_lgpu_translate_set_fs_multisample(variant->key.multisample);
+      lp_lgpu_translate_set_fs_min_samples(variant->key.min_samples);
+      float lgpu_sample_pos[LP_MAX_SAMPLES][2];
+      lp_lgpu_fs_resolve_sample_pos(&variant->key, lgpu_sample_pos);
+      lp_lgpu_translate_set_fs_sample_pos(
+         lgpu_sample_pos,
+         variant->key.multisample ? variant->key.coverage_samples
+                                  : 1);
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(shader->base.ir.nir,
                                MESA_SHADER_FRAGMENT);
       lp_lgpu_translate_set_fs_multisample(false);
+      lp_lgpu_translate_set_fs_min_samples(1);
+      lp_lgpu_translate_set_fs_sample_pos(NULL, 0);
       if (prog) {
          prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
          variant->lgpu_prog = prog;
@@ -4103,10 +4112,19 @@ generate_variant(struct llvmpipe_context *lp,
        * == 1 form (single execution under the recombined mask,
        * stores replicated to every covered sample plane). */
       lp_lgpu_translate_set_fs_multisample(variant->key.multisample);
+      lp_lgpu_translate_set_fs_min_samples(variant->key.min_samples);
+      float lgpu_sample_pos[LP_MAX_SAMPLES][2];
+      lp_lgpu_fs_resolve_sample_pos(&variant->key, lgpu_sample_pos);
+      lp_lgpu_translate_set_fs_sample_pos(
+         lgpu_sample_pos,
+         variant->key.multisample ? variant->key.coverage_samples
+                                  : 1);
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(shader->base.ir.nir,
                                MESA_SHADER_FRAGMENT);
       lp_lgpu_translate_set_fs_multisample(false);
+      lp_lgpu_translate_set_fs_min_samples(1);
+      lp_lgpu_translate_set_fs_sample_pos(NULL, 0);
       if (prog) {
          prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
          variant->lgpu_prog = prog;

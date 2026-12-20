@@ -38,6 +38,7 @@
 
 #include "pipe/p_state.h"
 #include "util/u_dual_blend.h"
+#include "util/os_time.h"
 #include "util/format/u_format.h"
 
 #include "lp_jit.h"
@@ -151,6 +152,41 @@ static unsigned lp_lgpu_zs_mode_for(
    const struct lp_fragment_shader_variant_key *key,
    const struct lp_lgpu_program *prog);
 
+/* Resolve a variant key's sample-position table exactly as
+ * generate_fragment builds the JIT's sample_pos_array (see the
+ * lp_lgpu_fs_sample_pos comment above).  Shared by prepare()
+ * (the launch state) and the lp_state_fs.c install sites, which
+ * publish the same table to the translator for load_sample_pos
+ * (xlate-smalls) -- one resolution, so the sim's launch state
+ * and the translated program cannot drift apart. */
+void
+lp_lgpu_fs_resolve_sample_pos(
+   const struct lp_fragment_shader_variant_key *key,
+   float pos[16][2])
+{
+   for (unsigned s = 0; s < LP_MAX_SAMPLES; s++) {
+      pos[s][0] = 0.5f;
+      pos[s][1] = 0.5f;
+   }
+   if (!key || !key->multisample)
+      return;
+   if (key->coverage_samples == 4 || key->coverage_samples == 8) {
+      const unsigned n = key->coverage_samples;
+      for (unsigned s = 0; s < n; s++) {
+         if (key->sample_locations_enabled) {
+            pos[s][0] = (key->sample_locations[s] & 0xF) * 0.0625f;
+            pos[s][1] = (key->sample_locations[s] >> 4) * 0.0625f;
+         } else if (n == 4) {
+            pos[s][0] = lp_sample_pos_4x[s][0];
+            pos[s][1] = lp_sample_pos_4x[s][1];
+         } else {
+            pos[s][0] = lp_sample_pos_8x[s][0];
+            pos[s][1] = lp_sample_pos_8x[s][1];
+         }
+      }
+   }
+}
+
 void
 lp_lgpu_fs_prepare(const void *prog,
                    const struct lp_fragment_shader_variant_key *key,
@@ -192,29 +228,7 @@ lp_lgpu_fs_prepare(const void *prog,
    lp_lgpu_fs_nr_samples = key ? key->coverage_samples : 1;
    lp_lgpu_fs_min_samples = key ? key->min_samples : 1;
    lp_lgpu_fs_multisample = key && key->multisample;
-   for (unsigned s = 0; s < LP_MAX_SAMPLES; s++) {
-      lp_lgpu_fs_sample_pos[s][0] = 0.5f;
-      lp_lgpu_fs_sample_pos[s][1] = 0.5f;
-   }
-   if (!key || !key->multisample)
-      return;
-   if (key->coverage_samples == 4 || key->coverage_samples == 8) {
-      const unsigned n = key->coverage_samples;
-      for (unsigned s = 0; s < n; s++) {
-         if (key->sample_locations_enabled) {
-            lp_lgpu_fs_sample_pos[s][0] =
-               (key->sample_locations[s] & 0xF) * 0.0625f;
-            lp_lgpu_fs_sample_pos[s][1] =
-               (key->sample_locations[s] >> 4) * 0.0625f;
-         } else if (n == 4) {
-            lp_lgpu_fs_sample_pos[s][0] = lp_sample_pos_4x[s][0];
-            lp_lgpu_fs_sample_pos[s][1] = lp_sample_pos_4x[s][1];
-         } else {
-            lp_lgpu_fs_sample_pos[s][0] = lp_sample_pos_8x[s][0];
-            lp_lgpu_fs_sample_pos[s][1] = lp_sample_pos_8x[s][1];
-         }
-      }
-   }
+   lp_lgpu_fs_resolve_sample_pos(key, lp_lgpu_fs_sample_pos);
 }
 
 
@@ -222,6 +236,7 @@ struct lp_lgpu_fs_csr {
    uint32_t pix_x[LP_LGPU_WARP_WIDTH];
    uint32_t pix_y[LP_LGPU_WARP_WIDTH];
    uint32_t helper[LP_LGPU_WARP_WIDTH];
+   uint32_t sample_mask_in[LP_LGPU_WARP_WIDTH];
    uint32_t facing;
    uint32_t view_index;
    uint32_t sample_id;
@@ -237,6 +252,9 @@ lp_lgpu_fs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_PIX_Y:     *value = c->pix_y[lane]; return true;
    case LGPU_CSR_PRIMID:    *value = 0; return true;
    case LGPU_CSR_SAMPLEID:  *value = c->sample_id; return true;
+   case LGPU_CSR_SAMPLEMASKIN: *value = c->sample_mask_in[lane]; return true;
+   case LGPU_CSR_CLOCK_LO:  *value = (uint32_t)os_time_get_nano(); return true;
+   case LGPU_CSR_CLOCK_HI:  *value = os_time_get_nano() >> 32; return true;
    case LGPU_CSR_FACING:    *value = c->facing; return true;
    case LGPU_CSR_HELPER:    *value = c->helper[lane]; return true;
    case LGPU_CSR_VIEWINDEX: *value = c->view_index; return true;
@@ -2907,7 +2925,21 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
 
    const unsigned nr_iterations = per_sample ? nr_samples : 1;
    float cent_dx[16] = { 0 }, cent_dy[16] = { 0 };
+   /* gl_SampleMaskIn per lane (xlate-smalls): the pixel's
+    * coverage bitmask over the pre-depth coverage (cov_mask) --
+    * or, for a layout(post_depth_coverage) variant, over the
+    * post-ZS group masks, which is the coverage that variant's
+    * SampleMaskIn is defined to read.  The centroid rule below
+    * always uses the pre-depth coverage.  A covered pixel reads
+    * 1 when not multisampled.  In the per-sample tier the value
+    * is cut to the iteration's own sample bit when the CSR is
+    * filled below: a per-sample invocation's SampleMaskIn holds
+    * only its own sample (the dEQP bit_count cases enforce
+    * popcount == 1 at minSampleShading 1.0). */
+   uint32_t smask_in[LP_LGPU_WARP_WIDTH] = { 0 };
    if (nr_samples > 1) {
+      const uint32_t *cov_src =
+         prog->fs_post_depth_coverage ? group_mask : cov_mask;
       const uint32_t all = (1u << nr_samples) - 1;
       const uint32_t smask = context->sample_mask & all;
       float none_dx = 0.5f, none_dy = 0.5f;
@@ -2921,6 +2953,11 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
          for (unsigned s = 0; s < nr_samples; s++)
             if (cov_mask[s] & (1u << i))
                covered |= 1u << s;
+         unsigned covered_in = 0;
+         for (unsigned s = 0; s < nr_samples; s++)
+            if (cov_src[s] & (1u << i))
+               covered_in |= 1u << s;
+         smask_in[i] = covered_in;
          if (covered == all) {
             cent_dx[i] = 0.5f;
             cent_dy[i] = 0.5f;
@@ -2933,6 +2970,9 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             cent_dy[i] = none_dy;
          }
       }
+   } else {
+      for (unsigned i = 0; i < 16; i++)
+         smask_in[i] = (stamp_mask & (1u << i)) ? 1 : 0;
    }
 
    for (unsigned iter = 0; iter < nr_iterations; iter++) {
@@ -2958,6 +2998,10 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
        * coverage mask. Lanes past the stamp width never execute. */
       for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++)
          csr.helper[i] = (i < 16 && !(iter_mask & (1u << i))) ? 1 : 0;
+      for (unsigned i = 0; i < LP_LGPU_WARP_WIDTH; i++)
+         csr.sample_mask_in[i] =
+            per_sample ? (smask_in[i] & (1u << iter_sample))
+                       : smask_in[i];
 
       struct lp_lgpu_fb_fetch_env fb_env;
       fb_env.ctx = &tex_ctx;

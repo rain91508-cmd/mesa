@@ -26,6 +26,7 @@
 #include "pipe/p_defines.h"
 #include "util/format/u_format.h"
 #include "nir/nir.h"
+#include "nir/nir_builder.h"
 #include "compiler/glsl_types.h"
 #include "compiler/shader_enums.h"
 #include "util/ralloc.h"
@@ -58,6 +59,51 @@ void
 lp_lgpu_translate_set_fs_multisample(bool multisample)
 {
    lp_lgpu_fs_multisample_hint = multisample;
+}
+
+/* The FS variant key's min_samples for the translation in flight
+ * (xlate-smalls), published through the same pattern: > 1 means
+ * the launch is per-sample (the sim's Tier-2 iterations), where
+ * the native JIT evaluates gl_FragCoord at the iteration's
+ * sample position rather than the pixel center -- see
+ * xlate_load_fragcoord. */
+static _Thread_local unsigned lp_lgpu_fs_min_samples_hint;
+
+void
+lp_lgpu_translate_set_fs_min_samples(unsigned min_samples)
+{
+   lp_lgpu_fs_min_samples_hint = min_samples;
+}
+
+/* The FS variant key's resolved sample-position table for the
+ * translation in flight on this thread (xlate-smalls): the same
+ * publication pattern as the multisample hint above.  The table
+ * is the variant's own resolution of the key's sample state --
+ * the standard 4x/8x tables, the key's programmable locations,
+ * or the pixel center -- exactly as the native JIT's
+ * sample_pos_array is built (generate_fragment) and as the FS
+ * shim resolves its launch state (lp_lgpu_fs_resolve_sample_pos).
+ * load_sample_pos lowers to a select chain over this table
+ * indexed by the SAMPLEID CSR: the value is launch-uniform given
+ * the variant, so no launch-state channel is needed.  Entries at
+ * or beyond nr_samples hold the pixel center. */
+static _Thread_local float lp_lgpu_fs_sample_pos_hint[16][2];
+static _Thread_local unsigned lp_lgpu_fs_sample_pos_nr;
+
+void
+lp_lgpu_translate_set_fs_sample_pos(const float (*pos)[2],
+                                    unsigned nr_samples)
+{
+   lp_lgpu_fs_sample_pos_nr = nr_samples < 16 ? nr_samples : 16;
+   for (unsigned s = 0; s < 16; s++) {
+      if (pos && s < nr_samples) {
+         lp_lgpu_fs_sample_pos_hint[s][0] = pos[s][0];
+         lp_lgpu_fs_sample_pos_hint[s][1] = pos[s][1];
+      } else {
+         lp_lgpu_fs_sample_pos_hint[s][0] = 0.5f;
+         lp_lgpu_fs_sample_pos_hint[s][1] = 0.5f;
+      }
+   }
 }
 
 bool
@@ -1503,8 +1549,13 @@ emit_ftrunc32(struct lgpu_xlate *x, LLVMValueRef a)
                                          LLVMConstInt(i32, 127, false), "");
    LLVMValueRef is_big = LLVMBuildICmp(x->bld, LLVMIntUGE, exp,
                                        LLVMConstInt(i32, 150, false), "");
-   LLVMValueRef r = LLVMBuildSelect(x->bld, is_small, sign, masked, "");
-   r = LLVMBuildSelect(x->bld, is_big, bits, r, "");
+   /* Selections are emit_blend_int bit blends, not LLVMBuildSelect:
+    * the backend lowers scalar selects to divergent branches, and a
+    * backend branch inside this construction splits the warp ahead
+    * of later cross-lane operations (the emit_blend_int comment;
+    * emit_ftrunc64 already blends). */
+   LLVMValueRef r = emit_blend_int(x, is_small, sign, masked);
+   r = emit_blend_int(x, is_big, bits, r);
    return LLVMBuildBitCast(x->bld, r, f32_type(x), "");
 }
 
@@ -1595,6 +1646,23 @@ emit_ffloor64(struct lgpu_xlate *x, LLVMValueRef a)
       x, gt, LLVMBuildBitCast(x->bld, adj, i64, ""),
       LLVMBuildBitCast(x->bld, t, i64, ""));
    return LLVMBuildBitCast(x->bld, r, f64_type(x), "");
+}
+
+/* nir ffloor at f32: trunc, minus 1 where trunc overshoots (a
+ * negative non-integer).  Factored verbatim from the ffloor case
+ * in xlate_alu so ffract shares the one construction. */
+static LLVMValueRef
+emit_ffloor32(struct lgpu_xlate *x, LLVMValueRef a)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef t = emit_ftrunc32(x, a);
+   LLVMValueRef gt = LLVMBuildFCmp(x->bld, LLVMRealOGT, t, a, "");
+   LLVMValueRef adj = LLVMBuildFSub(x->bld, t,
+                                    LLVMConstReal(f32_type(x), 1.0), "");
+   LLVMValueRef r = emit_blend_int(
+      x, gt, LLVMBuildBitCast(x->bld, adj, i32, ""),
+      LLVMBuildBitCast(x->bld, t, i32, ""));
+   return LLVMBuildBitCast(x->bld, r, f32_type(x), "");
 }
 
 /* nir fceil at f64: trunc, plus 1 where trunc undershoots. */
@@ -1786,6 +1854,29 @@ param_f32(struct lgpu_xlate *x, unsigned byte_off)
  * the six f32 at param byte offset LGPU_PARAM_FS_POS_W*4, filled
  * by the FS shim from the JIT a0/dadx/dady arrays (coefficient
  * indices 2 and 3). pxf/pyf are the fcvt'd pix.x/pix.y CSRs. */
+/* One component of the launch's sample position for the current
+ * SAMPLEID: a select chain over the published table (see
+ * lp_lgpu_translate_set_fs_sample_pos).  Shared by
+ * load_sample_pos and the per-sample form of load_frag_coord. */
+static LLVMValueRef
+emit_sample_pos_comp(struct lgpu_xlate *x, LLVMValueRef sid,
+                     unsigned c)
+{
+   LLVMValueRef v = LLVMConstReal(
+      f32_type(x), lp_lgpu_fs_sample_pos_hint[0][c]);
+   for (unsigned s = 1; s < lp_lgpu_fs_sample_pos_nr; s++) {
+      LLVMValueRef is_s = LLVMBuildICmp(
+         x->bld, LLVMIntEQ, sid,
+         LLVMConstInt(int_type(x, 32), s, false), "");
+      v = LLVMBuildSelect(
+         x->bld, is_s,
+         LLVMConstReal(f32_type(x),
+                       lp_lgpu_fs_sample_pos_hint[s][c]),
+         v, "");
+   }
+   return v;
+}
+
 static void
 xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
@@ -1797,11 +1888,27 @@ xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    LLVMValueRef pxf = LLVMBuildSIToFP(x->bld, px, f32_type(x), "");
    LLVMValueRef pyf = LLVMBuildSIToFP(x->bld, py, f32_type(x), "");
    const unsigned base = LGPU_PARAM_FS_POS_W * 4;
+   /* Per-sample launch (key min_samples > 1): the native JIT
+    * evaluates FragCoord at the iteration's sample position --
+    * the same published table load_sample_pos reads, indexed by
+    * the same SAMPLEID the shim sets per iteration.  At any
+    * other launch the evaluation point is the pixel center.
+    * (xlate-smalls: the pipeline min_sample_shading cases count
+    * distinct fract(FragCoord) colors per sample; a fixed center
+    * collapses them.) */
+   const bool per_sample = lp_lgpu_fs_min_samples_hint > 1;
+   LLVMValueRef off_x = NULL, off_y = NULL;
+   if (per_sample) {
+      LLVMValueRef sid = emit_csrr(x, LGPU_CSR_SAMPLEID);
+      off_x = emit_sample_pos_comp(x, sid, 0);
+      off_y = emit_sample_pos_comp(x, sid, 1);
+   } else {
+      off_x = LLVMConstReal(f32_type(x), 0.5);
+      off_y = LLVMConstReal(f32_type(x), 0.5);
+   }
    LLVMValueRef all[4];
-   all[0] = LLVMBuildFAdd(x->bld, pxf,
-                          LLVMConstReal(f32_type(x), 0.5), "");
-   all[1] = LLVMBuildFAdd(x->bld, pyf,
-                          LLVMConstReal(f32_type(x), 0.5), "");
+   all[0] = LLVMBuildFAdd(x->bld, pxf, off_x, "");
+   all[1] = LLVMBuildFAdd(x->bld, pyf, off_y, "");
    all[2] = emit_fma(x, param_f32(x, base + 4), pxf,
                        param_f32(x, base + 0));
    all[2] = emit_fma(x, param_f32(x, base + 8), pyf, all[2]);
@@ -3515,6 +3622,107 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    def_set(x, &instr->def, comps, ncomp, is_float);
 }
 
+/* interp_deref_at_centroid (xlate-smalls): interpolateAtCentroid()
+ * reaches the translator as an intrinsic -- nir_lower_io lowers it
+ * only under nir_lower_io_use_interpolated_input_intrinsics /
+ * lower_interpolate_at, neither of which this pipeline sets (the
+ * native path implements it in gallivm directly).  Resolve the
+ * deref chain to the same (base, io offset, component) triple
+ * nir_lower_io's get_io_offset computes under the vec4 type size
+ * used here (lgpu_type_size_vec4), then emit the per-component
+ * interp with the member slot's recorded mode overridden to
+ * CENTROID: the intrinsic evaluates at the centroid regardless of
+ * the declared qualifier, and AT_SAMPLE is cleared because the
+ * interpreter's mode decode gives it precedence over CENTROID.
+ * at_sample / at_offset are NOT handled here -- they are the
+ * parked B-INTERPIDX ISA item and keep the default refusal. */
+static void
+xlate_interp_deref_at_centroid(struct lgpu_xlate *x,
+                               nir_intrinsic_instr *instr)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT ||
+       instr->def.bit_size != 32) {
+      xlate_fail(x, "interp_deref_at_centroid outside FS subset");
+      return;
+   }
+   nir_deref_instr *deref = nir_src_as_deref(instr->src[0]);
+   nir_variable *var = deref ? nir_deref_instr_get_variable(deref)
+                             : NULL;
+   if (!var || var->data.mode != nir_var_shader_in) {
+      xlate_fail(x, "interp_deref_at_centroid of non-input deref");
+      return;
+   }
+   /* Collect the chain leaf-first, then walk it root-first. */
+   nir_deref_instr *chain[16];
+   unsigned nchain = 0;
+   for (nir_deref_instr *d = deref; d;
+        d = nir_deref_instr_parent(d)) {
+      if (nchain >= 16) {
+         xlate_fail(x, "interp_deref_at_centroid deref too deep");
+         return;
+      }
+      chain[nchain++] = d;
+   }
+   unsigned offset = 0; /* channel units, as in xlate_load_input */
+   for (int i = (int)nchain - 2; i >= 0; i--) {
+      nir_deref_instr *step = chain[i];
+      const struct glsl_type *parent_type = chain[i + 1]->type;
+      if (step->deref_type == nir_deref_type_array) {
+         if (!nir_src_is_const(step->arr.index)) {
+            xlate_fail(x, "interp_deref_at_centroid with "
+                          "non-constant index");
+            return;
+         }
+         offset += (unsigned)nir_src_as_uint(step->arr.index) *
+                   lgpu_type_size_vec4(
+                      glsl_get_array_element(parent_type), false);
+      } else if (step->deref_type == nir_deref_type_struct) {
+         for (unsigned f = 0; f < step->strct.index; f++)
+            offset += lgpu_type_size_vec4(
+               glsl_get_struct_field(parent_type, f), false);
+      } else {
+         xlate_fail(x, "interp_deref_at_centroid deref shape "
+                       "outside subset");
+         return;
+      }
+   }
+   const unsigned base = var->data.driver_location;
+   const unsigned comp0 = var->data.location_frac;
+   if (base >= LGPU_MAX_SLOTS || offset % 4 != 0) {
+      xlate_fail(x, "interp_deref_at_centroid slot out of subset");
+      return;
+   }
+   const unsigned member_slot = base + offset / 4;
+   const int mode0 = member_slot < LGPU_MAX_SLOTS
+                        ? x->in_interp_mode[member_slot] : -1;
+   if (mode0 < 0) {
+      xlate_fail(x, "interp_deref_at_centroid of unknown/non-float "
+                    "FS input");
+      return;
+   }
+   const bool is_float = x->in_is_float[member_slot];
+   if (!is_float && !(mode0 & LGPU_INTERP_MODE_FLAT)) {
+      xlate_fail(x, "interp_deref_at_centroid of unknown/non-float "
+                    "FS input");
+      return;
+   }
+   const unsigned mode =
+      ((unsigned)mode0 | LGPU_INTERP_MODE_CENTROID) &
+      ~LGPU_INTERP_MODE_AT_SAMPLE;
+   const unsigned ncomp = instr->def.num_components;
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < ncomp; i++) {
+      const unsigned attr = base * 4 + offset + comp0 + i;
+      LLVMValueRef bits = emit_interp(x, attr, mode);
+      comps[i] = is_float ? LLVMBuildBitCast(x->bld, bits,
+                                             f32_type(x), "")
+                          : bits;
+      if (attr + 1 > x->interp_channels)
+         x->interp_channels = attr + 1;
+   }
+   def_set(x, &instr->def, comps, ncomp, is_float);
+}
+
 static void
 xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
@@ -4617,12 +4825,12 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
    int slot;
    if (!image_op_common(x, instr, &slot))
       return;
-   if (instr->def.bit_size != 32 ||
-       instr->def.num_components > 4 + (sparse ? 1 : 0)) {
+   const unsigned ntexel = instr->def.num_components - (sparse ? 1 : 0);
+   if (!((instr->def.bit_size == 32 && ntexel <= 4) ||
+         (instr->def.bit_size == 64 && ntexel <= 4))) {
       xlate_fail(x, "image load dest outside subset");
       return;
    }
-   const unsigned ntexel = instr->def.num_components - (sparse ? 1 : 0);
    nir_def *coord_def = instr->src[1].ssa;
    const unsigned ncoord = nir_image_intrinsic_coord_components(instr);
    LLVMValueRef slots[16];
@@ -4677,10 +4885,47 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
       nir_alu_type_get_base_type(
          nir_intrinsic_instr_dest_type(instr)) == nir_type_float;
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
-   for (unsigned c = 0; c < ntexel; c++)
-      comps[c] = is_float ? LLVMBuildBitCast(x->bld, out_bits[c],
-                                             f32_type(x), "")
-                          : out_bits[c];
+   if (instr->def.bit_size == 64) {
+      /* B-IMG64: a 64-bit texel (the R64 formats) comes back in
+       * the destination bank as two 32-bit slots, low word first
+       * -- the fetch is the native gallivm fetch, which stages a
+       * 64-bit channel across the pair exactly as the native NIR
+       * builder reassembles it.  Pack the pair into the single
+       * 64-bit component the def model carries.
+       *
+       * NIR models every image load's result as a vec4, so an
+       * R64 load whose result is consumed whole (stored back
+       * verbatim, or the sparse form) arrives with ntexel == 4
+       * even though the format has one channel.  The native
+       * builder fetches through the view format's description
+       * (lp_build_fetch_rgba_soa on the R64 descriptor): channel
+       * 0 is the texel and the remaining channels are the
+       * descriptor's swizzle fill -- 0, 0, 1 -- as constants,
+       * not fetched data (visit_load_image's R64G64B64A64 type
+       * override does not change the access descriptor, which
+       * stays the view's).  Reproduce that fill here. */
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      LLVMValueRef v = LLVMBuildOr(
+         x->bld, LLVMBuildZExt(x->bld, out_bits[0], i64, ""),
+         LLVMBuildShl(x->bld,
+                      LLVMBuildZExt(x->bld, out_bits[1], i64, ""),
+                      LLVMConstInt(i64, 32, false), ""), "");
+      comps[0] = is_float ? LLVMBuildBitCast(x->bld, v,
+                                             f64_type(x), "")
+                          : v;
+      for (unsigned c = 1; c < ntexel; c++) {
+         LLVMValueRef fill = LLVMConstInt(i64, c == 3 ? 1 : 0,
+                                          false);
+         comps[c] = is_float ? LLVMBuildBitCast(x->bld, fill,
+                                                f64_type(x), "")
+                             : fill;
+      }
+   } else {
+      for (unsigned c = 0; c < ntexel; c++)
+         comps[c] = is_float ? LLVMBuildBitCast(x->bld, out_bits[c],
+                                                f32_type(x), "")
+                             : out_bits[c];
+   }
    if (sparse)
       comps[ntexel] = residency_bits;
    def_set(x, &instr->def, comps, instr->def.num_components, is_float);
@@ -5708,6 +5953,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_input:
       xlate_load_input(x, instr);
       break;
+   case nir_intrinsic_interp_deref_at_centroid:
+      xlate_interp_deref_at_centroid(x, instr);
+      break;
    case nir_intrinsic_store_output:
       xlate_store_output(x, instr);
       break;
@@ -5861,6 +6109,30 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             x->bld, base, LLVMInt64TypeInContext(x->ctx), "");
          def_set(x, &instr->def, &r, 1, false);
       }
+      break;
+   }
+   case nir_intrinsic_get_ssbo_size: {
+      /* B-SIZE: gallivm's visit_get_ssbo_size returns the
+       * ssbo_base_pointer size word itself -- the descriptor
+       * record's num_elements, or the param-block size word in
+       * the index form -- which is the bound the robust paths
+       * already consume.  SSBO bounds are raw bytes, so
+       * robust_limit at bit_size 8 is the identity.  A launch
+       * that published no bound has no truthful size: decline. */
+      LLVMValueRef bound = NULL;
+      if (x->stage == MESA_SHADER_FRAGMENT) {
+         (void)fs_ssbo_base(x, instr, 0, &bound, NULL);
+      } else if (cs_stage(x)) {
+         (void)cs_ssbo_base(x, instr, 0, &bound, NULL);
+      }
+      if (x->fail)
+         break;
+      if (!bound) {
+         xlate_fail(x, "get_ssbo_size: no bound published");
+         break;
+      }
+      LLVMValueRef r = robust_limit(x, bound, 8, true);
+      def_set(x, &instr->def, &r, 1, false);
       break;
    }
    case nir_intrinsic_load_ssbo: {
@@ -6271,6 +6543,50 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
+   case nir_intrinsic_load_sample_mask_in: {
+      /* gl_SampleMaskIn: the lane's pixel coverage bitmask,
+       * computed by the FS shim at launch from the same per-sample
+       * coverage the centroid offsets use and served through the
+       * SAMPLEMASKIN CSR (native: system_values.sample_mask_in --
+       * bit s set iff the rasterizer's coverage covers sample s
+       * of this pixel; 1 for a covered pixel when not
+       * multisampled). */
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_SAMPLEMASKIN);
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
+   case nir_intrinsic_load_sample_pos: {
+      /* gl_SamplePosition: the variant's resolved sample-position
+       * table (published by the install sites through
+       * lp_lgpu_translate_set_fs_sample_pos) indexed by the
+       * launch's SAMPLEID -- a select chain over at most 16
+       * entries per component.  Every table entry is a multiple
+       * of 1/16, exact as an f32 immediate. */
+      LLVMValueRef sid = emit_csrr(x, LGPU_CSR_SAMPLEID);
+      LLVMValueRef comps[2];
+      comps[0] = emit_sample_pos_comp(x, sid, 0);
+      comps[1] = emit_sample_pos_comp(x, sid, 1);
+      def_set(x, &instr->def, comps, 2, true);
+      break;
+   }
+   case nir_intrinsic_shader_clock: {
+      /* clockARB / OpReadClockKHR: the native arm returns
+       * os_time_get_nano() -- the host CLOCK_MONOTONIC in
+       * nanoseconds (lp_bld_init.c maps the JIT get_time_hook to
+       * it) -- split lo/hi into the def's two 32-bit components,
+       * exactly gallivm's emit_clock.  The sim's truthful source
+       * is the same call, served live by the shims' csr_read
+       * through the CLOCK_LO / CLOCK_HI CSRs.  Lo is read first,
+       * then hi: the pair is monotonic even if a 2^32 ns carry
+       * lands between the two reads (the later hi can only be
+       * the earlier hi or one more, and a larger hi dominates
+       * any lo the reader assembles). */
+      LLVMValueRef comps[2];
+      comps[0] = emit_csrr(x, LGPU_CSR_CLOCK_LO);
+      comps[1] = emit_csrr(x, LGPU_CSR_CLOCK_HI);
+      def_set(x, &instr->def, comps, 2, false);
+      break;
+   }
    case nir_intrinsic_load_instance_id: {
       LLVMValueRef v = emit_csrr(x, LGPU_CSR_INSTANCEID);
       def_set(x, &instr->def, &v, 1, false);
@@ -6289,12 +6605,17 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_demote: {
       /* Demote = become a helper invocation; the interpreter's
        * kill word is exactly that (side effects stop, data flow
-       * continues, the lane counts as helper for derivatives).
-       * demote_if stays declined: it needs a per-lane predicated
-       * kill, which the mask machinery does not express. */
+       * continues, the lane counts as helper for derivatives). */
       emit_kill(x);
       break;
    }
+   case nir_intrinsic_demote_if:
+      /* Unreachable: lgpu_lower_demote_if rewrites every
+       * demote_if into if + demote on the clone before the walk.
+       * Decline rather than improvise a branch the divergence
+       * machinery cannot reconverge (see the pass comment). */
+      xlate_fail(x, "demote_if survived lowering");
+      break;
    case nir_intrinsic_shuffle:
    case nir_intrinsic_read_invocation:
    case nir_intrinsic_shuffle_down:
@@ -6719,14 +7040,32 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       def_set(x, def, comps, ncomp, true);
       return;
    }
-   if (op == nir_op_f2f16 || op == nir_op_i2f16 || op == nir_op_u2f16) {
+   if (op == nir_op_f2f16 || op == nir_op_i2f16 || op == nir_op_u2f16 ||
+       op == nir_op_b2f16) {
       /* Narrowing to f16: the result def carries the raw i16 bit
        * pattern with is_float=false (the 16-bit float model).
        * f2f16 truncates straight from the source width, so a
-       * double source rounds exactly once. */
+       * double source rounds exactly once.  b2f16 selects between
+       * the exact half constants, the b2f32 construction at this
+       * width. */
       for (unsigned c = 0; c < ncomp; c++) {
          LLVMValueRef h;
-         if (op == nir_op_f2f16) {
+         if (op == nir_op_b2f16) {
+            LLVMValueRef a = def_comp_as(x, alu->src[0].src.ssa,
+                                         alu->src[0].swizzle[c],
+                                         false);
+            if (!a) {
+               xlate_fail(x, "b2f16 source missing");
+               return;
+            }
+            LLVMTypeRef half = LLVMHalfTypeInContext(x->ctx);
+            LLVMValueRef ne = LLVMBuildICmp(
+               x->bld, LLVMIntNE, a,
+               LLVMConstInt(LLVMTypeOf(a), 0, false), "");
+            h = LLVMBuildSelect(x->bld, ne,
+                                LLVMConstReal(half, 1.0),
+                                LLVMConstReal(half, 0.0), "");
+         } else if (op == nir_op_f2f16) {
             LLVMValueRef a = def_comp_as(x, alu->src[0].src.ssa,
                                          alu->src[0].swizzle[c], true);
             if (!a) {
@@ -6998,6 +7337,44 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       case nir_op_f2u8:
          r = LLVMBuildFPToUI(x->bld, a, int_type(x, 8), "");
          break;
+      case nir_op_f2i64: {
+         /* A direct FPToSI to i64 libcalls on this target
+          * (__fixdfdi / __fixsfdi at the translator's own feature
+          * set), so build the conversion from carried primitives,
+          * exact on the whole defined domain: split the magnitude
+          * at 2^32 in f64 (the scaling, the trunc and the residual
+          * subtraction are each exact there), convert the halves
+          * with f2u32 (one fcvt each), reassemble in i64 and
+          * negate for negative inputs.  Out-of-range and NaN
+          * inputs are undefined in GLSL; here they produce the
+          * fcvt saturation pattern rather than the native
+          * indefinite value. */
+         LLVMTypeRef f64 = f64_type(x);
+         LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+         LLVMValueRef d = LLVMTypeOf(a) == f64
+                             ? a
+                             : LLVMBuildFPExt(x->bld, a, f64, "");
+         LLVMValueRef m = emit_fabs64(x, d);
+         LLVMValueRef scale = f64_const(x, 4294967296.0);
+         LLVMValueRef q = emit_ftrunc64(
+            x, LLVMBuildFDiv(x->bld, m, scale, ""));
+         LLVMValueRef rem = LLVMBuildFSub(
+            x->bld, m, LLVMBuildFMul(x->bld, q, scale, ""), "");
+         LLVMValueRef hi = LLVMBuildFPToUI(x->bld, q,
+                                           int_type(x, 32), "");
+         LLVMValueRef lo = LLVMBuildFPToUI(x->bld, rem,
+                                           int_type(x, 32), "");
+         LLVMValueRef mag = LLVMBuildOr(
+            x->bld, LLVMBuildZExt(x->bld, lo, i64, ""),
+            LLVMBuildShl(x->bld,
+                         LLVMBuildZExt(x->bld, hi, i64, ""),
+                         LLVMConstInt(i64, 32, false), ""), "");
+         LLVMValueRef neg = LLVMBuildFCmp(x->bld, LLVMRealOLT, d,
+                                          f64_const(x, 0.0), "");
+         r = emit_blend_int(x, neg,
+                            LLVMBuildNeg(x->bld, mag, ""), mag);
+         break;
+      }
       case nir_op_f2f64:
          /* The fetch delivers a double (64-bit source), a float
           * (32), or a float widened exactly from half (16, via
@@ -7139,14 +7516,16 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = emit_sfu(x, LGPU_SFU_COS_FUNCT7, emit_trig_reduce(x, a));
          break;
       case nir_op_ffract:
-         /* x - floor(x), the GLSL definition.  Only the f64 form
-          * is carried (B-F64); narrower widths keep the refusal
-          * they have today. */
-         if (def->bit_size != 64) {
-            xlate_fail(x, "ffract outside B-F64 subset");
-            return;
-         }
-         r = LLVMBuildFSub(x->bld, a, emit_ffloor64(x, a), "");
+         /* x - floor(x), the GLSL definition and gallivm's
+          * lp_build_fract construction, at every width: f64 via
+          * emit_ffloor64 (B-F64); f32 via emit_ffloor32; f16
+          * arrives widened to f32 and the epilogue narrows the
+          * result -- exact, since an f16 input and its floor are
+          * both f32-exact and their difference is the input's own
+          * fraction bits. */
+         r = def->bit_size == 64
+                ? LLVMBuildFSub(x->bld, a, emit_ffloor64(x, a), "")
+                : LLVMBuildFSub(x->bld, a, emit_ffloor32(x, a), "");
          break;
       case nir_op_ftrunc:
          r = def->bit_size == 64 ? emit_ftrunc64(x, a)
@@ -7157,12 +7536,7 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
             r = emit_ffloor64(x, a);
             break;
          }
-         LLVMValueRef t = emit_ftrunc32(x, a);
-         LLVMValueRef gt = LLVMBuildFCmp(x->bld, LLVMRealOGT, t, a, "");
-         r = LLVMBuildSelect(
-            x->bld, gt,
-            LLVMBuildFSub(x->bld, t, LLVMConstReal(f32_type(x), 1.0), ""),
-            t, "");
+         r = emit_ffloor32(x, a);
          break;
       }
       case nir_op_fceil: {
@@ -7343,6 +7717,84 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
             r = LLVMBuildTrunc(x->bld, r, int_type(x, 32), "");
          break;
       }
+      case nir_op_bitfield_reverse: {
+         /* llvm.bitreverse lowers to a shift/mask network on
+          * this target (no Zbb, no libcall -- measured with llc
+          * at the translator's feature set), the same intrinsic
+          * route as ctpop/ctlz above. */
+         LLVMTypeRef ty[1] = { LLVMTypeOf(a) };
+         LLVMValueRef decl = intrinsic_decl(x, "llvm.bitreverse",
+                                            ty, 1);
+         if (!decl) { xlate_fail(x, "bitreverse unavailable"); return; }
+         LLVMValueRef args[1] = { a };
+         r = LLVMBuildCall2(x->bld, LLVMFunctionType(LLVMTypeOf(a),
+                                                     ty, 1, false),
+                            decl, args, 1, "");
+         break;
+      }
+      case nir_op_find_lsb: {
+         /* findLSB: the count of trailing zeros, with the zero
+          * input mapped to -1 (blended branchlessly, like imin).
+          * NOT llvm.cttz: on this target (no Zbb) the backend
+          * lowers cttz to a de Bruijn table lookup -- an lbu from
+          * a .rodata constant pool addressed through %hi/%lo
+          * relocations, and codegen rejects any module carrying
+          * .rela.text (measured with llc at the translator's
+          * feature set; ctlz/ctpop/bitreverse all expand to pure
+          * shift/mask networks, which is why find_msb, bit_count
+          * and bitfield_reverse never hit this).  Construct the
+          * count from ctpop instead: for a != 0, ctpop((a & -a) - 1)
+          * counts exactly the zeros below the lowest set bit; for
+          * a == 0 the expression yields the width, which the blend
+          * below replaces with -1. */
+         LLVMTypeRef ty[1] = { LLVMTypeOf(a) };
+         LLVMValueRef decl = intrinsic_decl(x, "llvm.ctpop", ty, 1);
+         if (!decl) { xlate_fail(x, "ctpop unavailable"); return; }
+         LLVMValueRef lowbit = LLVMBuildAnd(
+            x->bld, a, LLVMBuildNeg(x->bld, a, ""), "");
+         LLVMValueRef below = LLVMBuildSub(
+            x->bld, lowbit,
+            LLVMConstInt(LLVMTypeOf(a), 1, false), "");
+         LLVMValueRef args[1] = { below };
+         LLVMValueRef tz = LLVMBuildCall2(
+            x->bld, LLVMFunctionType(LLVMTypeOf(a), ty, 1, false),
+            decl, args, 1, "");
+         LLVMValueRef is_zero = LLVMBuildICmp(
+            x->bld, LLVMIntEQ, a,
+            LLVMConstInt(LLVMTypeOf(a), 0, false), "");
+         r = emit_blend_int(
+            x, is_zero,
+            LLVMConstInt(LLVMTypeOf(a), ~0ull, false), tz);
+         if (LLVMTypeOf(r) != int_type(x, 32))
+            r = LLVMBuildTrunc(x->bld, r, int_type(x, 32), "");
+         break;
+      }
+      case nir_op_umul_high:
+      case nir_op_imul_high: {
+         /* The high half of the widening multiply, computed at
+          * twice the operand width and shifted down -- gallivm's
+          * construction.  Only the 32-bit form is carried: at 64
+          * bits the widening multiply is an i128 libcall
+          * (__multi3) on this target. */
+         if (LLVMGetIntTypeWidth(LLVMTypeOf(a)) != 32) {
+            xlate_fail(x, "mul_high outside 32-bit subset");
+            return;
+         }
+         LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+         const bool sign = op == nir_op_imul_high;
+         LLVMValueRef ea = sign ? LLVMBuildSExt(x->bld, a, i64, "")
+                                : LLVMBuildZExt(x->bld, a, i64, "");
+         LLVMValueRef eb = sign ? LLVMBuildSExt(x->bld, b, i64, "")
+                                : LLVMBuildZExt(x->bld, b, i64, "");
+         LLVMValueRef prod = LLVMBuildMul(x->bld, ea, eb, "");
+         LLVMValueRef hi = sign
+            ? LLVMBuildAShr(x->bld, prod,
+                            LLVMConstInt(i64, 32, false), "")
+            : LLVMBuildLShr(x->bld, prod,
+                            LLVMConstInt(i64, 32, false), "");
+         r = LLVMBuildTrunc(x->bld, hi, int_type(x, 32), "");
+         break;
+      }
       case nir_op_isign: {
          LLVMValueRef zero = LLVMConstInt(LLVMTypeOf(a), 0, false);
          LLVMValueRef gt = LLVMBuildZExt(
@@ -7360,6 +7812,22 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
             "");
          r = LLVMBuildSelect(x->bld, neg, LLVMBuildNeg(x->bld, a, ""), a,
                              "");
+         break;
+      }
+      case nir_op_unpack_64_2x32_split_x:
+      case nir_op_unpack_64_2x32_split_y: {
+         /* The two halves of the 64-bit source as i32 lane
+          * values: x is the low word verbatim, y the high word
+          * shifted down -- lane-half moves in the i64 def model. */
+         if (op == nir_op_unpack_64_2x32_split_y)
+            r = LLVMBuildTrunc(
+               x->bld,
+               LLVMBuildLShr(x->bld, a,
+                             LLVMConstInt(LLVMTypeOf(a), 32, false),
+                             ""),
+               int_type(x, 32), "");
+         else
+            r = LLVMBuildTrunc(x->bld, a, int_type(x, 32), "");
          break;
       }
       case nir_op_pack_64_2x32_split: {
@@ -8869,6 +9337,35 @@ compute_tex_derived(struct lgpu_xlate *x, nir_function_impl *impl)
    }
 }
 
+/* B-FSSMALL: lower demote_if(cond) to a genuine NIR if whose then
+ * arm holds the unconditional demote.  The SPIR-V frontend emits
+ * the predicated form precisely to avoid the if, but this
+ * translator's divergence machinery (setrecon sites, exec-mask
+ * save/restore) is built on nir_if nodes: a hand-built LLVM-level
+ * branch around the kill word leaves the warp running under an
+ * eroded mask with the deferred lanes' registers frozen, which
+ * corrupts the next cross-lane operation (measured: the five
+ * glsl.demote *_deriv cases, whose post-demote derivative is a
+ * quad shuffle).  Inside a real nir_if the interpreter's active
+ * mask in the then arm is exactly the lanes whose condition held,
+ * so the plain kill word demotes precisely those lanes. */
+static bool
+lgpu_lower_demote_if(nir_builder *b, nir_intrinsic_instr *instr,
+                     void *data)
+{
+   (void)data;
+   if (instr->intrinsic != nir_intrinsic_demote_if)
+      return false;
+   b->cursor = nir_before_instr(&instr->instr);
+   nir_if *nif = nir_push_if(b, instr->src[0].ssa);
+   nir_intrinsic_instr *dem =
+      nir_intrinsic_instr_create(b->shader, nir_intrinsic_demote);
+   nir_builder_instr_insert(b, &dem->instr);
+   nir_pop_if(b, nif);
+   nir_instr_remove(&instr->instr);
+   return true;
+}
+
 struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 {
@@ -8907,6 +9404,11 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
     * registers, there are no memory variables left, and both passes
     * are no-ops. */
    NIR_PASS(_, x->nir, nir_lower_vars_to_ssa);
+   /* B-FSSMALL: demote_if -> if + demote, before any analysis
+    * runs (see lgpu_lower_demote_if).  CF changes, so no
+    * metadata is preserved. */
+   NIR_PASS(_, x->nir, nir_shader_intrinsics_pass,
+            lgpu_lower_demote_if, nir_metadata_none, NULL);
    NIR_PASS(_, x->nir, nir_remove_dead_derefs);
    NIR_PASS(_, x->nir, nir_remove_dead_variables, nir_var_function_temp,
             NULL);
@@ -9073,6 +9575,7 @@ out:
       prog->fs_early_fragment_tests =
          nir->info.fs.early_fragment_tests ||
          nir->info.fs.post_depth_coverage;
+      prog->fs_post_depth_coverage = nir->info.fs.post_depth_coverage;
       prog->fs_late_z_forced =
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) ||
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL)) ||

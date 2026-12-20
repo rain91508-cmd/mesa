@@ -1207,6 +1207,183 @@ lp_lgpu_coord_row_bits(struct lp_lgpu_warp_state *w, unsigned l,
    return 0;
 }
 
+
+/* tex.load / stex.load on a 64-bit-channel format (the R64 family):
+ * the gallivm fetch the sample path below builds cannot carry the
+ * texel -- lp_build_sample_soa_code converts its result to the
+ * 32-bit sampler type, truncating every 64-bit channel to its low
+ * word (the native NIR image path avoids this through
+ * lp_build_img_op_soa's 64-bit texel type; the SoA sampler wrapper
+ * has no such form).  Service these loads directly, with the
+ * store / iatom addressing: the handle names the view's first
+ * level entry and the staged lod selects the level entry (clamped
+ * to the view's range, as the fetch's lod clamp does); coordinates
+ * ride the source bank in the slot-table layout (spatial axes,
+ * then the array layer -- cube arrays fold face + 6 * layer, the
+ * store's convention); the texel lands in the destination bank as
+ * the (low, high) pair at slots 0..1 with the format description's
+ * swizzle fill (0, 0, 1) at slots 2..3 -- the vec4 the native
+ * builder's R64 fetch produces.  Out-of-range coordinates read the
+ * fill with a zero texel (the fetch's out-of-bounds select).  A
+ * sparse entry resolves through the tile model: an unbound tile
+ * reads zero and reports residency 0 at slot 4 for the stex form
+ * (the plain form on a sparse entry reads zero too -- the storage
+ * model's unbound semantics); a stex form on a plain entry reports
+ * the all-resident code 1, as the sample path's fill does.
+ * Multisample entries take the sample index from the lod slot, as
+ * the slot table pins.  Returns false on a malformed handle (a
+ * fault, as in the other paths); *serviced is set only when the
+ * op was a uniform 64-bit load and has been carried out -- a
+ * mixed or 32-bit op falls through to the sample path. */
+static bool
+lp_lgpu_tex_load64(struct lp_lgpu_tex_ctx *ctx,
+                   struct lp_lgpu_warp_state *w,
+                   const struct lp_lgpu_tex_op *op,
+                   bool *serviced)
+{
+   *serviced = false;
+   const unsigned bank = op->src_bank;
+   const unsigned dbank = op->dst_bank;
+   const bool sparse = op->group == LGPU_STEX_FUNCT5;
+   const uint32_t part = op->active & ~op->exited;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      if (!(part & (1u << l)))
+         continue;
+      const uint64_t img_h = w->x[l][op->rs1];
+      if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
+          img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+         return false;
+      const uint32_t img_entry = (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);
+      if (img_entry >= ctx->nr_img_entries)
+         return false;
+      const struct lp_texture_functions *funcs =
+         ctx->img_entry_funcs[img_entry];
+      if (!funcs)
+         return false;
+      const struct util_format_description *fdesc =
+         util_format_description(funcs->state.static_state.format);
+      if (fdesc->channel[0].size != 64 ||
+          fdesc->channel[0].shift % 8 != 0)
+         return true; /* not a 64-bit load: the sample path's op */
+   }
+   *serviced = true;
+   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+      if (!(part & (1u << l)))
+         continue;
+      const uint64_t img_h0 = w->x[l][op->rs1];
+      const uint32_t entry0 = (uint32_t)(img_h0 / LGPU_IMG_DESC_SIZE);
+      const struct lp_lgpu_img_desc *desc0 =
+         (const struct lp_lgpu_img_desc *)(w->tex_img_table + img_h0);
+      unsigned nspatial;
+      bool is_array;
+      switch (ctx->img_entry_shader_target[entry0]) {
+      case PIPE_TEXTURE_1D:
+         nspatial = 1; is_array = false; break;
+      case PIPE_TEXTURE_1D_ARRAY:
+         nspatial = 1; is_array = true; break;
+      case PIPE_TEXTURE_2D:
+      case PIPE_TEXTURE_RECT:
+         nspatial = 2; is_array = false; break;
+      case PIPE_TEXTURE_2D_ARRAY:
+         nspatial = 2; is_array = true; break;
+      case PIPE_TEXTURE_3D:
+      case PIPE_TEXTURE_CUBE:
+         nspatial = 3; is_array = false; break;
+      case PIPE_TEXTURE_CUBE_ARRAY:
+         nspatial = 3; is_array = true; break;
+      case PIPE_BUFFER:
+         nspatial = 1; is_array = false; break;
+      default:
+         return false;
+      }
+      const unsigned ncoord = nspatial + (is_array ? 1 : 0);
+      const int32_t cx = (int32_t)lp_lgpu_spr_rd(w, l, bank, 0);
+      const int32_t cy = nspatial >= 2
+         ? (int32_t)lp_lgpu_spr_rd(w, l, bank, 1) : 0;
+      int32_t cz = 0;
+      if (ctx->img_entry_shader_target[entry0] ==
+             PIPE_TEXTURE_CUBE_ARRAY) {
+         cz = (int32_t)lp_lgpu_spr_rd(w, l, bank, 2) +
+            6 * (int32_t)lp_lgpu_spr_rd(w, l, bank, 3);
+      } else if (nspatial >= 3) {
+         cz = (int32_t)lp_lgpu_spr_rd(w, l, bank, 2);
+      } else if (is_array) {
+         cz = (int32_t)lp_lgpu_spr_rd(w, l, bank, nspatial);
+      }
+      const bool ms =
+         ctx->img_entry_funcs[entry0]->state.static_state.level_zero_only &&
+         ctx->img_entry_dyn[entry0].last_level >= 2;
+      uint32_t entry = entry0;
+      const struct lp_lgpu_img_desc *desc = desc0;
+      int32_t sample = 0;
+      if (ms) {
+         sample = (int32_t)lp_lgpu_spr_rd(w, l, bank, ncoord);
+      } else if (desc0->levels > 1) {
+         int32_t lod = (int32_t)lp_lgpu_spr_rd(w, l, bank, ncoord);
+         if (lod < 0)
+            lod = 0;
+         if (lod > (int32_t)desc0->levels - 1)
+            lod = (int32_t)desc0->levels - 1;
+         entry = entry0 + (uint32_t)lod;
+         if (entry >= ctx->nr_img_entries)
+            return false;
+         desc = (const struct lp_lgpu_img_desc *)
+            (w->tex_img_table + (size_t)entry * LGPU_IMG_DESC_SIZE);
+      }
+      const enum pipe_format format =
+         ctx->img_entry_funcs[entry]->state.static_state.format;
+      const struct util_format_description *fdesc =
+         util_format_description(format);
+      uint64_t texel = 0;
+      bool resident = false;
+      const bool in_range =
+         cx >= 0 && cy >= 0 && cz >= 0 &&
+         (uint32_t)cx < desc->width &&
+         (uint32_t)cy < desc->height &&
+         (uint32_t)cz < desc->depth &&
+         sample >= 0 &&
+         (uint32_t)sample <
+            (ms ? ctx->img_entry_samples[entry] : 1);
+      if (in_range) {
+         uint8_t *tex_base =
+            lp_lgpu_host_ptr(w, (uint32_t)desc->base_va, 1);
+         if (!tex_base)
+            return false;
+         if (ctx->img_entry_sparse_residency[entry]) {
+            uint32_t soff;
+            resident = lp_lgpu_sparse_texel(ctx, entry, desc, format,
+                                              cx, cy, cz, &soff);
+            if (resident)
+               memcpy(&texel,
+                      tex_base + soff + fdesc->channel[0].shift / 8,
+                      sizeof(texel));
+         } else {
+            memcpy(&texel,
+                   tex_base +
+                      (size_t)sample *
+                         ctx->img_entry_sample_stride[entry] +
+                      (size_t)cz * desc->img_stride +
+                      (size_t)cy * desc->row_stride +
+                      (size_t)cx * util_format_get_blocksize(format) +
+                      fdesc->channel[0].shift / 8,
+                   sizeof(texel));
+            resident = true;
+         }
+      }
+      lp_lgpu_spr_wr(w, l, dbank, 0, (uint32_t)texel);
+      lp_lgpu_spr_wr(w, l, dbank, 1, (uint32_t)(texel >> 32));
+      lp_lgpu_spr_wr(w, l, dbank, 2, 0);
+      lp_lgpu_spr_wr(w, l, dbank, 3, 1);
+      if (sparse) {
+         const uint32_t code =
+            ctx->img_entry_sparse_residency[entry]
+               ? (resident ? 1 : 0) : 1;
+         lp_lgpu_spr_wr(w, l, dbank, 4, code);
+      }
+   }
+   return true;
+}
+
 static bool
 lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
                     const struct lp_lgpu_tex_op *op)
@@ -1222,6 +1399,15 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
    const uint32_t part = op->active & ~op->exited;
    if (!part)
       return true;
+
+   if ((op->group == LGPU_TEX_FUNCT5 && f3 == LGPU_TEX_F3_LOAD) ||
+       (sparse && f3 == LGPU_STEX_F3_LOAD)) {
+      bool serviced = false;
+      if (!lp_lgpu_tex_load64(ctx, w, op, &serviced))
+         return false;
+      if (serviced)
+         return true;
+   }
 
    if (op->group == LGPU_DQUERY_FUNCT5) {
       /* Descriptor-query group (Landing 2): the size/levels/

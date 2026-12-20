@@ -208,6 +208,7 @@ struct lp_lgpu_program {
     * translation time from the NIR info so the FS shim can
     * reproduce the selection for each variant key it serves. */
    bool fs_early_fragment_tests; /**< early_fragment_tests || post_depth_coverage */
+   bool fs_post_depth_coverage;  /**< layout(post_depth_coverage): SampleMaskIn is post-ZS */
    bool fs_late_z_forced;        /**< depth/stencil outputs, fb-fetch output, or writes memory */
    bool fs_deferred_z_write;     /**< uses discard or writes the sample mask */
    /* Set by a shim the first time it refuses to publish this
@@ -232,6 +233,26 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage);
  * sites, which own the key); reset to false after the call.  Read
  * by the B-DERIV multisample gate in the translator. */
 void lp_lgpu_translate_set_fs_multisample(bool multisample);
+void lp_lgpu_translate_set_fs_min_samples(unsigned min_samples);
+
+/* Publish the FS variant key's resolved sample-position table
+ * for the translation that follows on this thread (the same
+ * lp_state_fs.c install sites; the table is resolved from the
+ * key by lp_lgpu_fs_resolve_sample_pos(), exactly as the FS
+ * shim's launch state resolves it).  Read by the load_sample_pos
+ * lowering in the translator; reset by passing nr_samples == 0. */
+void lp_lgpu_translate_set_fs_sample_pos(const float (*pos)[2],
+                                         unsigned nr_samples);
+
+/* Resolve a variant key's sample-position table (lp_lgpu_fs.c):
+ * the standard 4x/8x tables, the key's programmable locations,
+ * or the pixel center, exactly as generate_fragment builds the
+ * JIT's sample_pos_array.  Shared by the FS shim's launch state
+ * and the install sites above so the two cannot drift. */
+struct lp_fragment_shader_variant_key;
+void lp_lgpu_fs_resolve_sample_pos(
+   const struct lp_fragment_shader_variant_key *key,
+   float pos[16][2]);
 
 /* LGPU-ACCT accounting (see lp_lgpu_nir.c): the shims emit
  * kind=publish through this when a translated program cannot be

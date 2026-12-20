@@ -37,6 +37,7 @@
 
 #include "pipe/p_state.h"
 #include "util/format/u_format.h"
+#include "util/os_time.h"
 
 #include "draw/draw_context.h"
 #include "draw/draw_llvm.h"
@@ -101,6 +102,8 @@ lp_lgpu_vs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_WARPWIDTH:  *value = LP_LGPU_WARP_WIDTH; return true;
    case LGPU_CSR_STAGE:      *value = 0; /* STAGE_VS */ return true;
    case LGPU_CSR_SLMSIZE:    *value = 0; return true;
+   case LGPU_CSR_CLOCK_LO:   *value = (uint32_t)os_time_get_nano(); return true;
+   case LGPU_CSR_CLOCK_HI:   *value = os_time_get_nano() >> 32; return true;
    default:
       if (csr >= 0x8C0 && csr <= 0x8CF) {
          *value = 0;

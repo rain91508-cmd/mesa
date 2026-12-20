@@ -54,6 +54,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "util/os_time.h"
+
 #include "lp_jit.h"
 
 #include "gallivm/lp_bld_jit_types.h"
@@ -124,6 +126,10 @@ lp_lgpu_cs_csr_read(void *opaque, unsigned lane, uint32_t csr,
    case LGPU_CSR_WARPWIDTH:  *value = LP_LGPU_WARP_WIDTH; break;
    case LGPU_CSR_STAGE:      *value = 2; break; /* CS */
    case LGPU_CSR_SLMSIZE:    *value = c->slmsize; break;
+   /* shader_clock (xlate-smalls): the native arm's get_time_hook
+    * is os_time_get_nano itself; serve the same live call. */
+   case LGPU_CSR_CLOCK_LO:   *value = (uint32_t)os_time_get_nano(); break;
+   case LGPU_CSR_CLOCK_HI:   *value = os_time_get_nano() >> 32; break;
    default: return false;
    }
    return true;
