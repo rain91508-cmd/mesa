@@ -3746,14 +3746,24 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    }
 
    if (x->stage == MESA_SHADER_VERTEX) {
-      if (!x->out_is_float[base]) {
-         xlate_fail(x, "store_output of non-float VS output");
-         return;
-      }
+      /* VS outputs are raw 32-bit record slots, laid out exactly as
+       * the native draw codegen lays them into the vertex_header
+       * data[] slots: each component is stored in the output's own
+       * kind (float as float, integer as integer), so an integer
+       * output's bits reach the slot unconverted -- no float
+       * conversion of integer varyings anywhere on the path (the
+       * VS shim copies the slots verbatim, and the FS side reads
+       * flat integer inputs back through the FLAT interp path,
+       * whose a0 coefficient is the same bits).  Integer varyings
+       * are flat by definition, so no interpolation semantics are
+       * involved.  (xlate-vsint: this replaces the former
+       * "store_output of non-float VS output" refusal.) */
+      const bool out_float = x->out_is_float[base];
       for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
          if (!(mask & (1u << i)))
             continue;
-         LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, i, true);
+         LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, i,
+                                      out_float);
          if (!v) {
             xlate_fail(x, "store_output source missing");
             return;
