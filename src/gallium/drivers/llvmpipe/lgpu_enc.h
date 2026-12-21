@@ -35,12 +35,15 @@
 #define LGPU_INTERP_MODE_FLAT 0x02u
 #define LGPU_INTERP_MODE_CENTROID 0x04u
 #define LGPU_INTERP_MODE_AT_SAMPLE 0x08u
+#define LGPU_INTERP_MODE_EXPLICIT 0x10u
 
-/* rtwrite / zwrite (custom-1, funct7 + funct3). */
+/* rtwrite / zwrite / fbfetch / stwrite / smaskwrite (custom-1, funct7 + funct3). */
 #define LGPU_GFXIO_FUNCT7 0x02u
 #define LGPU_RTWRITE_FUNCT3 0u
 #define LGPU_ZWRITE_FUNCT3 1u
 #define LGPU_FBFETCH_FUNCT3 2u
+#define LGPU_STWRITE_FUNCT3 3u
+#define LGPU_SMASKWRITE_FUNCT3 4u
 
 /* tex group (custom-1, funct7 = (aux<<5)|LGPU_TEX_FUNCT5; funct3 = op;
  * Landing 2 bank model: rd = destination SPR bank, rs2 = source SPR

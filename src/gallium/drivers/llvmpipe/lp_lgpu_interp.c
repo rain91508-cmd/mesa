@@ -48,6 +48,8 @@
 #define RTWRITE_FUNCT3 LGPU_RTWRITE_FUNCT3
 #define ZWRITE_FUNCT3 LGPU_ZWRITE_FUNCT3
 #define FBFETCH_FUNCT3 LGPU_FBFETCH_FUNCT3
+#define STWRITE_FUNCT3 LGPU_STWRITE_FUNCT3
+#define SMASKWRITE_FUNCT3 LGPU_SMASKWRITE_FUNCT3
 #define INTERP_FUNCT7 LGPU_INTERP_FUNCT7
 #define SYNC_FUNCT7     LGPU_SYNC_FUNCT7
 #define SYNCWARP_FUNCT3 LGPU_SYNCWARP_FUNCT3
@@ -839,6 +841,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       steps = 0;
       memset(w->rt_written, 0, sizeof(w->rt_written));
       w->depth_written = 0;
+      w->stencil_written = 0;
+      memset(w->smask_written, 0, sizeof(w->smask_written));
       w->fault_pc = 0;
       w->fault_word = 0;
       w->exec_started = true;
@@ -1800,8 +1804,11 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             const unsigned attr = ((insn >> 15) & 0x1F) |
                                   (((insn >> 12) & 0x7) << 5);
             const unsigned mode = (insn >> 20) & 0x1F;
-            if ((mode & 0x10) || attr >= w->interp_channels ||
-                !w->interp_a0)
+            /* EXPLICIT (mode bit 4) with CENTROID is an undefined
+             * combination (isa/lgpu_isa.py INTERP_MODE_EXPLICIT). */
+            if (((mode & LGPU_INTERP_MODE_EXPLICIT) &&
+                 (mode & LGPU_INTERP_MODE_CENTROID)) ||
+                attr >= w->interp_channels || !w->interp_a0)
                FAULT();
             for (unsigned l = 0; l < 32; l++) {
                if (!(active & (1u << l)))
@@ -1824,7 +1831,32 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                    * variant, so single-sample evaluation is
                    * unchanged. The perspective w below uses the
                    * same moved point, as the native path does. */
-                  if (mode & LGPU_INTERP_MODE_AT_SAMPLE) {
+                  if (mode & LGPU_INTERP_MODE_EXPLICIT) {
+                     /* The evaluation point rides the staging
+                      * registers (xlate B-INTERPIDX; the ISA spec
+                      * documents the carriage beside
+                      * INTERP_MODE_EXPLICIT): with AT_SAMPLE, the
+                      * sample index in t2 (x7) selects the
+                      * launch-published sample position; alone,
+                      * the f32 offset pair in t4/t5 (x29/x30)
+                      * displaces the point by the launch's center
+                      * displacement first and the staged offset
+                      * second -- the native builder's add order
+                      * (lp_bld_interp.c lp_build_interp_soa,
+                      * CENTER with offsets). */
+                     if (mode & LGPU_INTERP_MODE_AT_SAMPLE) {
+                        const unsigned k = w->x[l][7];
+                        if (k >= w->interp_samp_count)
+                           FAULT();
+                        px += w->interp_samp_pos[k][0];
+                        py += w->interp_samp_pos[k][1];
+                     } else {
+                        px += w->interp_off_cen;
+                        px += f32_of(w->x[l][29]);
+                        py += w->interp_off_cen;
+                        py += f32_of(w->x[l][30]);
+                     }
+                  } else if (mode & LGPU_INTERP_MODE_AT_SAMPLE) {
                      px += w->interp_samp_dx;
                      py += w->interp_samp_dy;
                   } else if (mode & LGPU_INTERP_MODE_CENTROID) {
@@ -2020,6 +2052,37 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                const uint32_t bits = w->x[l][rd];
                memcpy(&w->depth_value[l], &bits, 4);
                w->depth_written |= 1u << l;
+            }
+         } else if (f3 == STWRITE_FUNCT3) {
+            /* stwrite (xlate B-OUT tail): the shader-written
+             * stencil reference, recorded per lane like zwrite's
+             * depth; the FS shim's late stencil test consumes it
+             * as the reference for both faces. The recorded value
+             * is masked to 8 bits -- the S8 max mask the native
+             * path ANDs the shader value with (lp_state_fs.c). */
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)) || (dead & (1u << l)))
+                  continue;
+               w->stencil_value[l] = w->x[l][rd] & 0xFFu;
+               w->stencil_written |= 1u << l;
+            }
+         } else if (f3 == SMASKWRITE_FUNCT3) {
+            /* smaskwrite (xlate B-OUT tail): one word of the
+             * shader-written sample mask; rs1 names the register
+             * holding the word index, the rd field the register
+             * holding the word (rtwrite's field usage). Recorded
+             * per lane in program order, last store wins per
+             * word; the FS shim ANDs the recorded words into the
+             * commit coverage. An out-of-range word index faults,
+             * as an out-of-range rtwrite target does. */
+            for (unsigned l = 0; l < 32; l++) {
+               if (!(active & (1u << l)) || (dead & (1u << l)))
+                  continue;
+               const uint32_t word = w->x[l][rs1];
+               if (word >= LP_LGPU_MAX_SMASK_WORDS)
+                  FAULT();
+               w->smask_value[l][word] = w->x[l][rd];
+               w->smask_written[l] |= 1u << word;
             }
          } else if (f3 == FBFETCH_FUNCT3) {
             /* fbfetch (gates item 5): the shim's fetch service

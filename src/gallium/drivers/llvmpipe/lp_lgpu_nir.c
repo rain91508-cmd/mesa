@@ -339,6 +339,15 @@ struct lgpu_xlate {
    unsigned fs_depth_comp;
    bool fs_depth_written;
 
+   /* The stencil output (FRAG_RESULT_STENCIL), collected like
+    * the depth and emitted as stwrite in the epilogue; the shim's
+    * late stencil test consumes the recorded value as the
+    * reference for both faces (xlate B-OUT tail). */
+   LLVMValueRef fs_stencil;
+   nir_def *fs_stencil_def;
+   unsigned fs_stencil_comp;
+   bool fs_stencil_written;
+
    /* The dual-source second output: FRAG_RESULT_DATA0 at blend
     * index 1, collected exactly like fs_color and emitted as
     * rtwrite slot 1, where the FS shim's commit reads it as the
@@ -578,6 +587,65 @@ emit_interp(struct lgpu_xlate *x, unsigned attr, unsigned mode)
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, NULL, 0, "");
 }
 
+/* interp with an explicit sample index (xlate B-INTERPIDX): the
+ * index is staged in t2 (x7) -- the fbfetch sample-index register,
+ * and the register the ISA spec's INTERP_MODE_EXPLICIT carriage
+ * names -- and the interp word carries AT_SAMPLE | EXPLICIT.  The
+ * interpreter evaluates at the launch-published position of that
+ * sample.  The result lands in t6 like every interp. */
+static LLVMValueRef
+emit_interp_samp(struct lgpu_xlate *x, unsigned attr, unsigned mode,
+                 LLVMValueRef sample_idx)
+{
+   const uint32_t word =
+      (LGPU_INTERP_FUNCT7 << 25) | (mode << 20) |
+      ((attr & 0x1F) << 15) | (((attr >> 5) & 0x7) << 12) |
+      (31 << 7) /* destination = t6 (x31) */ | LGPU_OP_CUSTOM1;
+   char asm_text[128];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t2, $1\n\t.word 0x%08x\n\tmv $0, t6", word);
+   const char *constraints = "=r,r,~{x7},~{x31}";
+   LLVMTypeRef param_ty[1] = { int_type(x, 32) };
+   LLVMTypeRef asm_ty = LLVMFunctionType(int_type(x, 32), param_ty, 1,
+                                         false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[1] = { sample_idx };
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 1, "");
+}
+
+/* interp with an explicit offset (xlate B-INTERPIDX): the f32
+ * offset pair's bits are staged in t4/t5 (x29/x30) -- the
+ * shfl.idx-style staging registers under the t6 result -- and the
+ * interp word carries EXPLICIT alone.  The interpreter displaces
+ * the base point by the launch's center displacement, then the
+ * staged offset. */
+static LLVMValueRef
+emit_interp_off(struct lgpu_xlate *x, unsigned attr, unsigned mode,
+                LLVMValueRef offx_bits, LLVMValueRef offy_bits)
+{
+   const uint32_t word =
+      (LGPU_INTERP_FUNCT7 << 25) | (mode << 20) |
+      ((attr & 0x1F) << 15) | (((attr >> 5) & 0x7) << 12) |
+      (31 << 7) /* destination = t6 (x31) */ | LGPU_OP_CUSTOM1;
+   char asm_text[160];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t4, $1\n\tmv t5, $2\n\t.word 0x%08x\n\tmv $0, t6",
+            word);
+   const char *constraints = "=r,r,r,~{x29},~{x30},~{x31}";
+   LLVMTypeRef param_ty[2] = { int_type(x, 32), int_type(x, 32) };
+   LLVMTypeRef asm_ty = LLVMFunctionType(int_type(x, 32), param_ty, 2,
+                                         false);
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[2] = { offx_bits, offy_bits };
+   return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
+}
+
 static void
 emit_rtwrite(struct lgpu_xlate *x, LLVMValueRef rgba_bits[4],
              unsigned rt_index)
@@ -633,6 +701,66 @@ emit_zwrite(struct lgpu_xlate *x, LLVMValueRef depth_bits)
                                            LLVMInlineAsmDialectATT, false);
    LLVMValueRef args[1] = { depth_bits };
    LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 1, "");
+}
+
+
+/* stwrite (GFXIO funct3 = STWRITE; xlate B-OUT tail): the
+ * shader-written stencil reference (gl_FragStencilRef).  The value
+ * bits are staged in x28, the register the word's rd-position
+ * field names, exactly as zwrite stages the depth; the
+ * interpreter records the value per lane (stencil_value /
+ * stencil_written) and the FS shim's late stencil test consumes
+ * it as the reference for both faces. */
+static void
+emit_stwrite(struct lgpu_xlate *x, LLVMValueRef stencil_bits)
+{
+   const uint32_t word =
+      (LGPU_GFXIO_FUNCT7 << 25) | (LGPU_STWRITE_FUNCT3 << 12) |
+      (28 << 7) /* stencil register = x28 */ | LGPU_OP_CUSTOM1;
+   char asm_text[128];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t3, $0\n\t.word 0x%08x", word);
+   LLVMTypeRef param_ty[1] = { int_type(x, 32) };
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 1, false);
+   const char *constraints = "r,~{x28},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[1] = { stencil_bits };
+   LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 1, "");
+}
+
+
+/* smaskwrite (GFXIO funct3 = SMASKWRITE; xlate B-OUT tail): one
+ * word of the shader-written sample mask (gl_SampleMask).  The
+ * mask word is staged in x28 (the word's rd-position field), the
+ * word index in t1 (x6, the rs1 field) -- rtwrite's field usage.
+ * Emitted at each gl_SampleMask store site in program order; the
+ * interpreter records the words per lane and the FS shim ANDs
+ * them into the commit coverage. */
+static void
+emit_smaskwrite(struct lgpu_xlate *x, LLVMValueRef word_idx,
+                LLVMValueRef mask_bits)
+{
+   const uint32_t word =
+      (LGPU_GFXIO_FUNCT7 << 25) | (6 << 15) /* rs1 = t1 (x6) */ |
+      (LGPU_SMASKWRITE_FUNCT3 << 12) |
+      (28 << 7) /* mask register = x28 */ | LGPU_OP_CUSTOM1;
+   char asm_text[160];
+   snprintf(asm_text, sizeof(asm_text),
+            "mv t3, $0\n\tmv t1, $1\n\t.word 0x%08x", word);
+   LLVMTypeRef param_ty[2] = { int_type(x, 32), int_type(x, 32) };
+   LLVMTypeRef asm_ty =
+      LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), param_ty, 2, false);
+   const char *constraints = "r,r,~{x28},~{x6},~{memory}";
+   LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
+                                           strlen(asm_text), constraints,
+                                           strlen(constraints), true, false,
+                                           LLVMInlineAsmDialectATT, false);
+   LLVMValueRef args[2] = { mask_bits, word_idx };
+   LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
 }
 
 
@@ -3640,23 +3768,47 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
  * CENTROID: the intrinsic evaluates at the centroid regardless of
  * the declared qualifier, and AT_SAMPLE is cleared because the
  * interpreter's mode decode gives it precedence over CENTROID.
- * at_sample / at_offset are NOT handled here -- they are the
- * parked B-INTERPIDX ISA item and keep the default refusal. */
-static void
-xlate_interp_deref_at_centroid(struct lgpu_xlate *x,
-                               nir_intrinsic_instr *instr)
+ *
+ * interp_deref_at_sample / interp_deref_at_offset (xlate
+ * B-INTERPIDX) share the resolution and differ only in the
+ * evaluation point they stage: at_sample stages the sample index
+ * in t2 (x7) and sets AT_SAMPLE | EXPLICIT (the interpreter
+ * evaluates at the launch-published position of that sample);
+ * at_offset stages the f32 offset pair in t4/t5 (x29/x30) and
+ * sets EXPLICIT alone (the interpreter displaces the base point
+ * by the launch's center displacement, then the staged offset --
+ * the native builder's add order).  Both clear the declared
+ * CENTROID bit: the intrinsic IS the evaluation point, and
+ * EXPLICIT | CENTROID is an undefined mode combination. */
+
+struct interp_deref_info {
+   unsigned base, offset, comp0;
+   int mode0;
+   bool is_float;
+};
+
+/* Resolve an interp_deref_at_* intrinsic's deref to the input
+ * slot data the per-component emission needs.  `what` is the
+ * calling intrinsic's name, carried into every refusal string so
+ * each intrinsic's accounting text stays its own. */
+static bool
+interp_deref_resolve(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+                     const char *what, struct interp_deref_info *info)
 {
+   char msg[192];
    if (x->stage != MESA_SHADER_FRAGMENT ||
        instr->def.bit_size != 32) {
-      xlate_fail(x, "interp_deref_at_centroid outside FS subset");
-      return;
+      snprintf(msg, sizeof(msg), "%s outside FS subset", what);
+      xlate_fail(x, msg);
+      return false;
    }
    nir_deref_instr *deref = nir_src_as_deref(instr->src[0]);
    nir_variable *var = deref ? nir_deref_instr_get_variable(deref)
                              : NULL;
    if (!var || var->data.mode != nir_var_shader_in) {
-      xlate_fail(x, "interp_deref_at_centroid of non-input deref");
-      return;
+      snprintf(msg, sizeof(msg), "%s of non-input deref", what);
+      xlate_fail(x, msg);
+      return false;
    }
    /* Collect the chain leaf-first, then walk it root-first. */
    nir_deref_instr *chain[16];
@@ -3664,8 +3816,9 @@ xlate_interp_deref_at_centroid(struct lgpu_xlate *x,
    for (nir_deref_instr *d = deref; d;
         d = nir_deref_instr_parent(d)) {
       if (nchain >= 16) {
-         xlate_fail(x, "interp_deref_at_centroid deref too deep");
-         return;
+         snprintf(msg, sizeof(msg), "%s deref too deep", what);
+         xlate_fail(x, msg);
+         return false;
       }
       chain[nchain++] = d;
    }
@@ -3675,9 +3828,10 @@ xlate_interp_deref_at_centroid(struct lgpu_xlate *x,
       const struct glsl_type *parent_type = chain[i + 1]->type;
       if (step->deref_type == nir_deref_type_array) {
          if (!nir_src_is_const(step->arr.index)) {
-            xlate_fail(x, "interp_deref_at_centroid with "
-                          "non-constant index");
-            return;
+            snprintf(msg, sizeof(msg),
+                     "%s with non-constant index", what);
+            xlate_fail(x, msg);
+            return false;
          }
          offset += (unsigned)nir_src_as_uint(step->arr.index) *
                    lgpu_type_size_vec4(
@@ -3687,46 +3841,129 @@ xlate_interp_deref_at_centroid(struct lgpu_xlate *x,
             offset += lgpu_type_size_vec4(
                glsl_get_struct_field(parent_type, f), false);
       } else {
-         xlate_fail(x, "interp_deref_at_centroid deref shape "
-                       "outside subset");
-         return;
+         snprintf(msg, sizeof(msg),
+                  "%s deref shape outside subset", what);
+         xlate_fail(x, msg);
+         return false;
       }
    }
    const unsigned base = var->data.driver_location;
    const unsigned comp0 = var->data.location_frac;
    if (base >= LGPU_MAX_SLOTS || offset % 4 != 0) {
-      xlate_fail(x, "interp_deref_at_centroid slot out of subset");
-      return;
+      snprintf(msg, sizeof(msg), "%s slot out of subset", what);
+      xlate_fail(x, msg);
+      return false;
    }
    const unsigned member_slot = base + offset / 4;
    const int mode0 = member_slot < LGPU_MAX_SLOTS
                         ? x->in_interp_mode[member_slot] : -1;
    if (mode0 < 0) {
-      xlate_fail(x, "interp_deref_at_centroid of unknown/non-float "
-                    "FS input");
-      return;
+      snprintf(msg, sizeof(msg),
+               "%s of unknown/non-float FS input", what);
+      xlate_fail(x, msg);
+      return false;
    }
    const bool is_float = x->in_is_float[member_slot];
    if (!is_float && !(mode0 & LGPU_INTERP_MODE_FLAT)) {
-      xlate_fail(x, "interp_deref_at_centroid of unknown/non-float "
-                    "FS input");
-      return;
+      snprintf(msg, sizeof(msg),
+               "%s of unknown/non-float FS input", what);
+      xlate_fail(x, msg);
+      return false;
    }
+   info->base = base;
+   info->offset = offset;
+   info->comp0 = comp0;
+   info->mode0 = mode0;
+   info->is_float = is_float;
+   return true;
+}
+static void
+xlate_interp_deref_at_centroid(struct lgpu_xlate *x,
+                               nir_intrinsic_instr *instr)
+{
+   struct interp_deref_info info;
+   if (!interp_deref_resolve(x, instr, "interp_deref_at_centroid",
+                             &info))
+      return;
    const unsigned mode =
-      ((unsigned)mode0 | LGPU_INTERP_MODE_CENTROID) &
+      ((unsigned)info.mode0 | LGPU_INTERP_MODE_CENTROID) &
       ~LGPU_INTERP_MODE_AT_SAMPLE;
    const unsigned ncomp = instr->def.num_components;
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < ncomp; i++) {
-      const unsigned attr = base * 4 + offset + comp0 + i;
+      const unsigned attr = info.base * 4 + info.offset + info.comp0 + i;
       LLVMValueRef bits = emit_interp(x, attr, mode);
-      comps[i] = is_float ? LLVMBuildBitCast(x->bld, bits,
-                                             f32_type(x), "")
-                          : bits;
+      comps[i] = info.is_float ? LLVMBuildBitCast(x->bld, bits,
+                                                  f32_type(x), "")
+                               : bits;
       if (attr + 1 > x->interp_channels)
          x->interp_channels = attr + 1;
    }
-   def_set(x, &instr->def, comps, ncomp, is_float);
+   def_set(x, &instr->def, comps, ncomp, info.is_float);
+}
+
+static void
+xlate_interp_deref_at_sample(struct lgpu_xlate *x,
+                             nir_intrinsic_instr *instr)
+{
+   struct interp_deref_info info;
+   if (!interp_deref_resolve(x, instr, "interp_deref_at_sample",
+                             &info))
+      return;
+   LLVMValueRef k = def_comp_as(x, instr->src[1].ssa, 0, false);
+   if (!k) {
+      xlate_fail(x, "interp_deref_at_sample operand missing");
+      return;
+   }
+   const unsigned mode =
+      ((unsigned)info.mode0 & ~LGPU_INTERP_MODE_CENTROID) |
+      LGPU_INTERP_MODE_AT_SAMPLE | LGPU_INTERP_MODE_EXPLICIT;
+   const unsigned ncomp = instr->def.num_components;
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < ncomp; i++) {
+      const unsigned attr = info.base * 4 + info.offset + info.comp0 + i;
+      LLVMValueRef bits = emit_interp_samp(x, attr, mode, k);
+      comps[i] = info.is_float ? LLVMBuildBitCast(x->bld, bits,
+                                                  f32_type(x), "")
+                               : bits;
+      if (attr + 1 > x->interp_channels)
+         x->interp_channels = attr + 1;
+   }
+   def_set(x, &instr->def, comps, ncomp, info.is_float);
+}
+
+static void
+xlate_interp_deref_at_offset(struct lgpu_xlate *x,
+                             nir_intrinsic_instr *instr)
+{
+   struct interp_deref_info info;
+   if (!interp_deref_resolve(x, instr, "interp_deref_at_offset",
+                             &info))
+      return;
+   LLVMValueRef ox = def_comp_as(x, instr->src[1].ssa, 0, true);
+   LLVMValueRef oy = def_comp_as(x, instr->src[1].ssa, 1, true);
+   if (!ox || !oy) {
+      xlate_fail(x, "interp_deref_at_offset operand missing");
+      return;
+   }
+   ox = LLVMBuildBitCast(x->bld, ox, int_type(x, 32), "");
+   oy = LLVMBuildBitCast(x->bld, oy, int_type(x, 32), "");
+   const unsigned mode =
+      ((unsigned)info.mode0 & ~(LGPU_INTERP_MODE_CENTROID |
+                                LGPU_INTERP_MODE_AT_SAMPLE)) |
+      LGPU_INTERP_MODE_EXPLICIT;
+   const unsigned ncomp = instr->def.num_components;
+   LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < ncomp; i++) {
+      const unsigned attr = info.base * 4 + info.offset + info.comp0 + i;
+      LLVMValueRef bits = emit_interp_off(x, attr, mode, ox, oy);
+      comps[i] = info.is_float ? LLVMBuildBitCast(x->bld, bits,
+                                                  f32_type(x), "")
+                               : bits;
+      if (attr + 1 > x->interp_channels)
+         x->interp_channels = attr + 1;
+   }
+   def_set(x, &instr->def, comps, ncomp, info.is_float);
 }
 
 static void
@@ -3736,6 +3973,41 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    const unsigned comp0 = nir_intrinsic_component(instr);
    const unsigned mask = nir_intrinsic_write_mask(instr);
    nir_src *offset = nir_get_io_offset_src(instr);
+   /* gl_SampleMask (xlate B-OUT tail): emitted at the store site,
+    * in program order, as smaskwrite -- the interpreter records
+    * the words sequentially, so the last store wins per word,
+    * which is the native array-store semantics.  The word index
+    * rides the store's own offset (constant for the declared
+    * int[1] output at the supported sample counts, dynamic in
+    * general); the value is the store's source word.  This runs
+    * before the constant-offset refusal below: the mask output
+    * is the one FS output whose offset is a real operand. */
+   if (x->stage == MESA_SHADER_FRAGMENT &&
+       nir_intrinsic_io_semantics(instr).location ==
+          FRAG_RESULT_SAMPLE_MASK) {
+      LLVMValueRef idx;
+      if (nir_src_is_const(*offset)) {
+         idx = LLVMConstInt(int_type(x, 32),
+                            nir_src_as_uint(*offset), false);
+      } else {
+         idx = def_comp_as(x, offset->ssa, 0, false);
+         if (!idx) {
+            xlate_fail(x, "store_output sample-mask index missing");
+            return;
+         }
+      }
+      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+         if (!(mask & (1u << i)))
+            continue;
+         LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, i, false);
+         if (!v) {
+            xlate_fail(x, "store_output source missing");
+            return;
+         }
+         emit_smaskwrite(x, idx, v);
+      }
+      return;
+   }
    if (!nir_src_is_const(*offset) || nir_src_as_uint(*offset) != 0) {
       xlate_fail(x, "store_output with non-constant offset");
       return;
@@ -3781,11 +4053,10 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 
    /* Fragment outputs (xlate B-OUT generalized the S2 DATA0-only
     * surface): the color outputs FRAG_RESULT_DATA0..7 collect per
-    * slot, FRAG_RESULT_DEPTH collects as the fragment depth.
-    * FRAG_RESULT_STENCIL and FRAG_RESULT_SAMPLE_MASK keep
-    * declining below: no side of the model carries a
-    * shader-written stencil reference or sample mask today (the
-    * B-OUT tail, a named leftover in the landing record). */
+    * slot, FRAG_RESULT_DEPTH collects as the fragment depth,
+    * FRAG_RESULT_STENCIL collects as the shader-written stencil
+    * reference, and FRAG_RESULT_SAMPLE_MASK was emitted at the
+    * store site above as smaskwrite (xlate B-OUT tail). */
    const struct nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
    if (sem.location == FRAG_RESULT_DEPTH) {
       for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
@@ -3801,6 +4072,22 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          x->fs_depth_comp = i;
       }
       x->fs_depth_written = true;
+      return;
+   }
+   if (sem.location == FRAG_RESULT_STENCIL) {
+      for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+         if (!(mask & (1u << i)))
+            continue;
+         LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, i, false);
+         if (!v) {
+            xlate_fail(x, "store_output source missing");
+            return;
+         }
+         x->fs_stencil = v;
+         x->fs_stencil_def = instr->src[0].ssa;
+         x->fs_stencil_comp = i;
+      }
+      x->fs_stencil_written = true;
       return;
    }
    if (sem.location < FRAG_RESULT_DATA0 ||
@@ -6028,6 +6315,12 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    case nir_intrinsic_interp_deref_at_centroid:
       xlate_interp_deref_at_centroid(x, instr);
+      break;
+   case nir_intrinsic_interp_deref_at_sample:
+      xlate_interp_deref_at_sample(x, instr);
+      break;
+   case nir_intrinsic_interp_deref_at_offset:
+      xlate_interp_deref_at_offset(x, instr);
       break;
    case nir_intrinsic_store_output:
       xlate_store_output(x, instr);
@@ -8847,6 +9140,16 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
                v = rv;
          }
          emit_zwrite(x, LLVMBuildBitCast(x->bld, v, int_type(x, 32), ""));
+      }
+      if (x->fs_stencil_written) {
+         LLVMValueRef v = x->fs_stencil;
+         if (x->fs_stencil_def) {
+            LLVMValueRef rv = def_comp_as(x, x->fs_stencil_def,
+                                          x->fs_stencil_comp, false);
+            if (rv)
+               v = rv;
+         }
+         emit_stwrite(x, v);
       }
    }
    emit_endpgm(x);

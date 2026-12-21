@@ -3064,6 +3064,25 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
          w.interp_cent_dx[i] = cent_dx[i];
          w.interp_cent_dy[i] = cent_dy[i];
       }
+      /* Explicit evaluation points (xlate B-INTERPIDX): publish
+       * the launch's whole sample-position table for the EXPLICIT
+       * interp forms -- the same lp_lgpu_fs_sample_pos entries
+       * the AT_SAMPLE delta above is drawn from.  At coverage 1
+       * the single entry is (0,0): native applies no sample
+       * displacement there (lp_bld_interp.c gates every sample
+       * offset on coverage > 1), and the offset form's center
+       * displacement is likewise 0; at coverage > 1 it is 0.5
+       * (the native builder's gated pix_center_offset add). */
+      w.interp_samp_count =
+         nr_samples < LP_LGPU_MAX_SAMPLES ? nr_samples
+                                          : LP_LGPU_MAX_SAMPLES;
+      for (unsigned s = 0; s < w.interp_samp_count; s++) {
+         w.interp_samp_pos[s][0] = nr_samples > 1
+            ? lp_lgpu_fs_sample_pos[s][0] : 0.0f;
+         w.interp_samp_pos[s][1] = nr_samples > 1
+            ? lp_lgpu_fs_sample_pos[s][1] : 0.0f;
+      }
+      w.interp_off_cen = nr_samples > 1 ? 0.5f : 0.0f;
 
       const int rc = lp_lgpu_warp_run(&w, prog->words, prog->n_words);
       if (rc != 0) {
@@ -3131,9 +3150,26 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             }
          }
       }
+      /* Shader-written sample mask (gl_SampleMask, xlate B-OUT
+       * tail): the words the body recorded with smaskwrite, folded
+       * per sample -- a lane leaves sample s's mask when its
+       * written word 0 has bit s clear.  Unwritten lanes keep full
+       * coverage (native: the shader mask starts as the incoming
+       * coverage and the store ANDs into it, lp_state_fs.c). */
+      uint32_t smask[LP_MAX_SAMPLES];
+      for (unsigned s = 0; s < LP_MAX_SAMPLES; s++)
+         smask[s] = ~0u;
+      for (unsigned i = 0; i < 16; i++) {
+         if (!(w.smask_written[i] & 1u))
+            continue;
+         const uint32_t word0 = w.smask_value[i][0];
+         for (unsigned s = 0; s < nr_samples; s++)
+            if (!((word0 >> s) & 1u))
+               smask[s] &= ~(1u << i);
+      }
       uint32_t color_mask[LP_MAX_SAMPLES];
       for (unsigned s = 0; s < nr_samples; s++)
-         color_mask[s] = group_mask[s] & a2c_mask[s];
+         color_mask[s] = group_mask[s] & a2c_mask[s] & smask[s];
       if (zs_active) {
          const uint32_t alive = ~w.exec_killed & 0xFFFFu;
          if (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_LATE_TEST) {
@@ -3142,7 +3178,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             for (unsigned s = ls_begin; s < ls_end; s++) {
                uint32_t pm = 0;
                for (unsigned i = 0; i < 16; i++) {
-                  if (!((group_mask[s] & alive & a2c_mask[s]) & (1u << i)))
+                  if (!((group_mask[s] & alive & a2c_mask[s] &
+                         smask[s]) & (1u << i)))
                      continue;
                   const unsigned dx = (i & 1) + ((i & 4) >> 1);
                   const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
@@ -3169,7 +3206,20 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                           a0, dadx, dady, x, y, dx, dy, s, nr_samples,
                           &zs_env, context,
                           thread_data->raster_state.viewport_index);
-                  if (lp_lgpu_zs_test(&zs_env, facing != 0, z,
+                  /* A lane whose shader wrote the stencil
+                   * reference (stwrite) is tested against that
+                   * value for both faces: native replaces both
+                   * face references with the shader value
+                   * (lp_state_fs.c). */
+                  const struct lp_lgpu_zs_env *tenv = &zs_env;
+                  struct lp_lgpu_zs_env lane_env;
+                  if (w.stencil_written & (1u << i)) {
+                     lane_env = zs_env;
+                     lane_env.stencil_ref[0] = w.stencil_value[i];
+                     lane_env.stencil_ref[1] = w.stencil_value[i];
+                     tenv = &lane_env;
+                  }
+                  if (lp_lgpu_zs_test(tenv, facing != 0, z,
                                       word, word2, &ow, &ow2))
                      pm |= 1u << i;
                   /* The merged word is stored for every tested
@@ -3183,7 +3233,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             }
          } else {
             for (unsigned s = 0; s < nr_samples; s++)
-               color_mask[s] = group_mask[s] & alive & a2c_mask[s];
+               color_mask[s] = group_mask[s] & alive & a2c_mask[s] &
+                               smask[s];
             if ((lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST) &&
                 (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_LATE_WRITE)) {
                for (unsigned s = 0; s < nr_samples; s++) {

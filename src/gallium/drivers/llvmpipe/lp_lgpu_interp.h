@@ -32,6 +32,11 @@
 
 #define LP_LGPU_WARP_WIDTH 32
 #define LP_LGPU_MAX_OUTPUTS 8
+/* Sample counts (mirrors LP_MAX_SAMPLES in lp_limits.h) and the
+ * sample-mask word count they bound: the launch-published interp
+ * sample table and the smaskwrite capture are sized from these. */
+#define LP_LGPU_MAX_SAMPLES 8
+#define LP_LGPU_MAX_SMASK_WORDS ((LP_LGPU_MAX_SAMPLES + 31) / 32)
 #define LP_LGPU_SLM_APERTURE_BASE 0xFFFE0000u
 
 /* Memory fault access kinds recorded in fault_access (0 = none). */
@@ -268,6 +273,19 @@ struct lp_lgpu_warp_state {
    float depth_value[LP_LGPU_WARP_WIDTH];
    uint32_t depth_written;                    /**< per-lane bitmask */
 
+   /* Outputs captured from stwrite / smaskwrite (xlate B-OUT
+    * tail), indexed [lane] / [lane][word]: the shader-written
+    * stencil reference (recorded value & 0xFF) and the
+    * shader-written sample-mask words. The FS shim's late
+    * stencil test consumes stencil_value for lanes whose
+    * stencil_written bit is set; the commit ANDs smask_value
+    * words into the coverage of lanes whose smask_written
+    * word bit is set. */
+   uint32_t stencil_value[LP_LGPU_WARP_WIDTH];
+   uint32_t stencil_written;                  /**< per-lane bitmask */
+   uint32_t smask_value[LP_LGPU_WARP_WIDTH][LP_LGPU_MAX_SMASK_WORDS];
+   uint32_t smask_written[LP_LGPU_WARP_WIDTH]; /**< per-lane word bitmask */
+
    /* Interp channel (S2): coefficient triples per flat FS input
     * channel (attr = input_slot*4 + component, position slot
     * excluded — see isa/lgpu_isa.py enc_interp), plus the
@@ -308,6 +326,21 @@ struct lp_lgpu_warp_state {
    float interp_samp_dx, interp_samp_dy;
    float interp_cent_dx[LP_LGPU_WARP_WIDTH];
    float interp_cent_dy[LP_LGPU_WARP_WIDTH];
+   /* Explicit evaluation points (xlate B-INTERPIDX): the launch's
+    * sample-position table for INTERP_MODE_EXPLICIT | AT_SAMPLE --
+    * the same absolute in-pixel positions interp_samp_d* carries
+    * for the launch's own sample, published for every sample of
+    * the launch (interp_samp_count entries; a single-sample
+    * launch publishes one (0,0) entry, where native applies no
+    * sample displacement) -- and the center displacement for the
+    * EXPLICIT offset form (0.5 at coverage > 1, else 0: the
+    * native builder's gated pix_center_offset add). A launch
+    * that publishes no table leaves the count 0, and an explicit
+    * sample interp faults exactly as an interp with no launch
+    * state does. */
+   float interp_samp_pos[LP_LGPU_MAX_SAMPLES][2];
+   unsigned interp_samp_count;
+   float interp_off_cen;
 
    /* Resumable execution state (S4): lp_lgpu_warp_run_slice saves
     * the control state here at every suspension/return so a warp
