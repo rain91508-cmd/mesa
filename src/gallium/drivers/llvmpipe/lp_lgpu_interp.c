@@ -1829,8 +1829,18 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                    * offset before the same fma); the deltas are
                    * zero unless the FS shim set them for an MS
                    * variant, so single-sample evaluation is
-                   * unchanged. The perspective w below uses the
-                   * same moved point, as the native path does. */
+                   * unchanged. The plain (CENTER) path likewise
+                   * adds the launch's center displacement
+                   * (interp_off_cen): the setup frame is
+                   * pre-shifted to pixel centers only at
+                   * coverage 1 (lp_setup.c pixel_offset), so at
+                   * coverage > 1 the native builder adds
+                   * pix_center_offset for CENTER inputs itself
+                   * (lp_bld_interp.c attribs_update_simple) and
+                   * the op adds the shim-published equivalent
+                   * (xlate-mseval). The perspective w below uses
+                   * the same moved point, as the native path
+                   * does. */
                   if (mode & LGPU_INTERP_MODE_EXPLICIT) {
                      /* The evaluation point rides the staging
                       * registers (xlate B-INTERPIDX; the ISA spec
@@ -1862,6 +1872,9 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                   } else if (mode & LGPU_INTERP_MODE_CENTROID) {
                      px += w->interp_cent_dx[l];
                      py += w->interp_cent_dy[l];
+                  } else {
+                     px += w->interp_off_cen;
+                     py += w->interp_off_cen;
                   }
                   v = fmaf(w->interp_dadx[attr], px, w->interp_a0[attr]);
                   v = fmaf(w->interp_dady[attr], py, v);

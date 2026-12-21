@@ -2899,19 +2899,26 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * 205-257) -- the lowest-index covered sample's position, 0.5
     * (pix_center_offset) when every sample is covered, the
     * nonecovered position when none is. Plain (unqualified)
-    * inputs carry delta 0: the base point itself is their
-    * evaluation point, exactly as before MS support. That is the
-    * faithful choice, not an approximation -- at coverage 1 the
-    * native builder adds no mode offset at all (every offset in
-    * lp_bld_interp.c is gated on coverage_samples > 1), so the
-    * base point is the native point on the shared planes; and
-    * the qualifier displacements are the only per-mode
-    * displacements the native MS path applies on top of that
-    * same base. The launch therefore leaves both channels zero
-    * at coverage 1 even though the position table's single
-    * entry is the center: a 0.5 delta there would move
-    * single-sample CENTROID/AT_SAMPLE evaluations off the
-    * native point. */
+    * inputs take the launch's center displacement
+    * (interp_off_cen, published below): the setup frame the
+    * coefficient planes live in is pre-shifted to pixel centers
+    * only at coverage 1 (lp_setup.c:632 pixel_offset =
+    * !multisample && half_pixel_center ? 0.5 : 0, applied when
+    * the setup snaps vertex positions), so at coverage 1 the
+    * base point (integer index, displacement 0) IS the center,
+    * while at coverage > 1 the frame is unshifted and the
+    * native builder adds pix_center_offset (0.5) for CENTER
+    * inputs on top of the integer offset (lp_bld_interp.c
+    * attribs_update_simple) -- the op adds the same 0.5
+    * through interp_off_cen. (Corrected 2026-12-21,
+    * xlate-mseval: the original text here claimed delta 0 was
+    * the faithful choice at every coverage; that overlooked
+    * the pixel_offset frame flip and evaluated plain inputs
+    * at the pixel corner under MS.) The launch therefore
+    * leaves both qualifier channels zero at coverage 1 even
+    * though the position table's single entry is the center:
+    * a 0.5 delta there would move single-sample
+    * CENTROID/AT_SAMPLE evaluations off the native point. */
    const bool per_sample = lp_lgpu_fs_min_samples > 1;
    /* Gates B-EPI: the per-output epilogue descriptors, resolved
     * once per launch from the variant key's blend state. */
@@ -3072,7 +3079,9 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
        * displacement there (lp_bld_interp.c gates every sample
        * offset on coverage > 1), and the offset form's center
        * displacement is likewise 0; at coverage > 1 it is 0.5
-       * (the native builder's gated pix_center_offset add). */
+       * (the native builder's gated pix_center_offset add).
+       * The plain (CENTER) interp form consumes
+       * interp_off_cen too (xlate-mseval). */
       w.interp_samp_count =
          nr_samples < LP_LGPU_MAX_SAMPLES ? nr_samples
                                           : LP_LGPU_MAX_SAMPLES;

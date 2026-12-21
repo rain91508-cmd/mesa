@@ -50,9 +50,13 @@ void LLVMInitializeRISCVAsmParser(void);
  * flight on this thread, published by the lp_state_fs.c install
  * sites (which own the key) around lp_lgpu_translate_nir() through
  * lp_lgpu_translate_set_fs_multisample().  The translator proper is
- * key-agnostic; this one fact is the input to the B-DERIV gate in
- * xlate_deriv (a derivative of a texture sample under a multisample
- * launch is outside the subset -- see the xlate-derivtxd record). */
+ * key-agnostic; this one fact is the input to
+ * xlate_load_fragcoord's z/w evaluation point (xlate-mseval:
+ * under a multisample launch the position planes live in the
+ * unshifted setup frame, so z/w take the center displacement the
+ * native builder adds).  It was also the key of the B-DERIV
+ * multisample gate in xlate_deriv, removed by xlate-mseval once
+ * the interp CENTER point was fixed at the source. */
 static _Thread_local bool lp_lgpu_fs_multisample_hint;
 
 void
@@ -198,9 +202,6 @@ struct lgpu_def {
    unsigned bit_size;
    bool is_float;
    bool valid;
-   /* The value derives from a texture instruction's result
-    * (compute_tex_derived): the B-DERIV multisample gate reads it. */
-   bool tex_derived;
 };
 
 struct lgpu_xlate {
@@ -1976,12 +1977,15 @@ param_f32(struct lgpu_xlate *x, unsigned byte_off)
 }
 
 /* gl_FragCoord (S5), reproducing llvmpipe's lp_bld_interp.c exactly:
- * chan 0/1 are the pixel coords + 0.5 (interp_attrib's pixoff form),
+ * chan 0/1 are the pixel coords + the evaluation offset (0.5, or
+ * the iteration's sample position in a per-sample launch),
  * chan 2/3 are interp_attrib_linear over the position slot's z/w
- * plane coefficients -- NO perspective divide. The coefficients are
- * the six f32 at param byte offset LGPU_PARAM_FS_POS_W*4, filled
- * by the FS shim from the JIT a0/dadx/dady arrays (coefficient
- * indices 2 and 3). pxf/pyf are the fcvt'd pix.x/pix.y CSRs. */
+ * plane coefficients -- NO perspective divide -- evaluated at
+ * their own frame-relative points (see the z/w comment in the
+ * body). The coefficients are the six f32 at param byte offset
+ * LGPU_PARAM_FS_POS_W*4, filled by the FS shim from the JIT
+ * a0/dadx/dady arrays (coefficient indices 2 and 3). pxf/pyf are
+ * the fcvt'd pix.x/pix.y CSRs. */
 /* One component of the launch's sample position for the current
  * SAMPLEID: a select chain over the published table (see
  * lp_lgpu_translate_set_fs_sample_pos).  Shared by
@@ -2034,15 +2038,35 @@ xlate_load_fragcoord(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       off_x = LLVMConstReal(f32_type(x), 0.5);
       off_y = LLVMConstReal(f32_type(x), 0.5);
    }
+   /* The z/w planes live in the setup frame (PARAM_FS_POS_W
+    * carries the raw setup coefficients), so their evaluation
+    * point is frame-relative (xlate-mseval): z takes the
+    * iteration's sample position in a per-sample launch and the
+    * center displacement otherwise; w takes the center
+    * displacement in every launch -- the native builder's
+    * points for position chans 2/3 (lp_bld_interp.c
+    * attribs_update_simple: chan 2 follows sample_id, chan 3
+    * only ever gets pix_center_offset).  The center displacement
+    * is 0.5 under a multisample key and 0 at coverage 1, where
+    * the frame is pre-shifted to pixel centers (lp_setup.c
+    * pixel_offset). */
+   const LLVMValueRef cen = LLVMConstReal(
+      f32_type(x), lp_lgpu_fs_multisample_hint ? 0.5 : 0.0);
+   LLVMValueRef zx = per_sample ? off_x : cen;
+   LLVMValueRef zy = per_sample ? off_y : cen;
+   LLVMValueRef zpx = LLVMBuildFAdd(x->bld, pxf, zx, "");
+   LLVMValueRef zpy = LLVMBuildFAdd(x->bld, pyf, zy, "");
+   LLVMValueRef wpx = LLVMBuildFAdd(x->bld, pxf, cen, "");
+   LLVMValueRef wpy = LLVMBuildFAdd(x->bld, pyf, cen, "");
    LLVMValueRef all[4];
    all[0] = LLVMBuildFAdd(x->bld, pxf, off_x, "");
    all[1] = LLVMBuildFAdd(x->bld, pyf, off_y, "");
-   all[2] = emit_fma(x, param_f32(x, base + 4), pxf,
+   all[2] = emit_fma(x, param_f32(x, base + 4), zpx,
                        param_f32(x, base + 0));
-   all[2] = emit_fma(x, param_f32(x, base + 8), pyf, all[2]);
-   all[3] = emit_fma(x, param_f32(x, base + 16), pxf,
+   all[2] = emit_fma(x, param_f32(x, base + 8), zpy, all[2]);
+   all[3] = emit_fma(x, param_f32(x, base + 16), wpx,
                        param_f32(x, base + 12));
-   all[3] = emit_fma(x, param_f32(x, base + 20), pyf, all[3]);
+   all[3] = emit_fma(x, param_f32(x, base + 20), wpy, all[3]);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned i = 0; i < ncomp; i++)
       comps[i] = all[comp0 + i];
@@ -6257,27 +6281,6 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 static void
 xlate_deriv(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool is_y)
 {
-   /* B-DERIV multisample gate: under a multisample launch the
-    * shim's varying-evaluation point sits at the sample position,
-    * not the pixel centre, and for this population's 1:1 texture
-    * mapping that point straddles NEAREST texel boundaries; the
-    * tex service's two quads then resolve the boundary
-    * inconsistently and the sampled operand itself carries
-    * +-1-texel noise, which the derivative amplifies into a
-    * divergence (measured in the xlate-derivtxd record: the
-    * operand values are wrong before any shuffle runs, in the
-    * multisample launch only).  A derivative of an interpolated
-    * input carries no such operand and translates.  Refuse the
-    * shape exactly here; the variant falls back to the native
-    * JIT, as it did before B-DERIV. */
-   if (x->stage == MESA_SHADER_FRAGMENT &&
-       lp_lgpu_fs_multisample_hint &&
-       instr->src[0].ssa->index < LGPU_MAX_DEFS &&
-       x->defs[instr->src[0].ssa->index].tex_derived) {
-      xlate_fail(x, "derivative of a texture sample under a "
-                    "multisample launch outside subset");
-      return;
-   }
    if (instr->def.bit_size != 32 || instr->def.num_components > 4) {
       xlate_fail(x, "deriv width outside subset");
       return;
@@ -9670,55 +9673,6 @@ lgpu_inline_prepass_safe(nir_shader *nir)
    return true;
 }
 
-struct tex_taint_chk {
-   struct lgpu_xlate *x;
-   bool tainted;
-};
-
-static bool
-tex_taint_src_cb(nir_src *src, void *state)
-{
-   struct tex_taint_chk *chk = state;
-   nir_def *d = src->ssa;
-   if (d && d->index < LGPU_MAX_DEFS &&
-       chk->x->defs[d->index].tex_derived)
-      chk->tainted = true;
-   return true;
-}
-
-/* Mark every SSA def whose value derives from a texture
- * instruction's result, through ALU moves/compositions and phis
- * (a fixpoint: phi sources can be defined later in the walk).
- * Consumed by the B-DERIV multisample gate in xlate_deriv. */
-static void
-compute_tex_derived(struct lgpu_xlate *x, nir_function_impl *impl)
-{
-   bool changed = true;
-   while (changed) {
-      changed = false;
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            nir_def *dest = nir_instr_def(instr);
-            if (!dest || dest->index >= LGPU_MAX_DEFS ||
-                x->defs[dest->index].tex_derived)
-               continue;
-            bool tainted = instr->type == nir_instr_type_tex;
-            if (!tainted &&
-                (instr->type == nir_instr_type_alu ||
-                 instr->type == nir_instr_type_phi)) {
-               struct tex_taint_chk chk = { x, false };
-               nir_foreach_src(instr, tex_taint_src_cb, &chk);
-               tainted = chk.tainted;
-            }
-            if (tainted) {
-               x->defs[dest->index].tex_derived = true;
-               changed = true;
-            }
-         }
-      }
-   }
-}
-
 /* B-FSSMALL: lower demote_if(cond) to a genuine NIR if whose then
  * arm holds the unconditional demote.  The SPIR-V frontend emits
  * the predicated form precisely to avoid the if, but this
@@ -9890,7 +9844,6 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
    x->have_divergence = true;
 
    x->defs = calloc(LGPU_MAX_DEFS, sizeof(struct lgpu_def));
-   compute_tex_derived(x, impl);
    x->ctx = LLVMContextCreate();
    x->mod = LLVMModuleCreateWithNameInContext("lgpu_shader", x->ctx);
    LLVMSetTarget(x->mod, "riscv32-unknown-elf");
