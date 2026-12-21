@@ -450,6 +450,13 @@ lp_lgpu_fs_cbuf_format_supported(enum pipe_format fmt)
     * commit skips it), so it is inside the envelope by construction. */
    if (fmt == PIPE_FORMAT_NONE)
       return true;
+   /* R11G11B10_FLOAT: the non-PLAIN member of native's
+    * format_expands_to_float_soa class.  Its blend-domain
+    * conversions are transcribed in the pack substrate below
+    * (lp_lgpu_float_to_smallfloat / lp_lgpu_smallfloat_to_float),
+    * so the format is inside the envelope. */
+   if (fmt == PIPE_FORMAT_R11G11B10_FLOAT)
+      return true;
    const struct util_format_description *desc =
       util_format_description(fmt);
    if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
@@ -1014,6 +1021,11 @@ lp_lgpu_srgb_manual_class(const struct util_format_description *desc)
 /*   iround, saturating pack -- so NaN and x < -1 land on -128,       */
 /*   where the util pack clamps to -127.                              */
 /*                                                                    */
+/* - PIPE_FORMAT_R11G11B10_FLOAT (the non-PLAIN smallfloat class):  */
+/*   gallivm converts with lp_build_float_to_smallfloat /           */
+/*   lp_build_smallfloat_to_float (a truncating pack), where the    */
+/*   util helpers round to nearest-even -- transcribed below.       */
+/*                                                                    */
 /* Formats outside these classes keep the util pack: their dense      */
 /* sweeps are bit-identical on both arms.                             */
 /* ------------------------------------------------------------------ */
@@ -1070,6 +1082,164 @@ lp_lgpu_pack_snorm8(float x)
    return (uint32_t)v & 0xffu;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Packed smallfloat (xlate B10G11R11, 2026-12-21): the conversions   */
+/* gallivm builds for PIPE_FORMAT_R11G11B10_FLOAT, the                */
+/* format_expands_to_float_soa member whose layout is not PLAIN.      */
+/* Native converts the destination to the blend domain with           */
+/* lp_build_r11g11b10_to_float and back with                          */
+/* lp_build_float_to_r11g11b10 (lp_bld_format_float.c; called from    */
+/* convert_to_blend_type / convert_from_blend_type in lp_state_fs.c)  */
+/* -- NOT with the util_format helpers: lp_build_float_to_smallfloat  */
+/* rounds towards zero (it masks the excess mantissa bits and never   */
+/* adds a rounding bias), where util's f32_to_uf11 / f32_to_uf10      */
+/* round to nearest-even via _mesa_lroundevenf.  The two disagree      */
+/* wherever the dropped bits reach half an ulp, so -- as with the      */
+/* other pack-substrate classes -- the native construction is         */
+/* transcribed here.  The format has no alpha channel: the native     */
+/* unpack sets the blend domain's alpha to one ("Just set alpha to    */
+/* one", lp_bld_format_float.c).                                      */
+/* ------------------------------------------------------------------ */
+
+/* lp_build_float_to_smallfloat (lp_bld_format_float.c), the
+ * has_sign == false instantiation gallivm builds for both field
+ * widths of this format (exponent_bits == 5 throughout): the
+ * component is returned already placed at mantissa_start. */
+static uint32_t
+lp_lgpu_float_to_smallfloat(float src, unsigned mantissa_bits,
+                            unsigned mantissa_start)
+{
+   const unsigned exponent_bits = 5;
+   const unsigned exponent_start = mantissa_start + mantissa_bits;
+   uint32_t src_bits;
+   memcpy(&src_bits, &src, sizeof src_bits);
+
+   /* clamp to pos range (can still have sign bit if NaN or
+    * negative zero); the NaN/Inf result is selected below, so the
+    * clamped value only shapes the ordinary path. */
+   const float clamped = src > 0.0f ? src : 0.0f;
+   uint32_t rescale;
+   memcpy(&rescale, &clamped, sizeof rescale);
+   /* get rid of excess mantissa bits and the sign bit */
+   rescale &= ~((1u << (23 - mantissa_bits)) - 1) & 0x7fffffffu;
+
+   /* largest non-infinity number, as an int pattern */
+   const uint32_t small_max =
+      ((127u + ((1u << (exponent_bits - 1)) - 1)) << 23) |
+      (((1u << mantissa_bits) - 1) << (23 - mantissa_bits));
+   /* clamp to max value (the integer min of lp_build_min: both
+    * patterns are non-negative, so signed and unsigned agree) */
+   int32_t normal =
+      (int32_t)(rescale < small_max ? rescale : small_max);
+   /* bias the exponent (and denormalize if necessary) */
+   normal -= (int32_t)((127u - ((1u << (exponent_bits - 1)) - 1))
+                       << 23);
+   if (normal <= (int32_t)0x007fffffu) {
+      /* denorm (or zero): the magic add shifts the mantissa bits
+       * to the right position; denorm_scale is the smallest normal
+       * number of the rescaled frame. */
+      const uint32_t denorm_scale_bits =
+         (127u - ((1u << (exponent_bits - 1)) - 2)) << 23;
+      float denorm_scale, rescale_f;
+      memcpy(&denorm_scale, &denorm_scale_bits, sizeof denorm_scale);
+      memcpy(&rescale_f, &rescale, sizeof rescale_f);
+      const float sum = rescale_f + denorm_scale;
+      uint32_t denorm;
+      memcpy(&denorm, &sum, sizeof denorm);
+      normal = (int32_t)(denorm & 0x007fffffu);
+   }
+
+   /* handle nan/inf cases: -Inf -> 0, +Inf -> +Inf, +-NaN -> +NaN
+    * (is_inf compares the unclamped source bits, sign included, so
+    * -Inf takes the ordinary path on the clamped zero). */
+   const bool is_nan = (src_bits & 0x7fffffffu) > 0x7f800000u;
+   const bool is_inf = src_bits == 0x7f800000u;
+   uint32_t res;
+   if (is_nan || is_inf)
+      res = (((1u << exponent_bits) - 1) << 23) |
+            (is_nan ? (1u << 22) : 0u);
+   else
+      res = (uint32_t)normal;
+
+   /* mask off excess bits */
+   res &= ((1u << (mantissa_bits + exponent_bits)) - 1)
+          << (23 - mantissa_bits);
+   /* shift to final position */
+   if (exponent_start < 23)
+      res >>= 23 - exponent_start;
+   else
+      res <<= exponent_start - 23;
+   return res;
+}
+
+/* lp_build_smallfloat_to_float (lp_bld_format_float.c), the
+ * has_sign == false instantiation: the component is extracted from
+ * its place at mantissa_start in the packed word. */
+static float
+lp_lgpu_smallfloat_to_float(uint32_t src, unsigned mantissa_bits,
+                            unsigned mantissa_start)
+{
+   const unsigned exponent_bits = 5;
+   const unsigned exponent_start = mantissa_start + mantissa_bits;
+
+   /* extract the component to "float position" (the arithmetic
+    * shift gallivm builds can only smear ones above the field,
+    * which the mask below removes, so the logical shift agrees) */
+   if (exponent_start < 23)
+      src <<= 23 - exponent_start;
+   else
+      src >>= exponent_start - 23;
+   const uint32_t srcabs = src &
+      (((1u << (mantissa_bits + exponent_bits)) - 1)
+       << (23 - mantissa_bits));
+
+   uint32_t res;
+   if (srcabs < (1u << 23)) {
+      /* denorm (or zero): or the magic exponent into the mantissa
+       * (as int), then subtract it (as float) */
+      const uint32_t magic =
+         (127u - ((1u << (exponent_bits - 1)) - 2)) << 23;
+      const uint32_t denorm_bits = srcabs | magic;
+      float denorm, magic_f;
+      memcpy(&denorm, &denorm_bits, sizeof denorm);
+      memcpy(&magic_f, &magic, sizeof magic_f);
+      denorm -= magic_f;
+      memcpy(&res, &denorm, sizeof res);
+   } else {
+      /* normals, Infs, NaNs: fix up the exponent */
+      uint32_t normal = srcabs +
+         ((127u - ((1u << (exponent_bits - 1)) - 1)) << 23);
+      if (srcabs >= (((1u << exponent_bits) - 1) << 23))
+         normal |= 0x7f800000u;
+      res = normal;
+   }
+   float f;
+   memcpy(&f, &res, sizeof f);
+   return f;
+}
+
+/* The R11G11B10_FLOAT pack: one 32-bit texel, three smallfloat
+ * fields placed by the channel descriptions (mantissa width is
+ * size - exponent width throughout this format). */
+static void
+lp_lgpu_pack_r11g11b10(const uint32_t *rgba, uint8_t *dst)
+{
+   const struct util_format_description *desc =
+      util_format_description(PIPE_FORMAT_R11G11B10_FLOAT);
+   uint32_t word = 0;
+   for (unsigned c = 0; c < 4; c++) {
+      if (desc->swizzle[c] > PIPE_SWIZZLE_W)
+         continue;
+      const struct util_format_channel_description *ch =
+         &desc->channel[desc->swizzle[c]];
+      float v;
+      memcpy(&v, &rgba[c], sizeof v);
+      word |= lp_lgpu_float_to_smallfloat(v, ch->size - 5, ch->shift);
+   }
+   memcpy(dst, &word, sizeof word);
+}
+
 static void
 lp_lgpu_pack_rgba(enum pipe_format fmt, uint8_t *dst,
                   const void *rgba_words)
@@ -1077,6 +1247,10 @@ lp_lgpu_pack_rgba(enum pipe_format fmt, uint8_t *dst,
    const uint32_t *rgba = (const uint32_t *)rgba_words;
    const struct util_format_description *desc =
       util_format_description(fmt);
+   if (fmt == PIPE_FORMAT_R11G11B10_FLOAT) {
+      lp_lgpu_pack_r11g11b10(rgba, dst);
+      return;
+   }
    if (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB &&
        lp_lgpu_srgb_manual_class(desc)) {
       uint32_t word = 0;
@@ -2201,7 +2375,8 @@ lp_lgpu_blend_type(const struct util_format_description *desc,
 {
    if (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB) {
       /* format_expands_to_float_soa: sRGB (the R11G11B10_FLOAT
-       * member of that class is refused at the gate). */
+       * member of that class takes the float path with its own
+       * transcribed conversions, in the pack substrate below). */
       bt->floating = true;
       bt->sign = true;
       bt->norm = false;
@@ -2380,7 +2555,24 @@ lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
       for (unsigned j = 0; j < e->nr_channels; j++) {
          const uint32_t raw = lp_lgpu_texel_channel(texel,
                                                     &desc->channel[j]);
-         if (desc->channel[j].size == 32) {
+         if (e->fmt == PIPE_FORMAT_R11G11B10_FLOAT) {
+            /* The packed smallfloat class: the destination fields
+             * are 11/10-bit unsigned floats, converted with the
+             * transcribed lp_build_r11g11b10_to_float; the format
+             * has no alpha channel and the native unpack sets the
+             * blend domain's alpha to one, so the padded slot
+             * takes one rather than a field conversion. */
+            if (j < desc->nr_channels) {
+               uint32_t texel_word;
+               memcpy(&texel_word, texel, sizeof texel_word);
+               const struct util_format_channel_description *ch =
+                  &desc->channel[j];
+               c.dst[j].f = lp_lgpu_smallfloat_to_float(
+                  texel_word, ch->size - 5, ch->shift);
+            } else {
+               c.dst[j].f = 1.0f;
+            }
+         } else if (desc->channel[j].size == 32) {
             memcpy(&c.dst[j].f, &raw, sizeof raw);
          } else {
             c.dst[j].f = lp_lgpu_half_to_float(raw);
