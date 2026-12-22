@@ -4032,16 +4032,50 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       return;
    }
-   if (!nir_src_is_const(*offset) || nir_src_as_uint(*offset) != 0) {
+   /* The io offset selects the array element in channel units
+    * (xlate B-OUTARRAY): nir_lower_io builds it as index
+    * arithmetic (0 + (0 << 2) for element 0 of a vec4 array), so
+    * fold it with const_eval_u64 exactly as xlate_load_input
+    * does instead of accepting only a bare load_const 0.  A
+    * dynamic offset (runtime-indexed output array) still
+    * declines: the collection model below is immediate-indexed.
+    * A non-slot-aligned offset declines too: the component
+    * field carries the within-slot part, so an offset that is
+    * not a multiple of 4 names a shape this carriage does not
+    * express. */
+   uint64_t io_off_val;
+   if (!const_eval_u64(offset->ssa, 0, &io_off_val)) {
       xlate_fail(x, "store_output with non-constant offset");
       return;
    }
+   if (io_off_val % 4 != 0) {
+      xlate_fail(x, "store_output offset not slot-aligned");
+      return;
+   }
+   if (io_off_val / 4 >= LGPU_MAX_SLOTS) {
+      xlate_fail(x, "store_output slot/bit_size out of subset");
+      return;
+   }
+   const unsigned io_slot = (unsigned)(io_off_val / 4);
    if (base >= LGPU_MAX_SLOTS || nir_src_bit_size(instr->src[0]) != 32) {
       xlate_fail(x, "store_output slot/bit_size out of subset");
       return;
    }
 
    if (x->stage == MESA_SHADER_VERTEX) {
+      /* B-OUTARRAY named decision: the VS branch does NOT admit
+       * a nonzero io offset.  No VS store_output declines in the
+       * census population or anywhere in the full CI set, so a
+       * VS array-element store (slot = base + io_slot in the
+       * record, nr_output_slots extended) would be an
+       * unexercised widening with no directed population to
+       * prove it against; it keeps declining until a population
+       * prices it.  A folded offset of 0 is the identical store
+       * the old bare-load_const-0 gate admitted. */
+      if (io_slot != 0) {
+         xlate_fail(x, "store_output VS array offset out of subset");
+         return;
+      }
       /* VS outputs are raw 32-bit record slots, laid out exactly as
        * the native draw codegen lays them into the vertex_header
        * data[] slots: each component is stored in the output's own
@@ -4083,6 +4117,10 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
     * store site above as smaskwrite (xlate B-OUT tail). */
    const struct nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
    if (sem.location == FRAG_RESULT_DEPTH) {
+      if (io_slot != 0) {
+         xlate_fail(x, "store_output depth/stencil with offset");
+         return;
+      }
       for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
          if (!(mask & (1u << i)))
             continue;
@@ -4099,6 +4137,10 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    if (sem.location == FRAG_RESULT_STENCIL) {
+      if (io_slot != 0) {
+         xlate_fail(x, "store_output depth/stencil with offset");
+         return;
+      }
       for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
          if (!(mask & (1u << i)))
             continue;
@@ -4119,7 +4161,17 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_fail(x, "store_output to non-DATA0 FS output");
       return;
    }
-   const unsigned slot = sem.location - FRAG_RESULT_DATA0;
+   /* Array element slot (B-OUTARRAY): an output array declared
+    * at DATA0 stores element k at DATA0 + k, so the collection
+    * slot is the location slot plus the folded io offset.  A
+    * slot beyond DATA7 declines; the dual-source split below
+    * then refuses a blend index of 1 on any nonzero slot,
+    * array element included. */
+   const unsigned slot = sem.location - FRAG_RESULT_DATA0 + io_slot;
+   if (slot >= LGPU_MAX_OUTPUTS) {
+      xlate_fail(x, "store_output FS slot beyond DATA7");
+      return;
+   }
    LLVMValueRef *col = x->fs_color[slot];
    nir_def **col_def = x->fs_color_def[slot];
    unsigned *col_comp = x->fs_color_comp[slot];
