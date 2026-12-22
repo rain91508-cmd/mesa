@@ -221,6 +221,7 @@ struct lgpu_xlate {
    int8_t in_interp_mode[LGPU_MAX_SLOTS];
    bool in_is_position[LGPU_MAX_SLOTS];
    bool in_is_float[LGPU_MAX_SLOTS];
+   bool in_is_double[LGPU_MAX_SLOTS];
    bool out_is_float[LGPU_MAX_SLOTS];
    unsigned interp_channels;
    unsigned nr_input_slots;
@@ -3698,7 +3699,8 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    const unsigned base = nir_intrinsic_base(instr);
    const unsigned comp0 = nir_intrinsic_component(instr);
    const unsigned ncomp = instr->def.num_components;
-   if (base >= LGPU_MAX_SLOTS || instr->def.bit_size != 32) {
+   if (base >= LGPU_MAX_SLOTS ||
+       (instr->def.bit_size != 32 && instr->def.bit_size != 64)) {
       xlate_fail(x, "load_input slot/bit_size out of subset");
       return;
    }
@@ -3719,6 +3721,15 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
 
    if (x->stage == MESA_SHADER_VERTEX) {
+      if (instr->def.bit_size == 64) {
+         /* B-F64IN is FS-only: the VS record load below is f32 per
+          * channel and no VS 64-bit load_input decline exists in
+          * the census population to prove a paired-channel record
+          * load against; it keeps declining until a population
+          * prices it. */
+         xlate_fail(x, "load_input 64-bit VS input out of subset");
+         return;
+      }
       /* a1 = attribute record base; one vec4 slot per input slot,
        * stride 16 bytes (ISA section 9 marshaling contract). */
       if (io_offset % 4 != 0) {
@@ -3742,6 +3753,10 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 
    /* Fragment: the position slot is gl_FragCoord (S5). */
    if (x->in_is_position[base]) {
+      if (instr->def.bit_size == 64) {
+         xlate_fail(x, "load_input 64-bit position out of subset");
+         return;
+      }
       if (io_offset != 0) {
          xlate_fail(x, "load_input of position with offset");
          return;
@@ -3761,6 +3776,61 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    const bool is_float = x->in_is_float[member_slot];
+   if (instr->def.bit_size == 64) {
+      /* 64-bit FS input (xlate B-F64IN): a double component
+       * occupies two adjacent interp channels (lo, hi) of its
+       * slot -- component 0 is channels 0,1 and component 2 is
+       * channels 2,3 -- and the varying data arrives through the
+       * native producer + rasterizer path exactly as for admitted
+       * FSs, so the coefficient a0 words already carry the two
+       * halves in channel order.  FLAT interp returns the a0 bits
+       * untouched per channel (lp_lgpu_interp.c), so admission is
+       * two emit_interp calls packed lo | hi<<32 into the f64
+       * def.  Flat-only is complete, not partial: Vulkan forbids
+       * interpolating 64-bit varyings, so every legal shader is
+       * flat by construction and a non-flat double input stays
+       * refused.  The refusals below keep the boundary exact:
+       * only a declared double leaf (an int64 input is a different
+       * unpopulated shape), a slot-aligned io offset, an even
+       * component whose components fit the slot (a dvec3/dvec4
+       * spanning slots is unpopulated), and channels inside the
+       * 128-channel coefficient carriage the FS shim publishes. */
+      if (!x->in_is_double[member_slot]) {
+         xlate_fail(x, "load_input 64-bit non-double FS input");
+         return;
+      }
+      if (!(mode & LGPU_INTERP_MODE_FLAT)) {
+         xlate_fail(x, "load_input of non-flat 64-bit FS input");
+         return;
+      }
+      if (io_offset % 4 != 0 || comp0 % 2 != 0 ||
+          comp0 + 2 * ncomp > 4) {
+         xlate_fail(x, "load_input 64-bit component out of subset");
+         return;
+      }
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      for (unsigned i = 0; i < ncomp; i++) {
+         const unsigned attr = base * 4 + io_offset + comp0 + 2 * i;
+         if (attr + 2 > 128) {
+            xlate_fail(x,
+                       "load_input 64-bit channel beyond interp carriage");
+            return;
+         }
+         LLVMValueRef lo = emit_interp(x, attr, (unsigned)mode);
+         LLVMValueRef hi = emit_interp(x, attr + 1, (unsigned)mode);
+         LLVMValueRef bits = LLVMBuildOr(
+            x->bld, LLVMBuildZExt(x->bld, lo, i64, ""),
+            LLVMBuildShl(x->bld, LLVMBuildZExt(x->bld, hi, i64, ""),
+                         LLVMConstInt(i64, 32, false), ""),
+            "");
+         comps[i] = LLVMBuildBitCast(
+            x->bld, bits, LLVMDoubleTypeInContext(x->ctx), "");
+         if (attr + 2 > x->interp_channels)
+            x->interp_channels = attr + 2;
+      }
+      def_set(x, &instr->def, comps, ncomp, true);
+      return;
+   }
    if (!is_float && !(mode & LGPU_INTERP_MODE_FLAT)) {
       /* Integer varyings are only ever flat; a non-flat integer
        * input has no interpolation semantics to implement. */
@@ -8331,6 +8401,10 @@ collect_io_leaf(struct lgpu_xlate *x, nir_variable *var,
    if (is_in) {
       x->in_is_float[slot] =
          bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16;
+      /* 64-bit float inputs (xlate B-F64IN): recorded separately
+       * because in_is_float drives the 32-bit interp path; a double
+       * leaf is not-float there and its load packs two channels. */
+      x->in_is_double[slot] = bt == GLSL_TYPE_DOUBLE;
       if (x->stage != MESA_SHADER_FRAGMENT)
          return;
       unsigned mode = 0;
