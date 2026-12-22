@@ -452,6 +452,35 @@ lp_lgpu_desc_format(enum pipe_format format)
    }
 }
 
+/* Descriptor dimensions are shader-visible view texels.  The
+ * native dynamic state carries resource pixel dimensions, and
+ * gallivm's size/image paths convert them with
+ * lp_build_scale_view_dims(): ceil(dim / resource block) *
+ * view block, independently per axis.  Mirror that conversion
+ * at publication time so dquery SIZE and the host bounds
+ * checks consume the same view dimensions.  This is the
+ * identity when the view and resource formats agree (and,
+ * more generally, whenever their block dimensions agree). */
+static uint32_t
+lp_lgpu_scale_view_dim(const struct lp_static_texture_state *st,
+                       uint32_t dim, bool height)
+{
+   if (st->res_format == st->format)
+      return dim;
+
+   const struct util_format_description *res_desc =
+      util_format_description(st->res_format);
+   const struct util_format_description *view_desc =
+      util_format_description(st->format);
+   const uint32_t res_block = height ? res_desc->block.height
+                                     : res_desc->block.width;
+   const uint32_t view_block = height ? view_desc->block.height
+                                      : view_desc->block.width;
+   if (res_block == view_block)
+      return dim;
+   return DIV_ROUND_UP(dim, res_block) * view_block;
+}
+
 /* (The NaN-box helpers that used to sit here are gone with the
  * RV32/Zfinx pivot: group values are raw 32-bit patterns in the
  * x registers, converted by lp_lgpu_f32_from_bits /
@@ -2149,8 +2178,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                   return false;
                d->row_stride = jt->row_stride[0];
                d->img_stride = jt->img_stride[0];
-               d->width = jt->width ? jt->width : 1;
-               d->height = jt->height ? jt->height : 1;
+               d->width = lp_lgpu_scale_view_dim(
+                  st, jt->width ? jt->width : 1, false);
+               d->height = lp_lgpu_scale_view_dim(
+                  st, jt->height ? jt->height : 1, true);
                d->depth = jt->depth;
                d->format = lp_lgpu_desc_format(st->format);
                d->target = entry_target;
@@ -2181,8 +2212,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                   return false;
                d->row_stride = jt->row_stride[l];
                d->img_stride = jt->img_stride[l];
-               d->width = jt->width >> l ? jt->width >> l : 1;
-               d->height = jt->height >> l ? jt->height >> l : 1;
+               d->width = lp_lgpu_scale_view_dim(
+                  st, jt->width >> l ? jt->width >> l : 1, false);
+               d->height = lp_lgpu_scale_view_dim(
+                  st, jt->height >> l ? jt->height >> l : 1, true);
                d->depth = target == PIPE_TEXTURE_3D
                              ? (jt->depth >> l ? jt->depth >> l : 1)
                              : jt->depth;
@@ -2381,8 +2414,9 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                return false;
             d->row_stride = ji->row_stride;
             d->img_stride = ji->img_stride;
-            d->width = ji->width;
-            d->height = ji->height ? ji->height : 1;
+            d->width = lp_lgpu_scale_view_dim(st, ji->width, false);
+            d->height = lp_lgpu_scale_view_dim(
+               st, ji->height ? ji->height : 1, true);
             d->depth = ji->depth ? ji->depth : 1;
             d->format = lp_lgpu_desc_format(st->format);
             d->target = slot->shader_target
@@ -2540,8 +2574,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                      return false;
                   d->row_stride = ejt->row_stride[0];
                   d->img_stride = ejt->img_stride[0];
-                  d->width = ejt->width ? ejt->width : 1;
-                  d->height = ejt->height ? ejt->height : 1;
+                  d->width = lp_lgpu_scale_view_dim(
+                     est, ejt->width ? ejt->width : 1, false);
+                  d->height = lp_lgpu_scale_view_dim(
+                     est, ejt->height ? ejt->height : 1, true);
                   d->depth = ejt->depth;
                   d->format = lp_lgpu_desc_format(est->format);
                   d->target = eentry_target;
@@ -2565,8 +2601,12 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                      return false;
                   d->row_stride = ejt->row_stride[l];
                   d->img_stride = ejt->img_stride[l];
-                  d->width = ejt->width >> l ? ejt->width >> l : 1;
-                  d->height = ejt->height >> l ? ejt->height >> l : 1;
+                  d->width = lp_lgpu_scale_view_dim(
+                     est, ejt->width >> l ? ejt->width >> l : 1,
+                     false);
+                  d->height = lp_lgpu_scale_view_dim(
+                     est, ejt->height >> l ? ejt->height >> l : 1,
+                     true);
                   d->depth = est->target == PIPE_TEXTURE_3D
                                 ? (ejt->depth >> l
                                       ? ejt->depth >> l : 1)
@@ -2639,8 +2679,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                return false;
             d->row_stride = jt->row_stride[0];
             d->img_stride = jt->img_stride[0];
-            d->width = jt->width ? jt->width : 1;
-            d->height = jt->height ? jt->height : 1;
+            d->width = lp_lgpu_scale_view_dim(
+               st, jt->width ? jt->width : 1, false);
+            d->height = lp_lgpu_scale_view_dim(
+               st, jt->height ? jt->height : 1, true);
             d->depth = jt->depth;
             d->format = lp_lgpu_desc_format(st->format);
             d->target = entry_target;
@@ -2678,8 +2720,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                return false;
             d->row_stride = jt->row_stride[l];
             d->img_stride = jt->img_stride[l];
-            d->width = jt->width >> l ? jt->width >> l : 1;
-            d->height = jt->height >> l ? jt->height >> l : 1;
+            d->width = lp_lgpu_scale_view_dim(
+               st, jt->width >> l ? jt->width >> l : 1, false);
+            d->height = lp_lgpu_scale_view_dim(
+               st, jt->height >> l ? jt->height >> l : 1, true);
             d->depth = target == PIPE_TEXTURE_3D
                           ? (jt->depth >> l ? jt->depth >> l : 1)
                           : jt->depth;
