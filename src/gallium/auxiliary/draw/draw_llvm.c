@@ -586,9 +586,16 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
    variant->jit_func = (draw_jit_vert_func)
          gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
 
-   if (lp_lgpu_sim_enabled() && lp_lgpu_vs_variant_supported(&variant->key)) {
+   if (lp_lgpu_sim_enabled() && lp_lgpu_vs_variant_supported(&variant->key) &&
+       !llvm->draw->vs.vertex_shader->info.num_written_clipdistance &&
+       !llvm->draw->vs.vertex_shader->info.num_written_culldistance) {
       /* S2: install the sim shim only when the real shader's NIR
-       * translated; otherwise keep the native JIT for this variant. */
+       * translated; otherwise keep the native JIT for this variant.
+       * A VS writing gl_ClipDistance/gl_CullDistance is refused
+       * here, for both element branches: the variant key does not
+       * carry those counts, the shim has no clip/cull carriage
+       * (prepare() poisons such a layout into clip-all), and full
+       * carriage is deferred -- native JIT is the correct path. */
       void *prog = NULL;
       if (llvm->draw->vs.vertex_shader->state.type == PIPE_SHADER_IR_NIR)
          prog = lp_lgpu_translate_nir(

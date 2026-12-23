@@ -160,8 +160,13 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
     * float32 1-4 channels only, no instancing, no vertex-color
     * clamp (the shim does not clamp COLOR outputs -- native
     * do_clamp_vertex_color has no shim counterpart), and the
-    * output count inside the shim's slot table so prepare()
-    * cannot poison a variant this gate admitted. Pipelines
+    * distinct output-slot count inside the shim's slot table.
+    * That bound alone does not make prepare() poison-free for
+    * an admitted variant: prepare() also poisons on facts this
+    * key does not carry (clip/cull distances written -- refused
+    * at the install site in draw_llvm.c -- a non-NIR shader, a
+    * missing/multi-slot position, or a distinct-slot count
+    * mismatch against the tgsi info). Pipelines
     * matching this branch newly translate; all other
     * one-element (and 3+-element) variants keep native JIT. */
    if (key->nr_vertex_elements == 1) {
@@ -216,7 +221,15 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
    layout->clip_xy = key->clip_xy;
    layout->clip_z = key->clip_z;
    layout->clip_halfz = key->clip_halfz;
-   layout->bypass_viewport = key->bypass_viewport;
+   /* Mirror native draw_llvm_generate exactly: the viewport
+    * transform is bypassed for GS/TES (gated off above, kept so
+    * the invariant is exact), key->bypass_viewport, and a VS
+    * writing gl_ViewportIndex -- in the last case the post-VS /
+    * clip stages apply viewports[viewport_index], so applying
+    * the transform here too would double-transform. */
+   layout->bypass_viewport =
+      key->has_gs_or_tes || key->bypass_viewport ||
+      draw->vs.vertex_shader->info.writes_viewport_index;
 
    if (!layout->prog || layout->pos_slot < 0 ||
        draw->vs.vertex_shader->info.num_written_clipdistance != 0 ||
@@ -235,7 +248,20 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
     * (B-VSGLOBAL: interface_matching struct[3] varyings admitted
     * by the one-element gate), so the pairing is per slot, not
     * per variable; counting variables poisoned those variants
-    * into clip-all. */
+    * into clip-all. The dual shape pairs per distinct slot:
+    * component-packed variables share one driver_location
+    * (location_frac components of one vec4 slot), so a slot
+    * already claimed by a packed sibling keeps its mapping and
+    * is not counted again -- claiming per variable-slot
+    * over-counted the generic entries and poisoned the
+    * interface_matching component-packed variants the same
+    * way. Distinct driver_locations in NIR variable order pair
+    * with generic info indices in order (nir_assign_io_var_
+    * locations assigns dense ascending driver_locations and
+    * info indices are driver_locations); a partially
+    * overlapping packed array claims its unclaimed tail slots
+    * in ascending order under the same argument. Poison only
+    * on a distinct-count mismatch or table overflow. */
    nir_shader *nir = draw->vs.vertex_shader->state.ir.nir;
    const struct tgsi_shader_info *info = &draw->vs.vertex_shader->info;
    int generic_info[LP_LGPU_VS_MAX_SLOTS];
@@ -260,12 +286,15 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
          layout->out_map[dl] = layout->pos_slot;
          layout->pos_xlate_slot = (int)dl;
       } else {
-         if (n_generic_nir + slots > n_generic_info) {
-            layout->poison = true;
-            return;
-         }
-         for (unsigned k = 0; k < slots; k++)
+         for (unsigned k = 0; k < slots; k++) {
+            if (layout->out_map[dl + k] >= 0)
+               continue; /* claimed by a component-packed sibling */
+            if (n_generic_nir >= n_generic_info) {
+               layout->poison = true;
+               return;
+            }
             layout->out_map[dl + k] = generic_info[n_generic_nir++];
+         }
       }
    }
    if (layout->pos_xlate_slot < 0 ||
@@ -348,8 +377,10 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       }
    }
    if (!layout->valid || layout->poison || !layout->prog) {
-      /* Unreachable given the variant gating plus the prepare hook;
-       * fail safe by clipping the whole batch. */
+      /* Fail safe by clipping the whole batch. The install-site
+       * predicate and prepare() are meant to keep admitted
+       * variants out of here; reaching it is a shim bug, and
+       * clip-all makes it loud rather than silently wrong. */
       lp_lgpu_vs_clip_all(io, count, stride);
       return true;
    }
@@ -645,7 +676,14 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          if (layout->bypass_viewport) {
             memcpy(dpos, pos, 4 * sizeof(float));
          } else {
-            const struct pipe_viewport_state *vp = &context->viewports[view_id];
+            /* viewports[0], not viewports[view_id]: native
+             * generate_viewport always reads viewport 0;
+             * gl_ViewIndex selects the framebuffer layer, not
+             * the viewport (a gl_ViewportIndex-writing VS
+             * bypasses this transform entirely, above).
+             * Indexing by view_id read unset or stale viewport
+             * state for multiview draws and collapsed view 1. */
+            const struct pipe_viewport_state *vp = &context->viewports[0];
             const float invw = 1.0f / pos[3];
             /* Match generate_viewport in draw_llvm.c exactly: the JIT
              * emits a fused multiply-add (lp_build_fmuladd), so the C
