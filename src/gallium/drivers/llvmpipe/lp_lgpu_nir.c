@@ -4307,6 +4307,32 @@ cs_stage(struct lgpu_xlate *x)
    return true;
 }
 
+/* Global-address memory forms (load_global / store_global /
+ * global_atomic(_swap), xlate B-FSGLOBAL): admitted at the FS
+ * stage as well as CS.  The FS address chains already bottom out
+ * in published FS state (load_const_buf_base_addr_lvp /
+ * load_ubo / load_ssbo against the FS param areas), and the
+ * cs_load / cs_store / emit_atomic_rmw machinery below is
+ * stage-agnostic.  Helper-lane suppression needs no translator
+ * guard: the FS shim launches helper lanes born dead
+ * (initial_dead, lp_lgpu_fs.c), the interpreter seeds its killed
+ * mask with them, and killed lanes lose store/AMO side effects
+ * while keeping data flow (lp_lgpu_interp.c) -- the same mask
+ * machinery the FS ssbo_atomic admission already rides.  The
+ * genuinely compute-only surface (workgroup/shared/scratch
+ * sysvals and memory, barrier, subgroup id) keeps the cs_stage
+ * refusal above. */
+static bool
+cs_or_fs_stage(struct lgpu_xlate *x)
+{
+   if (x->stage != MESA_SHADER_COMPUTE &&
+       x->stage != MESA_SHADER_FRAGMENT) {
+      xlate_fail(x, "compute intrinsic in non-CS stage");
+      return false;
+   }
+   return true;
+}
+
 static LLVMValueRef
 cs_offset(struct lgpu_xlate *x, nir_src *src)
 {
@@ -6703,7 +6729,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_global: {
-      if (!cs_stage(x))
+      if (!cs_or_fs_stage(x))
          break;
       LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
       if (!addr) {
@@ -6714,7 +6740,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_store_global: {
-      if (!cs_stage(x))
+      if (!cs_or_fs_stage(x))
          break;
       LLVMValueRef addr = def_comp_as(x, instr->src[1].ssa, 0, false);
       if (!addr) {
@@ -6917,7 +6943,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    }
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_swap: {
-      if (!cs_stage(x))
+      if (!cs_or_fs_stage(x))
          break;
       const bool is_swap =
          instr->intrinsic == nir_intrinsic_global_atomic_swap;
