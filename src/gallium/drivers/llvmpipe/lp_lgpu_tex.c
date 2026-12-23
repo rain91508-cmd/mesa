@@ -1438,7 +1438,9 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
          return true;
    }
 
-   if (op->group == LGPU_DQUERY_FUNCT5) {
+   const bool is_lodq = op->group == LGPU_DQUERY_FUNCT5 &&
+                        f3 == LGPU_DQUERY_F3_LODQ;
+   if (op->group == LGPU_DQUERY_FUNCT5 && !is_lodq) {
       /* Descriptor-query group (Landing 2): the size/levels/
        * samples query that left the tex group under ruling 7(c).
        * Register result by construction: rd names the result
@@ -1493,7 +1495,31 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
       }
       return true;
    }
-   if (op->group != LGPU_TEX_FUNCT5 && !sparse)
+   if (op->group != LGPU_TEX_FUNCT5 && !sparse && !is_lodq)
+      return false;
+   /* dquery.lodq (B-LODQ): the textureQueryLod form. It rides
+    * the sample-class path below with the native sample key
+    * (OP_LODQ, implicit lod, scalar property; HAS_LAYER added
+    * per group for array targets, as lp_build_nir_sample_key
+    * sets it), so gallivm itself computes the result from the
+    * staged coordinates: lp_build_sample_common's is_lodq arm
+    * (cube derivative transform, lp_build_lod_selector with
+    * is_lodq -- lod = 0.5 * lp_build_log2(rho^2) plus the
+    * sampler lod bias is the computed lod, then the
+    * apply_max_lod / apply_min_lod / view-min-lod clamps --
+    * and the mip-filter clamp NONE -> 0, NEAREST -> round then
+    * clamp to [0, last_level - first_level], LINEAR -> clamp
+    * to the same range). The state is the full static state:
+    * samp_entry_static / samp_entry_jit carry the sampler's
+    * min/max lod and lod bias at full float precision and
+    * img_entry_dyn the view first/last level, so no x16
+    * descriptor quantization enters the clamp. Coordinates
+    * ride the source bank in slot-table order (spatial, layer,
+    * comparator); there is no lod/min-lod/offset operand, and
+    * the result pair (clamped, computed) lands at x[rd]/x[rd+1]
+    * instead of a destination bank. aux must be 0 and the pair
+    * must fit, as for dquery.size. */
+   if (is_lodq && (op->aux != 0 || op->rd + 1 > 31))
       return false;
 
    /* Sample-class ops (sample / sample.lod / sample.bias / gather /
@@ -1534,7 +1560,11 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
       return false;
 
    unsigned sample_key;
-   switch (f3) {
+   if (is_lodq) {
+      sample_key = (LP_SAMPLER_OP_LODQ << LP_SAMPLER_OP_TYPE_SHIFT) |
+                   (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
+                   (LP_SAMPLER_LOD_SCALAR << LP_SAMPLER_LOD_PROPERTY_SHIFT);
+   } else switch (f3) {
    case LGPU_TEX_F3_SAMPLE:
       sample_key = (LP_SAMPLER_OP_TEXTURE << LP_SAMPLER_OP_TYPE_SHIFT) |
                    (LP_SAMPLER_LOD_IMPLICIT << LP_SAMPLER_LOD_CONTROL_SHIFT) |
@@ -1762,7 +1792,8 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
       groups[g].off_slot =
          groups[g].minlod_slot + (has_minlod ? 1 : 0);
       groups[g].use_offsets = false;
-      for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH && !groups[g].use_offsets;
+      for (unsigned l = 0; !is_lodq && l < LP_LGPU_WARP_WIDTH &&
+                            !groups[g].use_offsets;
            l++) {
          if (!(groups[g].lanes & (1u << l)))
             continue;
@@ -1777,6 +1808,8 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
          gkey |= LP_SAMPLER_OFFSETS;
       if (has_minlod)
          gkey |= LP_SAMPLER_MIN_LOD;
+      if (is_lodq && groups[g].is_array)
+         gkey |= LP_SAMPLER_HAS_LAYER;
       groups[g].fn = lp_lgpu_tex_get_fn(
          &funcs->state.static_state,
          is_fetch ? &zero_samp_state
@@ -1874,6 +1907,13 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
             if (!(block_lanes & (1u << i)))
                continue;
             const unsigned l = block * 8 + i;
+            if (is_lodq) {
+               /* (clamped, computed) at x[rd]/x[rd+1]. */
+               w->x[l][op->rd] = lp_lgpu_bits_from_f32(out[0][i]);
+               w->x[l][op->rd + 1] =
+                  lp_lgpu_bits_from_f32(out[1][i]);
+               continue;
+            }
             for (unsigned c = 0; c < 4; c++) {
                float v = out[c][i];
                if (groups[g].sparse_storage) {

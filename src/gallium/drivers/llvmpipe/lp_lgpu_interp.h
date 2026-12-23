@@ -79,7 +79,10 @@ struct lp_lgpu_warp_state;
  * iatom), and rs1 is the image-handle register field. The
  * sampler handle rides the fixed staging register x7 (t2) by
  * convention. For dquery, rd is the result register, rs1 the
- * handle register and rs2 the lod register (size only). */
+ * handle register and rs2 the lod register (size only);
+ * dquery.lodq (B-LODQ) instead carries the source SPR bank of
+ * staged coordinates in rs2 (sampler handle in x7) and writes
+ * the (clamped, computed) lod pair at rd/rd+1. */
 struct lp_lgpu_tex_op {
    unsigned group;
    unsigned funct3;

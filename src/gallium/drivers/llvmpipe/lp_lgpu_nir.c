@@ -1173,6 +1173,68 @@ emit_dquery(struct lgpu_xlate *x, unsigned funct3, LLVMValueRef lod_val,
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 2, "");
 }
 
+
+/* dquery.lodq (B-LODQ, 2026-12-22): textureQueryLod serviced
+ * by gallivm itself (route (a) of the census): stage the
+ * coordinates (slot-table order: spatial coords, array layer,
+ * shadow comparator when present) into source bank 3 through
+ * the tex staging alloca, the image handle in t1 (x6, the
+ * word's rs1) and the sampler handle in t2 (x7, the tex
+ * convention), emit the word with rs2 = source bank and
+ * rd = t5 (x30), and store the result pair x30/x31 --
+ * (clamped lod, computed lod) f32 bit patterns, the
+ * lp_build_sample_common is_lodq texel_out[0]/[1] -- back
+ * through the alloca before switching home, exactly as
+ * emit_tex_bank reads its destination bank back. One
+ * clobber-declared block, for the same reason. */
+static void
+emit_dquery_lodq(struct lgpu_xlate *x, LLVMValueRef slots[16],
+                 unsigned nslots, LLVMValueRef img_handle,
+                 LLVMValueRef samp_handle, LLVMValueRef out_bits[2])
+{
+   const bool divergent = x->divergent_depth != 0;
+   LLVMTypeRef i32 = int_type(x, 32);
+   const uint32_t word =
+      (LGPU_DQUERY_FUNCT5 << 25) |
+      (LGPU_SPR_SRC_BANK << 20) /* rs2 = source SPR bank */ |
+      (6 << 15) /* rs1 = t1 (x6) */ |
+      (LGPU_DQUERY_F3_LODQ << 12) |
+      (30 << 7) /* rd = t5 (x30); the result pair is x30/x31 */ |
+      LGPU_OP_CUSTOM1;
+   char asm_text[1024];
+   char constraints[640];
+   int n = 0;
+   for (unsigned j = 0; j < nslots; j++)
+      LLVMBuildStore(x->bld, slots[j], tex_stage_ptr(x, j));
+   LLVMBuildStore(x->bld, img_handle, tex_stage_ptr(x, 16));
+   LLVMBuildStore(x->bld, samp_handle, tex_stage_ptr(x, 17));
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 ".word 0x%08x",
+                 sprmap_word(LGPU_SPR_SRC_BANK, false, divergent));
+   for (unsigned j = 0; j < nslots; j++)
+      n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                    "\n\tlw %s, %u($0)", lgpu_spr_pos0[j], j * 4);
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 "\n\tlw t1, 64($0)\n\tlw t2, 68($0)");
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 "\n\t.word 0x%08x", word);
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 "\n\tsw t5, 72($0)\n\tsw t6, 76($0)");
+   n += snprintf(asm_text + n, sizeof(asm_text) - n,
+                 "\n\t.word 0x%08x", sprmap_word(0, false, divergent));
+   if (n < 0 || (size_t)n >= sizeof(asm_text)) {
+      xlate_fail(x, "tex asm overflow");
+      return;
+   }
+   snprintf(constraints, sizeof(constraints), "r,~{x6},~{x7},%s",
+            lgpu_sprmap_clobbers);
+   LLVMValueRef base = LLVMBuildPtrToInt(x->bld, x->tex_stage, i32, "");
+   emit_tex_asm(x, asm_text, constraints, &base, 1, 0);
+   for (unsigned j = 0; j < 2; j++)
+      out_bits[j] = LLVMBuildLoad2(x->bld, i32,
+                                   tex_stage_ptr(x, 18 + j), "");
+}
+
 /* One 16-bit field of the packed dquery.size result pair. */
 static LLVMValueRef
 tex_size_comp(struct lgpu_xlate *x, LLVMValueRef packed, unsigned c)
@@ -2620,6 +2682,146 @@ emit_txd_lod(struct lgpu_xlate *x, nir_tex_instr *t,
    return LLVMBuildFMul(x->bld, fl, LLVMConstReal(f32, 0.5), "");
 }
 
+
+/* nir_texop_lod (textureQueryLod) -> dquery.lodq (B-LODQ).
+ * The service computes the gallivm is_lodq result from the
+ * staged coordinates and the full static sampler/view state,
+ * so the translator stages exactly what the native visit_tex
+ * hands lp_build_sample_soa_code: the coord components in NIR
+ * order (spatial, then array layer) and the comparator when
+ * the instr carries one. Shapes the carriage cannot carry
+ * exactly keep declining: a non-FS stage (the implicit quad
+ * derivatives are a fragment concept; the warp lane order is
+ * a quad order only there), the sparse form (no residency
+ * channel in the pair), bias/lod/min-lod/offset/gradient
+ * operands (the native sample key would consume them; the
+ * lodq word has no staging for them), and dimensions with no
+ * lod to query (buffer / multisample / rect). */
+static void
+xlate_tex_lodq(struct lgpu_xlate *x, nir_tex_instr *t)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT) {
+      xlate_fail(x, "tex lod query outside FS subset");
+      return;
+   }
+   if (t->is_sparse) {
+      xlate_fail(x, "sparse tex lod query outside subset");
+      return;
+   }
+   switch (t->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+   case GLSL_SAMPLER_DIM_2D:
+   case GLSL_SAMPLER_DIM_3D:
+   case GLSL_SAMPLER_DIM_CUBE:
+      break;
+   default:
+      xlate_fail(x, "tex lod query dim outside subset");
+      return;
+   }
+   if (t->def.bit_size != 32 || t->def.num_components > 2) {
+      xlate_fail(x, "tex lod query dest outside subset");
+      return;
+   }
+   nir_src *coord_src = NULL, *cmp_src = NULL;
+   nir_def *img_def = NULL, *samp_def = NULL;
+   for (unsigned i = 0; i < t->num_srcs; i++) {
+      switch (t->src[i].src_type) {
+      case nir_tex_src_coord:
+         coord_src = &t->src[i].src;
+         break;
+      case nir_tex_src_comparator:
+         cmp_src = &t->src[i].src;
+         break;
+      case nir_tex_src_texture_handle:
+         img_def = t->src[i].src.ssa;
+         break;
+      case nir_tex_src_sampler_handle:
+         samp_def = t->src[i].src.ssa;
+         break;
+      default:
+         xlate_fail(x, "tex lod query src outside subset");
+         return;
+      }
+   }
+   if (!coord_src || coord_src->ssa->bit_size != 32 ||
+       t->coord_components > 4) {
+      xlate_fail(x, "tex lod query coord outside subset");
+      return;
+   }
+   if (t->is_shadow && !cmp_src) {
+      xlate_fail(x, "shadow tex lod query without a comparator "
+                    "src outside subset");
+      return;
+   }
+   LLVMValueRef slots[16];
+   LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
+   for (unsigned c = 0; c < 16; c++)
+      slots[c] = zero;
+   unsigned pos = 0;
+   for (unsigned c = 0; c < t->coord_components; c++) {
+      LLVMValueRef v = def_comp_as(x, coord_src->ssa, c, true);
+      if (!v) {
+         xlate_fail(x, "tex lod query coord source missing");
+         return;
+      }
+      slots[pos++] = LLVMBuildBitCast(x->bld, v, int_type(x, 32), "");
+   }
+   if (cmp_src) {
+      LLVMValueRef cv = def_comp_as(x, cmp_src->ssa, 0, true);
+      if (!cv) {
+         xlate_fail(x, "tex lod query comparator source missing");
+         return;
+      }
+      slots[pos++] = LLVMBuildBitCast(x->bld, cv, int_type(x, 32), "");
+   }
+   int img_slot;
+   if (img_def) {
+      if (img_def->index >= LGPU_MAX_DEFS ||
+          x->handle_slot_img[img_def->index] < 0) {
+         xlate_fail(x, "tex lod query without a traced image "
+                       "handle slot");
+         return;
+      }
+      img_slot = x->handle_slot_img[img_def->index];
+   } else {
+      img_slot = tex_slot_for_index(x, t->texture_index, true);
+      if (img_slot < 0) {
+         xlate_fail(x, "tex lod query index slot outside subset");
+         return;
+      }
+   }
+   const uint8_t shtgt = tex_shader_target(t);
+   if (shtgt)
+      x->tex_slots[img_slot].shader_target = shtgt;
+   LLVMValueRef img_handle = tex_handle_value(x, img_slot, img_def);
+   LLVMValueRef samp_handle;
+   if (samp_def) {
+      if (samp_def->index >= LGPU_MAX_DEFS ||
+          x->handle_slot_samp[samp_def->index] < 0) {
+         xlate_fail(x, "tex lod query sampler handle has no slot");
+         return;
+      }
+      samp_handle = tex_handle_value(
+         x, x->handle_slot_samp[samp_def->index], samp_def);
+   } else {
+      const int samp_slot =
+         tex_slot_for_index(x, t->sampler_index, false);
+      if (samp_slot < 0) {
+         xlate_fail(x, "tex lod query sampler index slot outside "
+                       "subset");
+         return;
+      }
+      samp_handle = tex_handle_value(x, samp_slot, NULL);
+   }
+   LLVMValueRef out_bits[2];
+   emit_dquery_lodq(x, slots, pos, img_handle, samp_handle, out_bits);
+   LLVMValueRef comps[2];
+   for (unsigned c = 0; c < t->def.num_components; c++)
+      comps[c] = LLVMBuildBitCast(x->bld, out_bits[c], f32_type(x), "");
+   def_set(x, &t->def, comps, t->def.num_components, true);
+   x->uses_textures = true;
+}
+
 static void
 xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
 {
@@ -2632,6 +2834,10 @@ xlate_tex(struct lgpu_xlate *x, nir_tex_instr *t)
    if (t->op == nir_texop_txs || t->op == nir_texop_query_levels ||
        t->op == nir_texop_texture_samples) {
       xlate_tex_size(x, t);
+      return;
+   }
+   if (t->op == nir_texop_lod) {
+      xlate_tex_lodq(x, t);
       return;
    }
    unsigned funct3, aux = 0;

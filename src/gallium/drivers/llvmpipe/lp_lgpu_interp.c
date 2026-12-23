@@ -1990,7 +1990,13 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * op.group. Landing 2 bank model: the rd field is
              * the destination SPR bank and the rs2 field the
              * source SPR bank for tex/stex/iatom; for dquery
-             * rd/rs1/rs2 are the result/handle/lod registers. */
+             * rd/rs1/rs2 are the result/handle/lod registers,
+             * except dquery.lodq (B-LODQ, funct3 3), whose rs2
+             * field is the source SPR bank of staged
+             * coordinates (sampler handle in x7) and whose
+             * result is the (clamped, computed) lod pair at
+             * rd/rd+1. Reserved dquery funct3 4..7 fault in
+             * the callback. */
             if (!w->tex_op)
                FAULT();
             struct lp_lgpu_tex_op op;
