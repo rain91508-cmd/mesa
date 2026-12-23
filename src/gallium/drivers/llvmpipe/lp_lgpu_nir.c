@@ -4339,17 +4339,24 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    }
 
    if (x->stage == MESA_SHADER_VERTEX) {
-      /* B-OUTARRAY named decision: the VS branch does NOT admit
-       * a nonzero io offset.  No VS store_output declines in the
-       * census population or anywhere in the full CI set, so a
-       * VS array-element store (slot = base + io_slot in the
-       * record, nr_output_slots extended) would be an
-       * unexercised widening with no directed population to
-       * prove it against; it keeps declining until a population
-       * prices it.  A folded offset of 0 is the identical store
-       * the old bare-load_const-0 gate admitted. */
-      if (io_slot != 0) {
-         xlate_fail(x, "store_output VS array offset out of subset");
+      /* VS array-element stores (B-VSGLOBAL, revisiting the
+       * B-OUTARRAY named decision): that decision kept a nonzero
+       * VS io offset declining because no population exercised
+       * it.  The B-VSGLOBAL variant-gate widening (one-element
+       * pipelines) created the population: interface_matching
+       * VSs writing struct/array varyings at nonzero offsets now
+       * reach the translator, and declining them would
+       * reintroduce xlate declines the census round retired.
+       * Admit exactly the FS carriage: slot = base + io_slot in
+       * the output record, nr_output_slots extended.  The bound
+       * is the VS shim's slot table (LP_LGPU_VS_MAX_SLOTS, 8):
+       * a store beyond it declines honestly (native fallback)
+       * rather than translating into a record the shim would
+       * clip-all.  Dynamic/non-slot-aligned offsets already
+       * declined above, as at FS. */
+      const unsigned slot = base + io_slot;
+      if (slot >= 8) {
+         xlate_fail(x, "store_output VS slot beyond shim table");
          return;
       }
       /* VS outputs are raw 32-bit record slots, laid out exactly as
@@ -4375,13 +4382,13 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             return;
          }
          /* a2 = output slot base, a3 = slot stride (bytes). */
-         LLVMValueRef ptr = record_ptr(x, x->arg[2], x->arg[3], base,
+         LLVMValueRef ptr = record_ptr(x, x->arg[2], x->arg[3], slot,
                                        comp0 + i);
          LLVMValueRef store = LLVMBuildStore(x->bld, v, ptr);
          LLVMSetAlignment(store, 4);
       }
-      if (base + 1 > x->nr_output_slots)
-         x->nr_output_slots = base + 1;
+      if (slot + 1 > x->nr_output_slots)
+         x->nr_output_slots = slot + 1;
       return;
    }
 
@@ -4514,25 +4521,31 @@ cs_stage(struct lgpu_xlate *x)
 }
 
 /* Global-address memory forms (load_global / store_global /
- * global_atomic(_swap), xlate B-FSGLOBAL): admitted at the FS
- * stage as well as CS.  The FS address chains already bottom out
- * in published FS state (load_const_buf_base_addr_lvp /
- * load_ubo / load_ssbo against the FS param areas), and the
- * cs_load / cs_store / emit_atomic_rmw machinery below is
- * stage-agnostic.  Helper-lane suppression needs no translator
- * guard: the FS shim launches helper lanes born dead
- * (initial_dead, lp_lgpu_fs.c), the interpreter seeds its killed
- * mask with them, and killed lanes lose store/AMO side effects
- * while keeping data flow (lp_lgpu_interp.c) -- the same mask
- * machinery the FS ssbo_atomic admission already rides.  The
- * genuinely compute-only surface (workgroup/shared/scratch
- * sysvals and memory, barrier, subgroup id) keeps the cs_stage
- * refusal above. */
+ * global_atomic(_swap), xlate B-FSGLOBAL + B-VSGLOBAL): admitted
+ * at the FS and VS stages as well as CS.  The FS/VS address
+ * chains already bottom out in published stage state
+ * (load_const_buf_base_addr_lvp / load_ubo / load_ssbo against
+ * the FS/VS param areas; the VS block mirrors the CS buffer
+ * areas since B-VSMEM), and the cs_load / cs_store /
+ * emit_atomic_rmw machinery below is stage-agnostic.  Helper-lane
+ * suppression needs no translator guard at FS: the FS shim
+ * launches helper lanes born dead (initial_dead, lp_lgpu_fs.c),
+ * the interpreter seeds its killed mask with them, and killed
+ * lanes lose store/AMO side effects while keeping data flow
+ * (lp_lgpu_interp.c) -- the same mask machinery the FS
+ * ssbo_atomic admission already rides.  At VS there are no
+ * helper lanes: every launched lane is a real vertex (the shim's
+ * initial_mask covers exactly the batch's vertices), so atomics
+ * execute once per vertex, matching native.  The genuinely
+ * compute-only surface (workgroup/shared/scratch sysvals and
+ * memory, barrier, subgroup id) keeps the cs_stage refusal
+ * above at both FS and VS. */
 static bool
-cs_or_fs_stage(struct lgpu_xlate *x)
+cs_fs_vs_stage(struct lgpu_xlate *x)
 {
    if (x->stage != MESA_SHADER_COMPUTE &&
-       x->stage != MESA_SHADER_FRAGMENT) {
+       x->stage != MESA_SHADER_FRAGMENT &&
+       x->stage != MESA_SHADER_VERTEX) {
       xlate_fail(x, "compute intrinsic in non-CS stage");
       return false;
    }
@@ -6935,7 +6948,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_global: {
-      if (!cs_or_fs_stage(x))
+      if (!cs_fs_vs_stage(x))
          break;
       LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
       if (!addr) {
@@ -6946,7 +6959,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_store_global: {
-      if (!cs_or_fs_stage(x))
+      if (!cs_fs_vs_stage(x))
          break;
       LLVMValueRef addr = def_comp_as(x, instr->src[1].ssa, 0, false);
       if (!addr) {
@@ -7149,7 +7162,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    }
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_swap: {
-      if (!cs_or_fs_stage(x))
+      if (!cs_fs_vs_stage(x))
          break;
       const bool is_swap =
          instr->intrinsic == nir_intrinsic_global_atomic_swap;

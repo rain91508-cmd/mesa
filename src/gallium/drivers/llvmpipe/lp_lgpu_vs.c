@@ -27,10 +27,15 @@
  * native unordered comparisons, edgeflag=1, vertex_id=0xffff, and
  * the return value reports whether any vertex needs clipping.
  *
- * S2 supported subset (lp_lgpu_vs_variant_supported, unchanged from
- * S1): exactly two non-instanced vertex elements — one R32G32_FLOAT
- * and one R32G32B32_FLOAT in either order — no GS/TES, no edgeflags,
- * no user clip planes. Translation success is an additional gate.
+ * Supported subset (lp_lgpu_vs_variant_supported): either exactly
+ * two non-instanced float32 vertex elements (R32G32_FLOAT /
+ * R32G32B32_FLOAT in any pairing, the S1/S2+M2 subset), or --
+ * B-VSGLOBAL widening -- exactly one non-instanced float32
+ * element (R32/R32G32/R32G32B32/R32G32B32A32_FLOAT) with no
+ * vertex-color clamping and at most LP_LGPU_VS_MAX_SLOTS
+ * outputs; no GS/TES, no edgeflags, no
+ * user clip planes in either branch. Translation success is an
+ * additional gate. Every other variant keeps the native JIT.
  */
 
 #include <math.h>
@@ -71,6 +76,7 @@ struct lp_lgpu_vs_layout {
    bool valid;
    bool poison;             /**< prepare found an out-of-subset fact */
    struct pipe_vertex_element elems[2];
+   unsigned nr_elems;       /**< valid entries in elems[] (<= 2) */
    int pos_slot;            /**< draw data[] slot of position */
    int pos_xlate_slot;      /**< translator slot of position */
    /** translator output slot -> draw data[] slot (-1 = unmapped) */
@@ -142,8 +148,33 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
    if (key->nr_vertex_elements == 0 && lp_lgpu_vs_capture_mode() &&
        !key->has_gs_or_tes && !key->need_edgeflags && !key->clip_user)
       return true;
-   if (key->nr_vertex_elements != 2 || key->has_gs_or_tes ||
-       key->need_edgeflags || key->clip_user)
+   if (key->has_gs_or_tes || key->need_edgeflags || key->clip_user)
+      return false;
+   /* B-VSGLOBAL widening: a single non-instanced float32
+    * element (the atomic *_reference vertex pipelines: one
+    * R32G32_FLOAT GENERIC0 element feeding a vec4 shader input,
+    * missing components filled). The marshaling is already
+    * element-count generic (fetch loop over nr_input_slots,
+    * format channel count, (0,0,0,1) fill), so this admits
+    * exactly that shape and nothing else: one element only,
+    * float32 1-4 channels only, no instancing, no vertex-color
+    * clamp (the shim does not clamp COLOR outputs -- native
+    * do_clamp_vertex_color has no shim counterpart), and the
+    * output count inside the shim's slot table so prepare()
+    * cannot poison a variant this gate admitted. Pipelines
+    * matching this branch newly translate; all other
+    * one-element (and 3+-element) variants keep native JIT. */
+   if (key->nr_vertex_elements == 1) {
+      const struct pipe_vertex_element *e0 = &key->vertex_element[0];
+      return !e0->instance_divisor &&
+             (e0->src_format == PIPE_FORMAT_R32_FLOAT ||
+              e0->src_format == PIPE_FORMAT_R32G32_FLOAT ||
+              e0->src_format == PIPE_FORMAT_R32G32B32_FLOAT ||
+              e0->src_format == PIPE_FORMAT_R32G32B32A32_FLOAT) &&
+             !key->clamp_vertex_color &&
+             key->num_outputs <= LP_LGPU_VS_MAX_SLOTS;
+   }
+   if (key->nr_vertex_elements != 2)
       return false;
    const struct pipe_vertex_element *e0 = &key->vertex_element[0];
    const struct pipe_vertex_element *e1 = &key->vertex_element[1];
@@ -170,8 +201,14 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
    memset(layout, 0, sizeof(*layout));
    layout->valid = true;
    layout->prog = (const struct lp_lgpu_program *)prog;
-   layout->elems[0] = key->vertex_element[0];
-   layout->elems[1] = key->vertex_element[1];
+   /* vertex_element[] is a trailing flexible array sized by
+    * nr_vertex_elements; copy only the entries the key carries
+    * (the one-element B-VSGLOBAL branch has no second entry --
+    * reading it would consume sampler-state bytes). */
+   layout->nr_elems = key->nr_vertex_elements < 2
+                         ? key->nr_vertex_elements : 2;
+   for (unsigned i = 0; i < layout->nr_elems; i++)
+      layout->elems[i] = key->vertex_element[i];
    layout->pos_slot = (int)draw->vs.position_output;
    layout->pos_xlate_slot = -1;
    for (unsigned i = 0; i < LP_LGPU_VS_MAX_SLOTS; i++)
@@ -193,7 +230,12 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
     * output variables: position maps to draw->vs.position_output;
     * the remaining outputs pair up in order (driver_location order
     * against info order) — the same correspondence the native draw
-    * codegen relies on. */
+    * codegen relies on. An array/struct output variable occupies
+    * nir_variable_count_slots() consecutive slots on both sides
+    * (B-VSGLOBAL: interface_matching struct[3] varyings admitted
+    * by the one-element gate), so the pairing is per slot, not
+    * per variable; counting variables poisoned those variants
+    * into clip-all. */
    nir_shader *nir = draw->vs.vertex_shader->state.ir.nir;
    const struct tgsi_shader_info *info = &draw->vs.vertex_shader->info;
    int generic_info[LP_LGPU_VS_MAX_SLOTS];
@@ -205,19 +247,25 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
    unsigned n_generic_nir = 0;
    nir_foreach_shader_out_variable(var, nir) {
       const unsigned dl = var->data.driver_location;
-      if (dl >= LP_LGPU_VS_MAX_SLOTS) {
+      const unsigned slots = nir_variable_count_slots(var, var->type);
+      if (dl + slots > LP_LGPU_VS_MAX_SLOTS || slots == 0) {
          layout->poison = true;
          return;
       }
       if (var->data.location == VARYING_SLOT_POS) {
-         layout->out_map[dl] = layout->pos_slot;
-         layout->pos_xlate_slot = (int)dl;
-      } else {
-         if (n_generic_nir >= n_generic_info) {
+         if (slots != 1) {
             layout->poison = true;
             return;
          }
-         layout->out_map[dl] = generic_info[n_generic_nir++];
+         layout->out_map[dl] = layout->pos_slot;
+         layout->pos_xlate_slot = (int)dl;
+      } else {
+         if (n_generic_nir + slots > n_generic_info) {
+            layout->poison = true;
+            return;
+         }
+         for (unsigned k = 0; k < slots; k++)
+            layout->out_map[dl + k] = generic_info[n_generic_nir++];
       }
    }
    if (layout->pos_xlate_slot < 0 ||
@@ -511,6 +559,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          for (unsigned e = 0; e < nr_in_slots; e++) {
             float *rec = &attrs[i][e * 4];
             rec[0] = 0.0f; rec[1] = 0.0f; rec[2] = 0.0f; rec[3] = 1.0f;
+            if (e >= layout->nr_elems)
+               continue; /* unbacked input slot: (0,0,0,1) fill */
             const struct pipe_vertex_element *elem = &layout->elems[e];
             const struct util_format_description *desc =
                util_format_description(elem->src_format);
