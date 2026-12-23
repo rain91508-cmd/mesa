@@ -223,6 +223,7 @@ struct lgpu_xlate {
    bool in_is_float[LGPU_MAX_SLOTS];
    bool in_is_double[LGPU_MAX_SLOTS];
    bool out_is_float[LGPU_MAX_SLOTS];
+   bool out_is_double[LGPU_MAX_SLOTS];
    unsigned interp_channels;
    unsigned nr_input_slots;
    unsigned nr_output_slots;
@@ -4283,6 +4284,7 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
     * before the constant-offset refusal below: the mask output
     * is the one FS output whose offset is a real operand. */
    if (x->stage == MESA_SHADER_FRAGMENT &&
+       nir_src_bit_size(instr->src[0]) == 32 &&
        nir_intrinsic_io_semantics(instr).location ==
           FRAG_RESULT_SAMPLE_MASK) {
       LLVMValueRef idx;
@@ -4333,7 +4335,9 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    const unsigned io_slot = (unsigned)(io_off_val / 4);
-   if (base >= LGPU_MAX_SLOTS || nir_src_bit_size(instr->src[0]) != 32) {
+   if (base >= LGPU_MAX_SLOTS ||
+       (nir_src_bit_size(instr->src[0]) != 32 &&
+        nir_src_bit_size(instr->src[0]) != 64)) {
       xlate_fail(x, "store_output slot/bit_size out of subset");
       return;
    }
@@ -4357,6 +4361,67 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       const unsigned slot = base + io_slot;
       if (slot >= 8) {
          xlate_fail(x, "store_output VS slot beyond shim table");
+         return;
+      }
+      if (nir_src_bit_size(instr->src[0]) == 64) {
+         /* VS 64-bit output stores (Landing 2, mirroring xlate
+          * B-F64IN's FS load_input): a double component occupies
+          * two adjacent record channels of its slot (component 0
+          * = channels 0,1; component 2 = channels 2,3), stored
+          * lo then hi as raw 32-bit words.  The shim copies the
+          * record slots verbatim into vertex_header data[], so
+          * the pair arrives exactly where B-F64IN's flat interp
+          * channels read it.  Flat-only needs no check here:
+          * Vulkan forbids interpolating 64-bit varyings and the
+          * FS side already refuses a non-flat double input.
+          * Boundary exact, as B-F64IN: only a declared double
+          * leaf (int64 is a different unpopulated shape), an
+          * even component, and written components contained in
+          * the slot (a dvec3/dvec4 spanning slots is
+          * unpopulated). */
+         if (!x->out_is_double[slot]) {
+            xlate_fail(x, "store_output 64-bit non-double VS output");
+            return;
+         }
+         if (comp0 % 2 != 0) {
+            xlate_fail(x, "store_output 64-bit component out of subset");
+            return;
+         }
+         for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+            if ((mask & (1u << i)) && comp0 + 2 * i + 2 > 4) {
+               xlate_fail(x,
+                          "store_output 64-bit component out of subset");
+               return;
+            }
+         }
+         for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+            if (!(mask & (1u << i)))
+               continue;
+            LLVMValueRef bits = def_comp_as(x, instr->src[0].ssa, i,
+                                            false);
+            if (!bits) {
+               xlate_fail(x, "store_output source missing");
+               return;
+            }
+            LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+            LLVMValueRef halves[2];
+            halves[0] = LLVMBuildTrunc(x->bld, bits, int_type(x, 32),
+                                       "");
+            halves[1] = LLVMBuildTrunc(
+               x->bld,
+               LLVMBuildLShr(x->bld, bits,
+                             LLVMConstInt(i64, 32, false), ""),
+               int_type(x, 32), "");
+            for (unsigned h = 0; h < 2; h++) {
+               LLVMValueRef ptr = record_ptr(x, x->arg[2], x->arg[3],
+                                             slot, comp0 + 2 * i + h);
+               LLVMValueRef store = LLVMBuildStore(x->bld, halves[h],
+                                                   ptr);
+               LLVMSetAlignment(store, 4);
+            }
+         }
+         if (slot + 1 > x->nr_output_slots)
+            x->nr_output_slots = slot + 1;
          return;
       }
       /* VS outputs are raw 32-bit record slots, laid out exactly as
@@ -4389,6 +4454,14 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       if (slot + 1 > x->nr_output_slots)
          x->nr_output_slots = slot + 1;
+      return;
+   }
+
+   if (nir_src_bit_size(instr->src[0]) == 64) {
+      /* 64-bit store_output outside VS (FS color/depth/stencil/
+       * sample-mask): no population prices it; B-F64IN admitted
+       * FS 64-bit load_input only, so this keeps declining. */
+      xlate_fail(x, "store_output 64-bit non-VS output out of subset");
       return;
    }
 
@@ -7339,6 +7412,24 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
+   case nir_intrinsic_load_draw_id: {
+      /* gl_DrawID (Landing 2): the draw's index within the
+       * multi-draw, served by the VS shim through the DRAWID
+       * CSR from the draw_id its jit_func already receives
+       * (native consumes the same argument as
+       * system_values.draw_id).  VS-only, like load_vertex_id:
+       * no other stage's shim publishes a draw id (the CS shim
+       * receives one and discards it; admitting CS would be a
+       * separate population), so a non-VS load_draw_id keeps
+       * declining by name rather than reading an unserved CSR. */
+      if (x->stage != MESA_SHADER_VERTEX) {
+         xlate_fail(x, "load_draw_id in non-VS stage");
+         break;
+      }
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_DRAWID);
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
    case nir_intrinsic_load_view_index: {
       LLVMValueRef v = emit_csrr(x, LGPU_CSR_VIEWINDEX);
       def_set(x, &instr->def, &v, 1, false);
@@ -8678,6 +8769,10 @@ collect_io_leaf(struct lgpu_xlate *x, nir_variable *var,
    } else {
       x->out_is_float[slot] =
          bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16;
+      /* 64-bit float outputs (Landing 2): recorded separately
+       * like in_is_double; a double leaf's store splits lo/hi
+       * across two record channels (xlate_store_output). */
+      x->out_is_double[slot] = bt == GLSL_TYPE_DOUBLE;
    }
 }
 
