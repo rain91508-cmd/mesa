@@ -437,8 +437,25 @@ lp_lgpu_cs_func(const void *prog_,
 
       for (uint32_t l = 0; l < lanes; l++) {
          const uint32_t idx = first + l;
-         c->tid[l][0] = idx % bx;
-         c->tid[l][1] = (idx / bx) % by;
+         if (prog->cs_derivative_group_quads) {
+            /* DerivativeGroupQuadsKHR: permute the lane<->tid
+             * assignment exactly as native lavapipe does
+             * (lp_state_cs.c), so lanes {4k..4k+3} are the
+             * TL,TR,BL,BR of a 2x2 quad in local-invocation-ID
+             * space.  Every quad consumer in the translated
+             * program (xlate_deriv's lane^1/lane^2 pairing, the
+             * lowered quad subgroup ops, implicit-deriv tex rho)
+             * assumes consecutive lanes form that quad, as does
+             * the native path.  local_invocation_id/index and
+             * global id derive from these TID CSRs in the
+             * translator, so they stay true; only which lane
+             * carries which invocation changes. */
+            c->tid[l][0] = ((idx & ~3u) / 2 + idx % 2) % bx;
+            c->tid[l][1] = (((idx / bx) & ~1u) + (idx / 2) % 2) % by;
+         } else {
+            c->tid[l][0] = idx % bx;
+            c->tid[l][1] = (idx / bx) % by;
+         }
          c->tid[l][2] = idx / (bx * by);
          w->x[l][10] = params_gpu; /* a0 */
          w->x[l][11] = (uint32_t)wg_linear; /* a1 */

@@ -234,6 +234,14 @@ struct lp_lgpu_program {
    /* Set by a shim the first time it refuses to publish this
     * program for a launch (kind=publish accounting emitted once). */
    bool publish_declined_reported;
+   /* CS: the shader declared DerivativeGroupQuadsKHR
+    * (nir->info.derivative_group).  The CS shim permutes its
+    * lane<->tid assignment for such programs so consecutive
+    * lanes form the 2x2 ID-space quad every quad consumer
+    * (derivative intrinsics, quad subgroup ops, implicit-deriv
+    * tex rho) assumes -- the native lp_state_cs.c assignment.
+    * LINEAR/NONE compute, FS and VS programs never set it. */
+   bool cs_derivative_group_quads;
    /* FS: the variant's native JIT fragment functions
     * (RAST_WHOLE / RAST_EDGE_TEST order), retained by the install
     * site before it overwrites jit_function with the shim.  A
