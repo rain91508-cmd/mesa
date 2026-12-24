@@ -40,6 +40,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "pipe/p_state.h"
@@ -63,14 +64,46 @@
 #include "lgpu_enc.h"
 
 #define LP_LGPU_VS_MAX_SLOTS 8
-/* Fixed per-lane stack. The translator declines VS programs whose
- * entry frame exceeds LP_LGPU_VS_FRAME_MAX (lp_lgpu_nir.h), so
- * this always covers the frame of any program the shim is handed;
- * before that bound existed, an oversized VS frame would have
- * aliased the neighbouring lane's slice of this array. */
-#define LP_LGPU_STACK_PER_LANE LP_LGPU_VS_FRAME_MAX
-static _Thread_local _Alignas(16)
-   uint8_t lp_lgpu_vs_stack[LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE];
+/* Per-lane stack, provisioned from the program's measured entry
+ * frame (lp_lgpu_program.frame_size) as the CS shim provisions
+ * its arena: the per-lane stride of a launch is
+ * max(LP_LGPU_VS_STACK_FLOOR, align16(frame_size)), so a frame
+ * can never alias the neighbouring lane's slice, and the
+ * translator's LP_LGPU_VS_FRAME_MAX cap (lp_lgpu_nir.h) bounds
+ * the stride. The floor keeps the pre-existing 2 KiB window for
+ * ordinary programs bit-for-bit. One warp is resident per
+ * thread at a time (the jit_func loop reuses the arena warp by
+ * warp), so the arena is one warp wide and is retained at its
+ * high-water mark: 64 KiB for ordinary programs, 32 x frame
+ * for a large-frame program, at most 32 x 256 KiB = 8 MiB per
+ * thread at the cap -- the FS shim's fixed per-thread stack.
+ * Capacity doubles on growth, so retained capacity stays below
+ * twice the largest need. A replaced arena is retired, never
+ * freed: its GPU region stays registered for the life of the
+ * process (lp_lgpu.c), so freeing it would leave a registered
+ * region naming dead host memory. */
+#define LP_LGPU_VS_STACK_FLOOR 2048
+static _Thread_local uint8_t *lp_lgpu_vs_stack;
+static _Thread_local size_t lp_lgpu_vs_stack_cap; /* bytes */
+
+static uint8_t *
+lp_lgpu_vs_stack_arena(size_t stack_per_lane)
+{
+   const size_t need = LP_LGPU_WARP_WIDTH * stack_per_lane;
+   if (lp_lgpu_vs_stack && lp_lgpu_vs_stack_cap >= need)
+      return lp_lgpu_vs_stack;
+   size_t cap = lp_lgpu_vs_stack_cap
+                   ? lp_lgpu_vs_stack_cap
+                   : LP_LGPU_WARP_WIDTH * LP_LGPU_VS_STACK_FLOOR;
+   while (cap < need)
+      cap *= 2;
+   uint8_t *arena = aligned_alloc(16, cap);
+   if (!arena)
+      return NULL;
+   lp_lgpu_vs_stack = arena; /* previous arena retired, see above */
+   lp_lgpu_vs_stack_cap = cap;
+   return arena;
+}
 
 struct lp_lgpu_vs_layout {
    bool valid;
@@ -394,6 +427,29 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       return true;
    }
 
+   /* Stack provisioning for this launch (see the arena comment
+    * above): stride from the measured frame, floor for ordinary
+    * programs. The translator already declined frames past
+    * LP_LGPU_VS_FRAME_MAX, so the cap check here is unreachable
+    * by contract; it keeps the shim from ever running a frame
+    * its arena does not cover if that contract is broken. An
+    * allocation failure likewise drops the batch through the
+    * clip-all fail-safe rather than running undersized. */
+   if (prog->frame_size > LP_LGPU_VS_FRAME_MAX) {
+      lp_lgpu_vs_clip_all(io, count, stride);
+      return true;
+   }
+   const size_t stack_per_lane =
+      prog->frame_size > LP_LGPU_VS_STACK_FLOOR
+         ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
+         : (size_t)LP_LGPU_VS_STACK_FLOOR;
+   uint8_t *stack = lp_lgpu_vs_stack_arena(stack_per_lane);
+   if (!stack) {
+      fprintf(stderr, "lp_lgpu: VS stack arena allocation failed\n");
+      lp_lgpu_vs_clip_all(io, count, stride);
+      return true;
+   }
+
    /* ISA section 9: VS a0 = param block pointer. a1/a2 are the
     * per-lane attribute / output record bases: GPU addresses in
     * the section 6 space, backed by the launch's region table.
@@ -539,8 +595,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
 
    const uint32_t params_gpu =
       lp_lgpu_launch_add(lr, params, sizeof(params));
-   const uint32_t stack_gpu =
-      lp_lgpu_launch_add(lr, lp_lgpu_vs_stack, sizeof(lp_lgpu_vs_stack));
+   const uint32_t stack_gpu = lp_lgpu_launch_add(
+      lr, stack, LP_LGPU_WARP_WIDTH * stack_per_lane);
    if (!params_gpu || !stack_gpu) {
       free(img_table);
       free(samp_table);
@@ -624,7 +680,7 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                       (uint32_t)i * LP_LGPU_VS_MAX_SLOTS * 4 * 4; /* a2 */
          w.x[i][13] = 16; /* a3: output slot stride (one vec4, ISA S9) */
          w.x[i][2] = stack_gpu +
-                     (uint32_t)(i + 1) * LP_LGPU_STACK_PER_LANE; /* sp */
+                     (uint32_t)(i + 1) * (uint32_t)stack_per_lane; /* sp */
       }
       w.initial_mask = n == LP_LGPU_WARP_WIDTH
                           ? 0xFFFFFFFFu : ((1u << n) - 1);
@@ -636,7 +692,7 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       w.nr_regions = lr->n;
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
-      w.stack_stride = LP_LGPU_STACK_PER_LANE;
+      w.stack_stride = (uint32_t)stack_per_lane;
       if (prog->uses_textures) {
          w.tex_op = lp_lgpu_tex_op;
          w.tex_opaque = &tex_ctx;

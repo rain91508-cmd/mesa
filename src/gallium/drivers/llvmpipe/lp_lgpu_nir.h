@@ -156,12 +156,26 @@ struct lp_lgpu_as_slot {
  * LP_LGPU_FRAME_MAX: its shim's fixed 256 KiB per-lane allocation
  * is the binding constraint there.
  *
- * LP_LGPU_VS_FRAME_MAX is the VS shim's fixed per-lane stack
- * (lp_lgpu_vs.c provisions exactly this); VS programs past it
- * decline at translation time for the same reason. */
+ * LP_LGPU_VS_FRAME_MAX is the VS acceptance cap. It was 2048
+ * while the VS shim provisioned a fixed 32-lane x 2 KiB
+ * thread-local array: the bound was that array's size, not a
+ * program property, and it declined translated VS programs
+ * whose cross-block SSA slots measured past it (the glsl
+ * uniform-array/struct vertex frames of 2,064-5,808 B). The
+ * shim now provisions from the measured frame as CS does
+ * (lp_lgpu_vs.c: per-lane stride max(2 KiB floor,
+ * align16(frame)), one warp resident per thread at a time,
+ * arena retained at its high-water mark), so the bound is
+ * purely an acceptance cap and takes the general
+ * LP_LGPU_FRAME_MAX: the worst-case retained arena is
+ * 32 lanes x 256 KiB = 8 MiB per thread, exactly the FS
+ * shim's fixed per-thread stack, while an ordinary program
+ * retains only 32 x max(2 KiB, its frame). A VS program past
+ * the cap declines at translation time for the same reason
+ * as any stage: its frame would alias a neighbouring lane. */
 #define LP_LGPU_FRAME_MAX (256 * 1024)
 #define LP_LGPU_CS_FRAME_MAX (512 * 1024)
-#define LP_LGPU_VS_FRAME_MAX 2048
+#define LP_LGPU_VS_FRAME_MAX LP_LGPU_FRAME_MAX
 
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
