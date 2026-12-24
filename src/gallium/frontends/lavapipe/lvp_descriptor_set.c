@@ -491,10 +491,11 @@ lvp_descriptor_set_create(struct lvp_device *device,
    }
 
    if (lp_lgpu_sim_enabled()) {
-      lp_lgpu_note_desc_set(set->map, bo_size);
-      void *alias = llvmpipe_resource_data(set->bo);
-      if (alias && alias != set->map)
-         lp_lgpu_note_desc_set(alias, bo_size);
+      /* Note the set and its binding extents at creation too: a
+       * set that is only ever bound (immutable samplers, no
+       * update) still needs its extents for dynamic-slot count
+       * resolution. The re-note resets both note kinds first. */
+      lvp_lgpu_renote_set(set);
    }
 
    *out_set = set;
@@ -552,6 +553,29 @@ lvp_lgpu_type_is_buffer(VkDescriptorType type, bool *is_const)
    }
 }
 
+/* The extent kind of one descriptor type, or -1 when the type
+ * carries no image/sampler descriptor a dynamic tex slot can
+ * name. */
+static int
+lvp_lgpu_extent_kind(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      return LP_LGPU_EXTENT_SAMPLED;
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return LP_LGPU_EXTENT_STORAGE;
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+      return LP_LGPU_EXTENT_SAMPLER;
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      return LP_LGPU_EXTENT_COMBINED;
+   default:
+      return -1;
+   }
+}
+
 static void
 lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
                          const uint8_t *base)
@@ -563,6 +587,50 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
     * descriptor. This function is the only note source for a
     * set, so nothing else is wiped. */
    lp_lgpu_note_desc_set(base, set->bo->width0);
+
+   /* Image/sampler binding extents for dynamic-slot count
+    * resolution, noted in this same authoritative pass. A
+    * mutable binding notes an extent only when every element's
+    * effective type maps to one kind; a mixed or unwritten
+    * mutable binding notes none, so a dynamic slot naming it
+    * refuses publication instead of publishing across kinds. */
+   {
+      struct lp_lgpu_desc_extent *extents = NULL;
+      unsigned n_extents = 0;
+      if (set->layout->binding_count)
+         extents = malloc(set->layout->binding_count *
+                          sizeof(*extents));
+      if (extents) {
+         for (uint32_t i = 0; i < set->layout->binding_count; i++) {
+            const struct lvp_descriptor_set_binding_layout *bind =
+               &set->layout->binding[i];
+            if (!bind->valid || bind->array_size == 0)
+               continue;
+            int kind = -1;
+            for (uint32_t j = 0; j < bind->array_size; j++) {
+               const int k = lvp_lgpu_extent_kind(
+                  lvp_effective_descriptor_type(set, i, j));
+               if (j == 0)
+                  kind = k;
+               else if (k != kind) {
+                  kind = -1;
+                  break;
+               }
+            }
+            if (kind < 0)
+               continue;
+            extents[n_extents].offset = bind->offset;
+            extents[n_extents].count = bind->array_size;
+            extents[n_extents].stride = bind->stride;
+            extents[n_extents].kind = (uint8_t)kind;
+            extents[n_extents].planes =
+               (uint8_t)bind->max_plane_count;
+            n_extents++;
+         }
+         lp_lgpu_note_desc_extents(base, extents, n_extents);
+         free(extents);
+      }
+   }
 
    /* Collect the notes first and hand them over in one bulk call:
     * noting slot by slot re-searched the set's note array for

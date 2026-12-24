@@ -191,9 +191,10 @@
 /* CS param-block buffer area qwords (isa/lgpu_isa.py). */
 #define LGPU_PARAM_CS_SSBO_BASE_W 0u
 #define LGPU_PARAM_CS_CONST_BASE_W 32u
-#define LGPU_PARAM_CS_WORDS 132u
+#define LGPU_PARAM_CS_WORDS 164u
 #define LGPU_PARAM_CS_CONST_SIZE_W 84u
 #define LGPU_PARAM_CS_SSBO_SIZE_W 100u
+#define LGPU_PARAM_CS_FIRST_COUNT_W 132u
 
 /* CS param-block handle area qwords (section 9 amendment,
  * 2026-12-07: the FS-identical area appended after the CS
@@ -209,9 +210,10 @@
  * isa/lgpu_isa.py). */
 #define LGPU_PARAM_VS_SSBO_BASE_W 0u
 #define LGPU_PARAM_VS_CONST_BASE_W 32u
-#define LGPU_PARAM_VS_WORDS 132u
+#define LGPU_PARAM_VS_WORDS 164u
 #define LGPU_PARAM_VS_CONST_SIZE_W 84u
 #define LGPU_PARAM_VS_SSBO_SIZE_W 100u
+#define LGPU_PARAM_VS_FIRST_COUNT_W 132u
 
 /* VS param-block handle area qwords (section 9 amendment,
  * 2026-12-20: the CS-identical area appended after the VS
@@ -278,7 +280,8 @@
  * units, SSBOs in bytes; unbound slots publish 0. */
 #define LGPU_PARAM_FS_CONST_SIZE_W 74u
 #define LGPU_PARAM_FS_SSBO_SIZE_W 90u
-#define LGPU_PARAM_FS_WORDS 106u
+#define LGPU_PARAM_FS_FIRST_COUNT_W 106u
+#define LGPU_PARAM_FS_WORDS 138u
 
 /* Mask + shfl groups (custom-0; pinned M5, E-M5-3). */
 #define LGPU_MASK_FUNCT7 0x02u

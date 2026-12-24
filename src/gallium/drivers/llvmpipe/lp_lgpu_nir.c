@@ -314,6 +314,9 @@ struct lgpu_xlate {
    /* Reduce lowering: nesting depth inside divergent nir_if arms
     * and loop bodies (see xlate_reduce). */
    unsigned divergent_depth;
+   /* Loop nesting depth alone (emit_loop): the FS
+    * read_first_invocation step-cost bound reads it. */
+   unsigned loop_depth;
    bool have_divergence;
 
    /* FS color outputs collected from store_output, per
@@ -1133,6 +1136,7 @@ emit_tex_sparse(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
 }
 
 static LLVMValueRef param_handle(struct lgpu_xlate *x, unsigned qword);
+static bool const_eval_u64(nir_def *def, unsigned depth, uint64_t *out);
 
 /* Descriptor query (Landing 2): the dquery group (tag 0x08)
  * that replaced the tex group's SIZE form under ruling 7(c).
@@ -2178,6 +2182,22 @@ handle_base_w(struct lgpu_xlate *x)
    return LGPU_PARAM_FIRST_HANDLE_W;
 }
 
+/* The param-block word of tex slot 0's dynamic-count word, by
+ * stage (section 9 amendment, 2026-12-24: 32 count words appended
+ * after each stage's param block -- FS 106..137, CS/VS 132..163).
+ * The builder publishes a dynamic slot's resolved element count
+ * there; the guard in tex_handle_value loads it when the count
+ * was not declared in the shader. */
+static unsigned
+count_base_w(struct lgpu_xlate *x)
+{
+   if (x->stage == MESA_SHADER_COMPUTE)
+      return LGPU_PARAM_CS_FIRST_COUNT_W;
+   if (x->stage == MESA_SHADER_VERTEX)
+      return LGPU_PARAM_VS_FIRST_COUNT_W;
+   return LGPU_PARAM_FS_FIRST_COUNT_W;
+}
+
 /* The runtime handle value for a tex slot.  A static slot's param
  * word IS the handle.  A dynamic slot's param word carries the
  * published run's entry base, and the handle is computed at the
@@ -2208,9 +2228,14 @@ tex_handle_value(struct lgpu_xlate *x, int slot, nir_def *handle_def)
                ? LLVMBuildTrunc(x->bld, idx, i32, "")
                : LLVMBuildZExt(x->bld, idx, i32, "");
    }
+   /* Guard bound: the declared count when the shader linked it,
+    * else the count the builder resolved from the bound set's
+    * noted extent and published in the slot's count word. */
+   LLVMValueRef bound = ts->dyn_count
+      ? LLVMConstInt(i32, ts->dyn_count, false)
+      : param_handle(x, count_base_w(x) + slot);
    LLVMValueRef in_range = LLVMBuildICmp(
-      x->bld, LLVMIntULT, idx, LLVMConstInt(i32, ts->dyn_count, false),
-      "");
+      x->bld, LLVMIntULT, idx, bound, "");
    LLVMValueRef h = LLVMBuildAdd(
       x->bld, base,
       LLVMBuildMul(x->bld, idx,
@@ -2356,19 +2381,25 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
       }
       lod = v;
    }
-   if (x->tex_slots[img_slot].is_dynamic) {
-      /* The dynamic run publishes one entry per element, with no
-       * per-level entries for the query's level walk (gates
-       * item 4 scope). */
-      xlate_fail(x, "tex size on a dynamically-indexed handle "
-                    "outside subset");
-      return;
+   if (x->tex_slots[img_slot].is_dynamic && !levels_only &&
+       !samples_only) {
+      /* The dynamic run publishes one level-0 entry per element
+       * whose levels field is the element's level count, so
+       * levels/samples and size at lod 0 are exact on the element
+       * entry; size at lod > 0 would walk into the next
+       * element's entry and declines exactly. */
+      uint64_t lod_val;
+      if (!lod_src || !const_eval_u64(lod_src->ssa, 0, &lod_val) ||
+          lod_val != 0) {
+         xlate_fail(x, "tex size lod>0 on a dynamically-indexed "
+                       "handle outside subset");
+         return;
+      }
    }
    const uint8_t shtgt = tex_shader_target(t);
    if (shtgt)
       x->tex_slots[img_slot].shader_target = shtgt;
-   LLVMValueRef img_handle =
-      param_handle(x, handle_base_w(x) + img_slot);
+   LLVMValueRef img_handle = tex_handle_value(x, img_slot, img_def);
    LLVMValueRef packed =
       emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
                     : levels_only ? LGPU_DQUERY_F3_LEVELS
@@ -2580,15 +2611,10 @@ emit_txd_lod(struct lgpu_xlate *x, nir_tex_instr *t,
              LLVMValueRef img_handle, int img_slot,
              nir_src *ddx_src, nir_src *ddy_src, LLVMValueRef *slots)
 {
-   if (x->tex_slots[img_slot].is_dynamic) {
-      /* The dynamic run publishes one entry per element, with no
-       * per-level entries for a level walk (gates item 4 scope),
-       * so the level-0 size the footprint needs cannot be
-       * queried. */
-      xlate_fail(x, "txd size on a dynamically-indexed handle "
-                    "outside subset");
-      return NULL;
-   }
+   /* A dynamic handle's element entry carries the exact level-0
+    * size this footprint query reads (dquery admission,
+    * 2026-12-24); img_handle is already the element handle. */
+   (void)img_slot;
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef f32 = f32_type(x);
    LLVMValueRef packed = emit_dquery(x, LGPU_DQUERY_F3_SIZE,
@@ -3345,11 +3371,15 @@ unforce_handle_chain(nir_def *def, bool *plumbing)
  * element, cbuf_base + K + idx*S.  Yields the constant-buffer
  * index, the total constant offset K (element 0's offset for this
  * handle kind), the element stride S, and the index SSA def.
- * The index candidate must be a non-ALU def (a load result, an
- * intrinsic result, a phi): an ALU-computed candidate could be a
- * scaled subexpression (imul(imul(i,2),48) is (2i)*48, not i*96),
- * and misreading it would publish the wrong run; such shapes
- * decline instead. */
+ * The index candidate must not be a scaled
+ * subexpression (imul(imul(i,2),48) is (2i)*48, not i*96):
+ * load/intrinsic/phi results and value-arithmetic ALU results
+ * (ior/iadd/isub/iand/ixor/bcsel/mov -- the index arithmetic
+ * descriptorset_random walks descriptors with) are admitted,
+ * imul/ishl producers still decline, and the caller validates
+ * the traced stride against the handle kind so a decomposed
+ * chain like (3i)*32 for a combined sampler fails the
+ * stride/kind check instead of publishing a wrong run. */
 struct lgpu_dyn_acc {
    bool failed;
    bool base_found;
@@ -3435,9 +3465,24 @@ trace_dyn_walk(struct lgpu_dyn_acc *a, nir_def *def, unsigned depth)
       const uint64_t k = nir_src_as_uint(alu->src[term ^ 1].src);
       nir_def *idx = alu->src[term].src.ssa;
       nir_instr *idx_instr = idx ? nir_def_instr(idx) : NULL;
-      if (!idx || idx->index >= LGPU_MAX_DEFS ||
-          alu->src[term].swizzle[0] != 0 || !idx_instr ||
-          idx_instr->type == nir_instr_type_alu) {
+      bool idx_ok = idx && idx->index < LGPU_MAX_DEFS &&
+                    alu->src[term].swizzle[0] == 0 && idx_instr;
+      if (idx_ok && idx_instr->type == nir_instr_type_alu) {
+         switch (nir_instr_as_alu(idx_instr)->op) {
+         case nir_op_ior:
+         case nir_op_iadd:
+         case nir_op_isub:
+         case nir_op_iand:
+         case nir_op_ixor:
+         case nir_op_bcsel:
+         case nir_op_mov:
+            break;
+         default:
+            idx_ok = false;
+            break;
+         }
+      }
+      if (!idx_ok) {
          a->failed = true;
          return;
       }
@@ -3507,7 +3552,7 @@ static int
 tex_slot_for_dyn(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
                  bool is_image, uint64_t stride, uint32_t count)
 {
-   if (offset > UINT32_MAX || stride > UINT32_MAX || count == 0)
+   if (offset > UINT32_MAX || stride > UINT32_MAX)
       return -1;
    for (unsigned s = 0; s < x->nr_tex_slots; s++)
       if (x->tex_slots[s].is_dynamic &&
@@ -3592,6 +3637,20 @@ count_handle_uses(struct lgpu_xlate *x, nir_function_impl *impl,
          nir_foreach_src(instr, lgpu_handle_use_cb, &chk);
       }
    }
+}
+
+/* A dynamic chain's stride must be a descriptor size for its
+ * handle kind: image 64 (image descriptor) or 96 (combined /
+ * mutable element), sampler 32 or 96.  Anything else is a
+ * decomposed scaling, a planar binding (planes x size), or a
+ * kind confusion, and declines rather than publishing a wrong
+ * run; the launch-time extent lookup re-validates stride and
+ * kind against the bound set exactly. */
+static bool
+dyn_stride_kind_ok(bool is_image, uint64_t stride)
+{
+   return is_image ? (stride == 64 || stride == 96)
+                   : (stride == 32 || stride == 96);
 }
 
 /* Pre-pass: compute the bindless-handle plumbing set — the SSA defs
@@ -3717,10 +3776,13 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
 
    /* Resolve every tex handle src to its slot.  A src whose chain
     * carries a dynamic array index falls back to the dynamic
-    * trace when the shader's declared array size links (gates
-    * item 4). */
+    * trace (gates item 4); the slot's count is the declared size
+    * when the single-array-variable link makes it, else 0 =
+    * resolve at launch from the bound set's noted binding extent
+    * (handle-chain admission, 2026-12-24). */
    const uint32_t dyn_size = lgpu_dyn_array_size(x);
    bool dyn_used = false;
+   bool tex_slot_seen[LP_LGPU_MAX_TEX_SLOTS] = { false };
    if (!x->fail) {
       x->handle_slot_img = malloc(LGPU_MAX_DEFS * sizeof(int));
       x->handle_slot_samp = malloc(LGPU_MAX_DEFS * sizeof(int));
@@ -3742,42 +3804,55 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                unsigned cbuf;
                uint64_t off;
                bool traced = false;
+               bool stride_bad = false;
                int slot = -1;
                if (d && d->index < LGPU_MAX_DEFS) {
                   if (trace_handle_def(d, 0, &cbuf, &off)) {
                      traced = true;
                      slot = tex_slot_for(x, cbuf, off, is_image);
-                  } else if (dyn_size) {
+                  } else {
                      uint64_t stride;
                      nir_def *idx_def;
                      if (trace_handle_def_dyn(d, &cbuf, &off,
                                               &stride, &idx_def)) {
-                        traced = true;
-                        slot = tex_slot_for_dyn(x, cbuf, off,
-                                                is_image, stride,
-                                                dyn_size);
-                        if (slot >= 0) {
-                           x->dyn_idx_of[d->index] = idx_def;
-                           dyn_used = true;
+                        if (!dyn_stride_kind_ok(is_image, stride)) {
+                           stride_bad = true;
+                        } else {
+                           traced = true;
+                           slot = tex_slot_for_dyn(x, cbuf, off,
+                                                   is_image, stride,
+                                                   dyn_size);
+                           if (slot >= 0) {
+                              x->dyn_idx_of[d->index] = idx_def;
+                              dyn_used = true;
+                           }
                         }
                      }
                   }
                }
                if (slot < 0) {
-                  xlate_fail(x, traced
+                  xlate_fail(x, stride_bad
+                                ? "tex handle dynamic stride/kind "
+                                  "outside subset"
+                                : traced
                                 ? "tex handle slots exhausted or "
                                   "offset out of range"
                                 : "tex handle chain does not bottom "
                                   "out at a constant-buffer base");
                   break;
                }
+               tex_slot_seen[slot] = true;
                (is_image ? x->handle_slot_img : x->handle_slot_samp)
                   [d->index] = slot;
             }
          }
       }
       /* Resolve every image intrinsic's handle src the same way
-       * (always an image slot). */
+       * (always an image slot, marked storage): static trace,
+       * else the dynamic trace with the same count rule as tex
+       * srcs (handle-chain admission, 2026-12-24).  A slot a tex
+       * src already resolved as sampled cannot also publish as
+       * storage; that shape declines exactly. */
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (x->fail || !is_bindless_image_intrinsic(instr))
@@ -3785,16 +3860,47 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
             nir_def *d = nir_instr_as_intrinsic(instr)->src[0].ssa;
             unsigned cbuf;
             uint64_t off;
-            if (!d || d->index >= LGPU_MAX_DEFS ||
-                !trace_handle_def(d, 0, &cbuf, &off)) {
-               xlate_fail(x, "image handle chain does not bottom out "
-                             "at a constant-buffer base");
+            bool traced = false;
+            bool stride_bad = false;
+            int slot = -1;
+            if (d && d->index < LGPU_MAX_DEFS) {
+               if (trace_handle_def(d, 0, &cbuf, &off)) {
+                  traced = true;
+                  slot = tex_slot_for(x, cbuf, off, true);
+               } else {
+                  uint64_t stride;
+                  nir_def *idx_def;
+                  if (trace_handle_def_dyn(d, &cbuf, &off,
+                                           &stride, &idx_def)) {
+                     if (!dyn_stride_kind_ok(true, stride)) {
+                        stride_bad = true;
+                     } else {
+                        traced = true;
+                        slot = tex_slot_for_dyn(x, cbuf, off, true,
+                                                stride, dyn_size);
+                        if (slot >= 0) {
+                           x->dyn_idx_of[d->index] = idx_def;
+                           dyn_used = true;
+                        }
+                     }
+                  }
+               }
+            }
+            if (slot < 0) {
+               xlate_fail(x, stride_bad
+                             ? "image handle dynamic stride/kind "
+                               "outside subset"
+                             : traced
+                             ? "tex handle slots exhausted or "
+                               "offset out of range"
+                             : "image handle chain does not bottom "
+                               "out at a constant-buffer base");
                break;
             }
-            const int slot = tex_slot_for(x, cbuf, off, true);
-            if (slot < 0) {
-               xlate_fail(x, "tex handle slots exhausted or "
-                             "offset out of range");
+            if (tex_slot_seen[slot] &&
+                !x->tex_slots[slot].is_storage) {
+               xlate_fail(x, "handle slot used as both sampled "
+                             "and storage");
                break;
             }
             x->tex_slots[slot].is_storage = true;
@@ -5435,6 +5541,15 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
    }
    LLVMValueRef lod = LLVMConstInt(int_type(x, 32), 0, false);
    if (!levels_only && !samples_only) {
+      if (x->tex_slots[slot].is_dynamic) {
+         uint64_t lod_val;
+         if (!const_eval_u64(instr->src[1].ssa, 0, &lod_val) ||
+             lod_val != 0) {
+            xlate_fail(x, "image size lod>0 on a dynamically-"
+                          "indexed handle outside subset");
+            return;
+         }
+      }
       LLVMValueRef v = def_comp_as(x, instr->src[1].ssa, 0, false);
       if (!v) {
          xlate_fail(x, "image size lod source missing");
@@ -5442,7 +5557,8 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
       }
       lod = v;
    }
-   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef img_handle =
+      tex_handle_value(x, slot, instr->src[0].ssa);
    LLVMValueRef packed =
       emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
                     : levels_only ? LGPU_DQUERY_F3_LEVELS
@@ -5514,7 +5630,7 @@ xlate_subpass_load(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       sample_bits = v;
    }
-   LLVMValueRef sel = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef sel = tex_handle_value(x, slot, hdef);
    LLVMValueRef packed = emit_fbfetch(x, sel, sample_bits);
    const bool is_float =
       nir_alu_type_get_base_type(
@@ -5699,7 +5815,8 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
     * slot; stage zeros through them (image loads carry no
     * offset operand). */
    const unsigned nslots = ncoord + 1 + 3;
-   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef img_handle =
+      tex_handle_value(x, slot, instr->src[0].ssa);
    LLVMValueRef samp_handle = zero;
    LLVMValueRef out_bits[4];
    LLVMValueRef residency_bits = NULL;
@@ -5787,6 +5904,13 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
        * entry; the handle-offset-by-lod convention would name
        * another image's entry. Valid MS stores carry lod 0. */
       xlate_fail(x, "image store on MS image with nonzero lod outside subset");
+      return;
+   }
+   if (x->tex_slots[slot].is_dynamic && lod_val) {
+      /* Same bound for a dynamic run: one entry per element, so
+       * a lod handle offset would name the next element. */
+      xlate_fail(x, "image store lod>0 on a dynamically-indexed "
+                    "handle outside subset");
       return;
    }
    LLVMValueRef zero = LLVMConstInt(int_type(x, 32), 0, false);
@@ -5882,7 +6006,8 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
     * every other dim, as staged before the stride landing); the
     * service adds sample * img_entry_sample_stride. */
    LLVMValueRef coord_bits[4] = { cx, cy, cz, sample_bits };
-   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef img_handle =
+      tex_handle_value(x, slot, instr->src[0].ssa);
    if (lod_val) {
       img_handle = LLVMBuildAdd(
          x->bld, img_handle,
@@ -6057,7 +6182,8 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
       xlate_fail(x, "image atomic operand source missing");
       return;
    }
-   LLVMValueRef img_handle = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef img_handle =
+      tex_handle_value(x, slot, instr->src[0].ssa);
    LLVMValueRef out_bits[1];
    emit_tex_atomic(x, funct3, aux, coord_bits, value_bits, compare_bits,
                    img_handle, is64, out_bits);
@@ -7469,6 +7595,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    case nir_intrinsic_shuffle:
    case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
    case nir_intrinsic_shuffle_down:
    case nir_intrinsic_shuffle_up:
    case nir_intrinsic_shuffle_xor: {
@@ -7477,11 +7604,81 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          x->defs[instr->src[0].ssa->index].valid &&
          x->defs[instr->src[0].ssa->index].is_float;
       LLVMValueRef val = def_comp_as(x, instr->src[0].ssa, 0, is_float);
-      LLVMValueRef sel = def_comp_as(x, instr->src[1].ssa, 0, false);
-      if (!val || !sel) { xlate_fail(x, "shuffle operand missing"); break; }
+      LLVMValueRef sel =
+         instr->intrinsic == nir_intrinsic_read_first_invocation
+            ? NULL
+            : def_comp_as(x, instr->src[1].ssa, 0, false);
+      if (!val || (instr->intrinsic !=
+                      nir_intrinsic_read_first_invocation && !sel)) {
+         xlate_fail(x, "shuffle operand missing");
+         break;
+      }
       LLVMValueRef lane = emit_csrr(x, LGPU_CSR_LANEID);
       LLVMValueRef abs_lane;
       switch (instr->intrinsic) {
+      case nir_intrinsic_read_first_invocation: {
+         /* Step-cost bound (handle-chain admission, 2026-12-24):
+          * the non-uniform-access lowering wraps the access in
+          * its own RFI loop (depth 1, admitted); a user loop
+          * around that (depth >= 2) is the descriptor_indexing
+          * in_loop shape -- a frame-sized trip count executed
+          * per FS stamp in the interpreter, minutes per case
+          * against a native-fallback Pass.  Decline it exactly
+          * in FS; CS/VS invocation counts bound the same shape
+          * to seconds and keep executing. */
+         if (x->stage == MESA_SHADER_FRAGMENT &&
+             x->loop_depth >= 2) {
+            xlate_fail(x, "read_first_invocation in nested loop "
+                          "outside subset");
+            abs_lane = lane;
+            break;
+         }
+         /* Ballot the non-helper lanes, take the lowest set bit
+          * of the subgroup-relative mask, shuffle from there.
+          * Helper lanes are excluded from the predicate exactly
+          * as gallivm's first_active_invocation excludes them
+          * (mask_vec, not the helper-inclusive mask): a helper's
+          * index value must not become the value every real lane
+          * compares against in the non-uniform-access loop.  The
+          * trailing-zero count rides ctpop((m & -m) - 1), the
+          * find_lsb construction (llvm.cttz would pull a .rodata
+          * table this target rejects); an all-helper subgroup
+          * yields lane 0 of the subgroup, gallivm's
+          * any_active=false outcome. */
+         LLVMTypeRef i32 = int_type(x, 32);
+         LLVMValueRef helper = emit_csrr(x, LGPU_CSR_HELPER);
+         LLVMValueRef pred = LLVMBuildICmp(
+            x->bld, LLVMIntEQ, helper,
+            LLVMConstInt(i32, 0, false), "");
+         pred = LLVMBuildZExt(x->bld, pred, i32, "");
+         LLVMValueRef mask = emit_ballot(x, pred);
+         LLVMValueRef base = LLVMBuildAnd(
+            x->bld, lane, LLVMConstInt(i32, ~7u, false), "");
+         LLVMValueRef rel = LLVMBuildAnd(
+            x->bld, LLVMBuildLShr(x->bld, mask, base, ""),
+            LLVMConstInt(i32, 0xFF, false), "");
+         LLVMTypeRef ty[1] = { i32 };
+         LLVMValueRef decl = intrinsic_decl(x, "llvm.ctpop", ty, 1);
+         if (!decl) {
+            xlate_fail(x, "ctpop unavailable");
+            abs_lane = base;
+            break;
+         }
+         LLVMValueRef lowbit = LLVMBuildAnd(
+            x->bld, rel, LLVMBuildNeg(x->bld, rel, ""), "");
+         LLVMValueRef below = LLVMBuildSub(
+            x->bld, lowbit, LLVMConstInt(i32, 1, false), "");
+         LLVMValueRef args[1] = { below };
+         LLVMValueRef tz = LLVMBuildCall2(
+            x->bld, LLVMFunctionType(i32, ty, 1, false), decl,
+            args, 1, "");
+         LLVMValueRef is_zero = LLVMBuildICmp(
+            x->bld, LLVMIntEQ, rel, LLVMConstInt(i32, 0, false), "");
+         tz = LLVMBuildSelect(x->bld, is_zero,
+                              LLVMConstInt(i32, 0, false), tz, "");
+         abs_lane = LLVMBuildAdd(x->bld, base, tz, "");
+         break;
+      }
       case nir_intrinsic_shuffle:
       case nir_intrinsic_read_invocation: {
          /* read_invocation is the same subgroup-relative lane
@@ -9491,6 +9688,7 @@ emit_loop(struct lgpu_xlate *x, struct exec_list *list, nir_cf_node *node,
     * the participant set of a reduce there is the dynamic mask,
     * not the full cluster (see xlate_reduce). */
    x->divergent_depth++;
+   x->loop_depth++;
    if (!emit_cf_list(x, &loop->body, header, &inner))
       return false;
    /* Latch: the body's last block falls back to the header. */
@@ -9507,6 +9705,7 @@ emit_loop(struct lgpu_xlate *x, struct exec_list *list, nir_cf_node *node,
          return false;
    }
    x->divergent_depth--;
+   x->loop_depth--;
    x->cur_block = NULL;
    x->cur_terminated = true;
    return true;

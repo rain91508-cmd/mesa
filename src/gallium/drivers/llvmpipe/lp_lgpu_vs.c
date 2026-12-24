@@ -564,16 +564,26 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
     * descriptor-form), and fb-output slots cannot occur at VS. */
    uint8_t *img_table = NULL;
    uint8_t *samp_table = NULL;
-   struct lp_lgpu_tex_ctx tex_ctx;
-   memset(&tex_ctx, 0, sizeof(tex_ctx));
+   struct lp_lgpu_tex_ctx *tex_ctx = NULL;
    if (!publish_failed && prog->uses_textures) {
-      img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
-      samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
-      if (!img_table || !samp_table ||
+      static __thread uint8_t *tls_img_table;
+      if (!tls_img_table)
+         tls_img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
+      img_table = tls_img_table;
+      static __thread uint8_t *tls_samp_table;
+      if (!tls_samp_table)
+         tls_samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
+      samp_table = tls_samp_table;
+      static __thread struct lp_lgpu_tex_ctx *tls_tex_ctx;
+      if (!tls_tex_ctx)
+         tls_tex_ctx = calloc(1, sizeof(*tls_tex_ctx));
+      tex_ctx = tls_tex_ctx;
+      if (!img_table || !samp_table || !tex_ctx ||
           !lp_lgpu_tex_build_tables(prog, resources, NULL, NULL,
                                      LGPU_PARAM_VS_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_VS_FIRST_HANDLE_W,
-                                     params, &tex_ctx,
+                                     LGPU_PARAM_VS_FIRST_COUNT_W,
+                                     params, tex_ctx,
                                      img_table, samp_table, lr)) {
          fprintf(stderr, "lp_lgpu: VS tex table build failed\n");
          publish_failed = true;
@@ -585,8 +595,6 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             true;
          lp_lgpu_acct_declined("VS", "publish");
       }
-      free(img_table);
-      free(samp_table);
       free(heap_copy);
       free(rt_copy);
       lp_lgpu_vs_clip_all(io, count, stride);
@@ -598,8 +606,6 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
    const uint32_t stack_gpu = lp_lgpu_launch_add(
       lr, stack, LP_LGPU_WARP_WIDTH * stack_per_lane);
    if (!params_gpu || !stack_gpu) {
-      free(img_table);
-      free(samp_table);
       free(heap_copy);
       free(rt_copy);
       lp_lgpu_vs_clip_all(io, count, stride);
@@ -695,13 +701,13 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       w.stack_stride = (uint32_t)stack_per_lane;
       if (prog->uses_textures) {
          w.tex_op = lp_lgpu_tex_op;
-         w.tex_opaque = &tex_ctx;
+         w.tex_opaque = tex_ctx;
          w.tex_img_table = img_table;
          w.tex_img_table_bytes =
-            tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
+            tex_ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
          w.tex_samp_table = samp_table;
          w.tex_samp_table_bytes =
-            tex_ctx.nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+            tex_ctx->nr_samp_entries * LGPU_SAMP_DESC_SIZE;
       }
 
       if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
@@ -764,8 +770,6 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          any_clip = any_clip || mask != 0;
       }
    }
-   free(img_table);
-   free(samp_table);
    free(heap_copy);
    free(rt_copy);
    return any_clip;

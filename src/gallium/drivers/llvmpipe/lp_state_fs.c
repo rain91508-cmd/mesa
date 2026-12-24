@@ -4020,9 +4020,13 @@ generate_variant(struct llvmpipe_context *lp,
       lp_lgpu_translate_set_fs_sample_pos(NULL, 0);
       if (prog) {
          prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
+         prog->fs_native_jit[0] =
+            (void *)variant->jit_function[RAST_WHOLE];
+         prog->fs_native_jit[1] =
+            (void *)variant->jit_function[RAST_EDGE_TEST];
          variant->lgpu_prog = prog;
-         variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
-         variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
+         variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func_whole;
+         variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func_edge;
          lgpu_rq_done = true;
       }
    }
@@ -4127,9 +4131,13 @@ generate_variant(struct llvmpipe_context *lp,
       lp_lgpu_translate_set_fs_sample_pos(NULL, 0);
       if (prog) {
          prog->fs_alpha_to_one = variant->key.blend.alpha_to_one;
+         prog->fs_native_jit[0] =
+            (void *)variant->jit_function[RAST_WHOLE];
+         prog->fs_native_jit[1] =
+            (void *)variant->jit_function[RAST_EDGE_TEST];
          variant->lgpu_prog = prog;
-         variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func;
-         variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func;
+         variant->jit_function[RAST_WHOLE] = lp_lgpu_frag_func_whole;
+         variant->jit_function[RAST_EDGE_TEST] = lp_lgpu_frag_func_edge;
       }
    } else if (lp_lgpu_sim_enabled()) {
       /* The variant keeps the native JIT: account the refusal, one

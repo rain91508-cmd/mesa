@@ -275,16 +275,26 @@ lp_lgpu_cs_func(const void *prog_,
     * lp_lgpu_tex.c — one builder, both stages. */
    uint8_t *img_table = NULL;
    uint8_t *samp_table = NULL;
-   struct lp_lgpu_tex_ctx tex_ctx;
-   memset(&tex_ctx, 0, sizeof(tex_ctx));
+   struct lp_lgpu_tex_ctx *tex_ctx = NULL;
    if (prog->uses_textures) {
-      img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
-      samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
-      if (!img_table || !samp_table ||
+      static __thread uint8_t *tls_img_table;
+      if (!tls_img_table)
+         tls_img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
+      img_table = tls_img_table;
+      static __thread uint8_t *tls_samp_table;
+      if (!tls_samp_table)
+         tls_samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
+      samp_table = tls_samp_table;
+      static __thread struct lp_lgpu_tex_ctx *tls_tex_ctx;
+      if (!tls_tex_ctx)
+         tls_tex_ctx = calloc(1, sizeof(*tls_tex_ctx));
+      tex_ctx = tls_tex_ctx;
+      if (!img_table || !samp_table || !tex_ctx ||
           !lp_lgpu_tex_build_tables(prog, resources, NULL, NULL,
                                      LGPU_PARAM_CS_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_CS_FIRST_HANDLE_W,
-                                     params, &tex_ctx,
+                                     LGPU_PARAM_CS_FIRST_COUNT_W,
+                                     params, tex_ctx,
                                      img_table, samp_table, lr)) {
          fprintf(stderr, "lp_lgpu: CS tex table build failed\n");
          /* Refuse the launch: the caller runs this workgroup
@@ -296,8 +306,6 @@ lp_lgpu_cs_func(const void *prog_,
                true;
             lp_lgpu_acct_declined("CS", "publish");
          }
-         free(img_table);
-         free(samp_table);
          free(heap_copy); free(rt_copy);
          return false;
       }
@@ -334,6 +342,7 @@ lp_lgpu_cs_func(const void *prog_,
       free(csrs);
       free(arrivals);
       free(stacks);
+      free(slm_buf);
       free(heap_copy); free(rt_copy);
       return false;
    }
@@ -359,8 +368,6 @@ lp_lgpu_cs_func(const void *prog_,
       free(arrivals);
       free(stacks);
       free(slm_buf);
-      free(img_table);
-      free(samp_table);
       free(heap_copy); free(rt_copy);
       return false;
    }
@@ -412,13 +419,13 @@ lp_lgpu_cs_func(const void *prog_,
       w->atomic_opaque = NULL;
       if (prog->uses_textures) {
          w->tex_op = lp_lgpu_tex_op;
-         w->tex_opaque = &tex_ctx;
+         w->tex_opaque = tex_ctx;
          w->tex_img_table = img_table;
          w->tex_img_table_bytes =
-            tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
+            tex_ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
          w->tex_samp_table = samp_table;
          w->tex_samp_table_bytes =
-            tex_ctx.nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+            tex_ctx->nr_samp_entries * LGPU_SAMP_DESC_SIZE;
       }
 
       for (uint32_t l = 0; l < lanes; l++) {
@@ -496,8 +503,6 @@ lp_lgpu_cs_func(const void *prog_,
    free(arrivals);
    free(stacks);
    free(slm_buf);
-   free(img_table);
-   free(samp_table);
    free(heap_copy); free(rt_copy);
    return true;
 }

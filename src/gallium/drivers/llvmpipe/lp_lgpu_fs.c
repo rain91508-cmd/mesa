@@ -2653,8 +2653,51 @@ lp_lgpu_epi_store(const struct lp_lgpu_epi_rt *e, uint8_t *dst_ptr,
    memcpy(dst_ptr, out_texel, blocksize);
 }
 
-void
-lp_lgpu_frag_func(const struct lp_jit_context *context,
+/* Publish-refusal fallback (handle-chain admission, 2026-12-24):
+ * a stamp whose tables cannot publish (capacity, null or
+ * kind-mismatched element, missing extent) executes on the
+ * variant's retained native JIT function, exactly the bounded
+ * refusal a CS/VS launch makes, instead of dropping the tile.
+ * The shim decides publication before any framebuffer side
+ * effect (the ZS early test and the invocation counts run after
+ * the tables build), so the native function sees the stamp
+ * untouched.  The refusal is accounted once per program. */
+static void
+lp_lgpu_fs_publish_refused(const struct lp_lgpu_program *prog,
+                           unsigned mode,
+                           const struct lp_jit_context *context,
+                           const struct lp_jit_resources *res,
+                           uint32_t x, uint32_t y, uint32_t facing,
+                           const void *a0, const void *dadx,
+                           const void *dady, uint8_t **color,
+                           uint8_t *depth, uint64_t mask0,
+                           uint64_t mask1,
+                           struct lp_jit_thread_data *thread_data,
+                           unsigned *stride, unsigned depth_stride,
+                           unsigned *color_sample_stride,
+                           unsigned depth_sample_stride)
+{
+   if (!prog->publish_declined_reported) {
+      ((struct lp_lgpu_program *)prog)->publish_declined_reported =
+         true;
+      lp_lgpu_acct_declined("FS", "publish");
+   }
+   if (prog->fs_native_jit[mode])
+      ((lp_jit_frag_func)prog->fs_native_jit[mode])(
+         context, res, x, y, facing, a0, dadx, dady, color, depth,
+         mask0, mask1, thread_data, stride, depth_stride,
+         color_sample_stride, depth_sample_stride);
+}
+
+#define FS_REFUSE()                                                  \
+   lp_lgpu_fs_publish_refused(prog, mode, context, res, x, y,       \
+                              facing, a0, dadx, dady, color, depth, \
+                              mask0, mask1, thread_data, stride,    \
+                              depth_stride, color_sample_stride,    \
+                              depth_sample_stride)
+
+static void
+lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
                   const struct lp_jit_resources *res,
                   uint32_t x, uint32_t y, uint32_t facing,
                   const void *a0, const void *dadx, const void *dady,
@@ -2663,7 +2706,8 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                   struct lp_jit_thread_data *thread_data,
                   unsigned *stride, unsigned depth_stride,
                   unsigned *color_sample_stride,
-                  unsigned depth_sample_stride)
+                  unsigned depth_sample_stride,
+                  unsigned mode)
 {
    const struct lp_lgpu_program *prog = lp_lgpu_fs_prog;
    if (lp_lgpu_debug_enabled()) {
@@ -2770,85 +2814,10 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             ? 0 : d->channel[d->swizzle[1]].shift;
       }
    }
-   if (zs_active && (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST)) {
-      for (unsigned s = 0; s < nr_samples; s++) {
-         for (unsigned i = 0; i < 16; i++) {
-            if (!(group_mask[s] & (1u << i)))
-               continue;
-            const unsigned dx = (i & 1) + ((i & 4) >> 1);
-            const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
-            uint8_t *ptr = depth + (size_t)s * depth_sample_stride +
-                           (size_t)dy * depth_stride +
-                           (size_t)dx * zs_texel_bytes;
-            uint32_t word, word2, ow, ow2;
-            lp_lgpu_zs_texel_load(ptr, zs_texel_bytes, &word, &word2);
-            const float z = lp_lgpu_zs_eval(
-               a0, dadx, dady, x, y, dx, dy, s, nr_samples, &zs_env,
-               context, thread_data->raster_state.viewport_index);
-            const bool pass = lp_lgpu_zs_test(&zs_env, facing != 0, z,
-                                              word, word2, &ow, &ow2);
-            if (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_WRITE) {
-               lp_lgpu_zs_texel_store(ptr, zs_texel_bytes, ow, ow2);
-            } else {
-               zs_def_word[s][i] = ow;
-               zs_def_word2[s][i] = ow2;
-            }
-            if (!pass)
-               group_mask[s] &= ~(1u << i);
-         }
-      }
-      stamp_mask = 0;
-      for (unsigned s = 0; s < nr_samples; s++)
-         stamp_mask |= group_mask[s];
-   }
-
-   /* Pipeline statistics (FRAGMENT_SHADER_INVOCATIONS): count the
-    * invocations the way the JIT-emitted code does. In
-    * generate_fs_loop (lp_state_fs.c) the increment is emitted at
-    * shader entry, before the shader body runs: per loop iteration
-    * it adds the popcount of the execution mask -- the coverage
-    * mask as modified by the early depth/stencil test -- to
-    * thread_data->ps_invocations via lp_build_occlusion_count.
-    * The mask at the equivalent point here is the coverage mask
-    * the rasterizer handed in, as modified by the early
-    * depth/stencil test above when the variant's placement has one
-    * (the late placement counts the pre-test mask, as natively),
-    * and the per-stamp total is its popcount. The count precedes the body in the JIT too, so
-    * discards in the shader cannot subtract from it. The JIT skips
-    * the count for the null shader (num_instructions <= 1); that
-    * case cannot reach the sim, because the translator declines
-    * any FS that writes no color output (lp_lgpu_nir.c) and the
-    * shim is only installed for translated programs. For an MS
-    * variant stamp_mask is the recombined (OR) mask, which is
-    * also the mask the native loop counts with at min_samples
-    * == 1. At min_samples > 1 the native increment sits inside
-    * the sample loop and counts each iteration's forced mask, so
-    * the total is the sum of the groups' popcounts. */
-   if (lp_lgpu_fs_min_samples > 1) {
-      unsigned total = 0;
-      for (unsigned s = 0; s < nr_samples; s++)
-         total += __builtin_popcount(group_mask[s]);
-      thread_data->ps_invocations += total;
-   } else {
-      thread_data->ps_invocations += __builtin_popcount(stamp_mask);
-   }
-
-   /* Gates B-OCC, placement (a): with a genuine early depth test
-    * the native count runs here, inside the first sample loop,
-    * on the post-early-test mask (lp_state_fs.c:1019); discards,
-    * alpha-to-coverage and the sample mask do not reduce it. */
-   if (lp_lgpu_fs_key_occlusion &&
-       (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST) &&
-       !(lp_lgpu_fs_zs_mode & LP_LGPU_ZS_INFERRED)) {
-      unsigned vis = 0;
-      for (unsigned s = 0; s < nr_samples; s++)
-         vis += __builtin_popcount(group_mask[s]);
-      thread_data->vis_counter += vis;
-   }
-
    if (!stamp_mask) {
          return;
    }
+
 
    /* Interp coefficient channel. The JIT coefficient arrays are
     * vec4-major with slot 0 = position; shader channel attr (input
@@ -2975,20 +2944,14 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
    if (!stack_gpu || !params_gpu)
       publish_failed = true;
    if (publish_failed) {
-      /* No native pointer to fall back to at this call site; the
-       * tile is dropped and the refusal accounted once per
-       * program, exactly like a tex publish refusal below. */
-      if (!prog->publish_declined_reported) {
-         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
-            true;
-         lp_lgpu_acct_declined("FS", "publish");
-      }
+      FS_REFUSE();
       return;
    }
-   uint8_t img_table[LP_LGPU_TEX_IMG_TABLE_BYTES];
-   uint8_t samp_table[LP_LGPU_TEX_SAMP_TABLE_BYTES];
-   struct lp_lgpu_tex_ctx tex_ctx;
-   memset(&tex_ctx, 0, sizeof(tex_ctx));
+   /* Heap tables/ctx: at the whole-array entry capacities these
+    * are far past stack size (handle-chain admission). */
+   uint8_t *img_table = NULL;
+   uint8_t *samp_table = NULL;
+   struct lp_lgpu_tex_ctx *tex_ctx = NULL;
    if (prog->uses_textures) {
       /* Shared with the CS shim (lp_lgpu_tex.c): resolve the
        * program's tex slots against this draw's resources and
@@ -3029,21 +2992,27 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
             fo->format = fmt;
          }
       }
-      if (!lp_lgpu_tex_build_tables(prog, res, &index_units,
+      static __thread uint8_t *tls_img_table;
+      if (!tls_img_table)
+         tls_img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
+      img_table = tls_img_table;
+      static __thread uint8_t *tls_samp_table;
+      if (!tls_samp_table)
+         tls_samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
+      samp_table = tls_samp_table;
+      static __thread struct lp_lgpu_tex_ctx *tls_tex_ctx;
+      if (!tls_tex_ctx)
+         tls_tex_ctx = calloc(1, sizeof(*tls_tex_ctx));
+      tex_ctx = tls_tex_ctx;
+      if (!img_table || !samp_table || !tex_ctx ||
+          !lp_lgpu_tex_build_tables(prog, res, &index_units,
                                      &fb_outputs,
                                      LGPU_PARAM_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_FIRST_HANDLE_W,
-                                     params, &tex_ctx,
+                                     LGPU_PARAM_FS_FIRST_COUNT_W,
+                                     params, tex_ctx,
                                      img_table, samp_table, lr)) {
-         /* The rasterizer has no native pointer to fall back to
-          * at this call site (jit_function IS this function), so
-          * the tile is dropped; the refusal is still accounted
-          * (once per program) so the case is not counted retired. */
-         if (!prog->publish_declined_reported) {
-            ((struct lp_lgpu_program *)prog)->publish_declined_reported =
-               true;
-            lp_lgpu_acct_declined("FS", "publish");
-         }
+         FS_REFUSE();
          return;
       }
    }
@@ -3053,13 +3022,90 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
     * name objects this launch did not publish. */
    lp_lgpu_launch_add_all(lr);
    if (lr->overflow) {
-      if (!prog->publish_declined_reported) {
-         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
-            true;
-         lp_lgpu_acct_declined("FS", "publish");
-      }
+      FS_REFUSE();
       return;
    }
+
+   if (zs_active && (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST)) {
+      for (unsigned s = 0; s < nr_samples; s++) {
+         for (unsigned i = 0; i < 16; i++) {
+            if (!(group_mask[s] & (1u << i)))
+               continue;
+            const unsigned dx = (i & 1) + ((i & 4) >> 1);
+            const unsigned dy = ((i & 2) >> 1) + ((i & 8) >> 2);
+            uint8_t *ptr = depth + (size_t)s * depth_sample_stride +
+                           (size_t)dy * depth_stride +
+                           (size_t)dx * zs_texel_bytes;
+            uint32_t word, word2, ow, ow2;
+            lp_lgpu_zs_texel_load(ptr, zs_texel_bytes, &word, &word2);
+            const float z = lp_lgpu_zs_eval(
+               a0, dadx, dady, x, y, dx, dy, s, nr_samples, &zs_env,
+               context, thread_data->raster_state.viewport_index);
+            const bool pass = lp_lgpu_zs_test(&zs_env, facing != 0, z,
+                                              word, word2, &ow, &ow2);
+            if (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_WRITE) {
+               lp_lgpu_zs_texel_store(ptr, zs_texel_bytes, ow, ow2);
+            } else {
+               zs_def_word[s][i] = ow;
+               zs_def_word2[s][i] = ow2;
+            }
+            if (!pass)
+               group_mask[s] &= ~(1u << i);
+         }
+      }
+      stamp_mask = 0;
+      for (unsigned s = 0; s < nr_samples; s++)
+         stamp_mask |= group_mask[s];
+   }
+
+   /* Pipeline statistics (FRAGMENT_SHADER_INVOCATIONS): count the
+    * invocations the way the JIT-emitted code does. In
+    * generate_fs_loop (lp_state_fs.c) the increment is emitted at
+    * shader entry, before the shader body runs: per loop iteration
+    * it adds the popcount of the execution mask -- the coverage
+    * mask as modified by the early depth/stencil test -- to
+    * thread_data->ps_invocations via lp_build_occlusion_count.
+    * The mask at the equivalent point here is the coverage mask
+    * the rasterizer handed in, as modified by the early
+    * depth/stencil test above when the variant's placement has one
+    * (the late placement counts the pre-test mask, as natively),
+    * and the per-stamp total is its popcount. The count precedes the body in the JIT too, so
+    * discards in the shader cannot subtract from it. The JIT skips
+    * the count for the null shader (num_instructions <= 1); that
+    * case cannot reach the sim, because the translator declines
+    * any FS that writes no color output (lp_lgpu_nir.c) and the
+    * shim is only installed for translated programs. For an MS
+    * variant stamp_mask is the recombined (OR) mask, which is
+    * also the mask the native loop counts with at min_samples
+    * == 1. At min_samples > 1 the native increment sits inside
+    * the sample loop and counts each iteration's forced mask, so
+    * the total is the sum of the groups' popcounts. */
+   if (lp_lgpu_fs_min_samples > 1) {
+      unsigned total = 0;
+      for (unsigned s = 0; s < nr_samples; s++)
+         total += __builtin_popcount(group_mask[s]);
+      thread_data->ps_invocations += total;
+   } else {
+      thread_data->ps_invocations += __builtin_popcount(stamp_mask);
+   }
+
+   /* Gates B-OCC, placement (a): with a genuine early depth test
+    * the native count runs here, inside the first sample loop,
+    * on the post-early-test mask (lp_state_fs.c:1019); discards,
+    * alpha-to-coverage and the sample mask do not reduce it. */
+   if (lp_lgpu_fs_key_occlusion &&
+       (lp_lgpu_fs_zs_mode & LP_LGPU_ZS_EARLY_TEST) &&
+       !(lp_lgpu_fs_zs_mode & LP_LGPU_ZS_INFERRED)) {
+      unsigned vis = 0;
+      for (unsigned s = 0; s < nr_samples; s++)
+         vis += __builtin_popcount(group_mask[s]);
+      thread_data->vis_counter += vis;
+   }
+
+   if (!stamp_mask) {
+         return;
+   }
+
 
    /* Sample iteration (gates item 6). Tier 1 (min_samples == 1):
     * one execution under the recombined mask, stores replicated
@@ -3203,7 +3249,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                        : smask_in[i];
 
       struct lp_lgpu_fb_fetch_env fb_env;
-      fb_env.ctx = &tex_ctx;
+      fb_env.ctx = tex_ctx;
       fb_env.csr = &csr;
 
       struct lp_lgpu_warp_state w;
@@ -3219,13 +3265,13 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
       w.trace_opaque = NULL;
       if (prog->uses_textures) {
          w.tex_op = lp_lgpu_tex_op;
-         w.tex_opaque = &tex_ctx;
+         w.tex_opaque = tex_ctx;
          w.fb_fetch = lp_lgpu_fs_fb_fetch;
          w.fb_fetch_opaque = &fb_env;
          w.tex_img_table = img_table;
-         w.tex_img_table_bytes = tex_ctx.nr_img_entries * LGPU_IMG_DESC_SIZE;
+         w.tex_img_table_bytes = tex_ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
          w.tex_samp_table = samp_table;
-         w.tex_samp_table_bytes = tex_ctx.nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+         w.tex_samp_table_bytes = tex_ctx->nr_samp_entries * LGPU_SAMP_DESC_SIZE;
       }
       w.csr_read = lp_lgpu_fs_csr_read;
       w.csr_opaque = &csr;
@@ -3292,7 +3338,7 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
                     "GPU 0x%08x\n", w.fault_pc,
                     w.fault_access == LP_LGPU_FAULT_LOAD ? "load" :
                     w.fault_access == LP_LGPU_FAULT_STORE ? "store" : "amo",
-                    w.fault_addr);
+                     w.fault_addr);
          else
             fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u "
                     "word=0x%08x\n", w.fault_pc, w.fault_word);
@@ -3571,4 +3617,40 @@ lp_lgpu_frag_func(const struct lp_jit_context *context,
          }
       }
    }
+}
+
+void
+lp_lgpu_frag_func_whole(const struct lp_jit_context *context,
+                  const struct lp_jit_resources *res,
+                  uint32_t x, uint32_t y, uint32_t facing,
+                  const void *a0, const void *dadx, const void *dady,
+                  uint8_t **color, uint8_t *depth,
+                  uint64_t mask0, uint64_t mask1,
+                  struct lp_jit_thread_data *thread_data,
+                  unsigned *stride, unsigned depth_stride,
+                  unsigned *color_sample_stride,
+                  unsigned depth_sample_stride)
+{
+   lp_lgpu_frag_func_mode(context, res, x, y, facing, a0, dadx, dady,
+                          color, depth, mask0, mask1, thread_data,
+                          stride, depth_stride, color_sample_stride,
+                          depth_sample_stride, 0);
+}
+
+void
+lp_lgpu_frag_func_edge(const struct lp_jit_context *context,
+                  const struct lp_jit_resources *res,
+                  uint32_t x, uint32_t y, uint32_t facing,
+                  const void *a0, const void *dadx, const void *dady,
+                  uint8_t **color, uint8_t *depth,
+                  uint64_t mask0, uint64_t mask1,
+                  struct lp_jit_thread_data *thread_data,
+                  unsigned *stride, unsigned depth_stride,
+                  unsigned *color_sample_stride,
+                  unsigned depth_sample_stride)
+{
+   lp_lgpu_frag_func_mode(context, res, x, y, facing, a0, dadx, dady,
+                          color, depth, mask0, mask1, thread_data,
+                          stride, depth_stride, color_sample_stride,
+                          depth_sample_stride, 1);
 }

@@ -51,7 +51,18 @@ void lp_lgpu_fs_prepare(const void *prog,
                         const struct lp_fragment_shader_variant_key *key,
                         const struct pipe_framebuffer_state *fb);
 
-void lp_lgpu_frag_func(const struct lp_jit_context *context,
+void lp_lgpu_frag_func_whole(const struct lp_jit_context *context,
+                       const struct lp_jit_resources *res,
+                       uint32_t x, uint32_t y, uint32_t facing,
+                       const void *a0, const void *dadx, const void *dady,
+                       uint8_t **color, uint8_t *depth,
+                       uint64_t mask0, uint64_t mask1,
+                       struct lp_jit_thread_data *thread_data,
+                       unsigned *stride, unsigned depth_stride,
+                       unsigned *color_sample_stride,
+                       unsigned depth_sample_stride);
+
+void lp_lgpu_frag_func_edge(const struct lp_jit_context *context,
                        const struct lp_jit_resources *res,
                        uint32_t x, uint32_t y, uint32_t facing,
                        const void *a0, const void *dadx, const void *dady,
@@ -154,6 +165,55 @@ struct lp_lgpu_desc_note {
 void lp_lgpu_note_desc_buffers(const void *set_base,
                                const struct lp_lgpu_desc_note *notes,
                                unsigned n_notes);
+
+/* Image/sampler binding extents (handle-chain admission,
+ * 2026-12-24): a dynamically-indexed descriptor array's exact
+ * element count is a property of the bound set's layout, not of
+ * the shader (runtime-sized arrays, several array bindings, and
+ * the RT dispatcher carry no usable declared size). lvp notes
+ * every image/sampler binding's extent in the same authoritative
+ * re-note that notes buffer slots, keyed by each element's
+ * effective type for mutable bindings, so a type switch drops a
+ * stale extent exactly as it drops a stale buffer note. The tex
+ * table builder resolves a dynamic slot's count against the
+ * extent at launch; no extent, a kind/stride mismatch, or a
+ * planar binding refuses publication (bounded fallback), never a
+ * guessed count. */
+enum lp_lgpu_desc_extent_kind {
+   LP_LGPU_EXTENT_SAMPLED = 0,  /* sampled image / uniform texel */
+   LP_LGPU_EXTENT_STORAGE,      /* storage image/texel, input att. */
+   LP_LGPU_EXTENT_SAMPLER,      /* sampler */
+   LP_LGPU_EXTENT_COMBINED,     /* combined image sampler */
+};
+struct lp_lgpu_desc_extent {
+   uint32_t offset;   /**< binding byte offset in the set */
+   uint32_t count;    /**< array elements */
+   uint32_t stride;   /**< per-element byte stride */
+   uint8_t kind;      /**< enum lp_lgpu_desc_extent_kind */
+   uint8_t planes;    /**< max plane count; >1 never resolves */
+};
+void lp_lgpu_note_desc_extents(const void *set_base,
+                               const struct lp_lgpu_desc_extent *extents,
+                               unsigned n_extents);
+/* Resolve a dynamic tex slot's run against the bound set's
+ * noted extents.  The chain constant K (offset, signed) need not
+ * be a binding start: the index expression carries a constant,
+ * so K can sit before or inside the binding the accesses land
+ * in, and K alone cannot distinguish an exact match on one
+ * binding from a shifted match on the next same-kind binding.
+ * The address arithmetic is the truth, so the run publishes
+ * every descriptor position K + idx*stride across the contiguous
+ * cluster of kind/stride-compatible extents reachable from K:
+ * count_out is the guard bound (positions from K to the cluster
+ * end), bias_out the dummy positions before the first extent,
+ * and valid_out[pos] marks positions inside a compatible extent
+ * (gap positions publish the null entry).  Returns false when
+ * no compatible extent is reachable from K. */
+bool lp_lgpu_desc_extent_for(const void *set_base, uint32_t offset,
+                             uint32_t stride, bool is_image,
+                             bool is_storage, uint32_t *count_out,
+                             uint32_t *bias_out,
+                             uint8_t *valid_out, uint32_t valid_cap);
 
 /* Pointer-struct notes: a driver-built struct whose fields hold
  * host pointers the native path dereferences directly (the

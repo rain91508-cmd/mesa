@@ -69,23 +69,166 @@ static unsigned lgpu_reg_n;
 static unsigned lgpu_reg_cap;
 static uint32_t lgpu_reg_next = LP_LGPU_GPU_SPACE_BASE;
 
+/* Host-page hash over the registry (handle-chain admission,
+ * 2026-12-24): a whole-array dynamic run publishes thousands of
+ * element entries per launch, and each publication assigns the
+ * element's base through the registry; the linear containment
+ * scan made that quadratic in the registry size (a
+ * descriptor_indexing frame-sized array against a registry of
+ * its own thousands of images, rebuilt per FS stamp).  Entries
+ * are indexed by every 64KiB host page they span; entries
+ * spanning more than 256 pages ride a short always-scanned
+ * list.  Lookup preserves the linear scan's semantics exactly:
+ * among containing entries the earliest registered wins. */
+#define LGPU_REG_PAGE_SHIFT 16
+#define LGPU_REG_HASH_BITS 14
+#define LGPU_REG_HASH_SIZE (1u << LGPU_REG_HASH_BITS)
+#define LGPU_REG_BIG_PAGES 256
+struct lgpu_reg_hash_node {
+   uint32_t entry;
+   int32_t next;
+};
+static int32_t lgpu_reg_hash[LGPU_REG_HASH_SIZE];
+static struct lgpu_reg_hash_node *lgpu_reg_nodes;
+static unsigned lgpu_reg_n_nodes;
+static unsigned lgpu_reg_cap_nodes;
+static uint32_t *lgpu_reg_big;
+static unsigned lgpu_reg_n_big;
+static unsigned lgpu_reg_cap_big;
+static int lgpu_reg_hash_state; /* 0 uninit, 1 on, -1 off (alloc failure) */
+
+static unsigned
+lgpu_reg_hash_bucket(uintptr_t page)
+{
+   return (unsigned)((page * 0x9E3779B97F4A7C15ull) >>
+                     (64 - LGPU_REG_HASH_BITS));
+}
+
+/* Index entry idx for host pages [first_page, last_page].
+ * Caller holds lgpu_reg_lock.  Allocation failure leaves the
+ * entry unindexed and flips the whole registry back to linear
+ * scans (lgpu_reg_hash_init false with nodes present is the
+ * fallback state; correctness never depends on the hash). */
+static void
+lgpu_reg_index_pages(uint32_t idx, uintptr_t first_page,
+                     uintptr_t last_page)
+{
+   if (lgpu_reg_hash_state < 0)
+      return;
+   if (lgpu_reg_hash_state == 0) {
+      for (unsigned i = 0; i < LGPU_REG_HASH_SIZE; i++)
+         lgpu_reg_hash[i] = -1;
+      lgpu_reg_hash_state = 1;
+   }
+   if (last_page - first_page + 1 > LGPU_REG_BIG_PAGES) {
+      if (lgpu_reg_n_big == lgpu_reg_cap_big) {
+         const unsigned cap = lgpu_reg_cap_big
+            ? lgpu_reg_cap_big * 2 : 64;
+         uint32_t *grown = realloc(lgpu_reg_big,
+                                   cap * sizeof(*grown));
+         if (!grown) {
+            lgpu_reg_hash_state = -1;
+            return;
+         }
+         lgpu_reg_big = grown;
+         lgpu_reg_cap_big = cap;
+      }
+      lgpu_reg_big[lgpu_reg_n_big++] = idx;
+      return;
+   }
+   for (uintptr_t page = first_page; page <= last_page; page++) {
+      if (lgpu_reg_n_nodes == lgpu_reg_cap_nodes) {
+         const unsigned cap = lgpu_reg_cap_nodes
+            ? lgpu_reg_cap_nodes * 2 : 4096;
+         struct lgpu_reg_hash_node *grown =
+            realloc(lgpu_reg_nodes, cap * sizeof(*grown));
+         if (!grown) {
+            lgpu_reg_hash_state = -1;
+            return;
+         }
+         lgpu_reg_nodes = grown;
+         lgpu_reg_cap_nodes = cap;
+      }
+      const unsigned b = lgpu_reg_hash_bucket(page);
+      lgpu_reg_nodes[lgpu_reg_n_nodes].entry = idx;
+      lgpu_reg_nodes[lgpu_reg_n_nodes].next = lgpu_reg_hash[b];
+      lgpu_reg_hash[b] = (int32_t)lgpu_reg_n_nodes++;
+   }
+}
+
+static void
+lgpu_reg_index_entry(uint32_t idx)
+{
+   const struct lgpu_reg_entry *e = &lgpu_reg[idx];
+   if (!e->size)
+      return;
+   lgpu_reg_index_pages(idx,
+                        (uintptr_t)e->host >> LGPU_REG_PAGE_SHIFT,
+                        ((uintptr_t)e->host + e->size - 1) >>
+                           LGPU_REG_PAGE_SHIFT);
+}
+
 static uint32_t
 lgpu_align_up(uint32_t v, uint32_t align)
 {
    return (v + align - 1) & ~(align - 1);
 }
 
-/* The registry entry whose range contains the host pointer, or
- * NULL. Caller holds lgpu_reg_lock. */
+/* The earliest-registered entry containing [host, host+size)
+ * (size 0: containing host), or NULL.  Caller holds
+ * lgpu_reg_lock. */
 static struct lgpu_reg_entry *
-lgpu_reg_find(const uint8_t *host)
+lgpu_reg_find_range(const uint8_t *host, size_t size)
 {
+   struct lgpu_reg_entry *best = NULL;
+   unsigned best_i = 0;
+   if (lgpu_reg_hash_state > 0) {
+      const unsigned b = lgpu_reg_hash_bucket(
+         (uintptr_t)host >> LGPU_REG_PAGE_SHIFT);
+      for (int32_t n = lgpu_reg_hash[b]; n >= 0;
+           n = lgpu_reg_nodes[n].next) {
+         const unsigned i = lgpu_reg_nodes[n].entry;
+         if (best && i >= best_i)
+            continue;
+         struct lgpu_reg_entry *e = &lgpu_reg[i];
+         if (host >= e->host &&
+             (size_t)(host - e->host) < e->size &&
+             (size == 0 ||
+              (size_t)(host - e->host) + size <= e->size)) {
+            best = e;
+            best_i = i;
+         }
+      }
+      for (unsigned k = 0; k < lgpu_reg_n_big; k++) {
+         const unsigned i = lgpu_reg_big[k];
+         if (best && i >= best_i)
+            continue;
+         struct lgpu_reg_entry *e = &lgpu_reg[i];
+         if (host >= e->host &&
+             (size_t)(host - e->host) < e->size &&
+             (size == 0 ||
+              (size_t)(host - e->host) + size <= e->size)) {
+            best = e;
+            best_i = i;
+         }
+      }
+      return best;
+   }
    for (unsigned i = 0; i < lgpu_reg_n; i++) {
       struct lgpu_reg_entry *e = &lgpu_reg[i];
-      if (host >= e->host && host < e->host + e->size)
+      if (host >= e->host &&
+          (size_t)(host - e->host) < e->size &&
+          (size == 0 ||
+           (size_t)(host - e->host) + size <= e->size))
          return e;
    }
    return NULL;
+}
+
+static struct lgpu_reg_entry *
+lgpu_reg_find(const uint8_t *host)
+{
+   return lgpu_reg_find_range(host, 0);
 }
 
 /* Assign-or-return the GPU address of a host range. With out_e,
@@ -101,14 +244,12 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
    if (!host)
       return 0;
    simple_mtx_lock(&lgpu_reg_lock);
-   for (unsigned i = 0; i < lgpu_reg_n; i++) {
-      struct lgpu_reg_entry *e = &lgpu_reg[i];
-      const uint32_t off = (uint32_t)(host - e->host);
-      if (host >= e->host && off < e->size &&
-          (size == 0 || off + size <= e->size)) {
+   {
+      struct lgpu_reg_entry *e = lgpu_reg_find_range(host, size);
+      if (e) {
          if (out_e)
             *out_e = e;
-         const uint32_t gpu = e->gpu + off;
+         const uint32_t gpu = e->gpu + (uint32_t)(host - e->host);
          simple_mtx_unlock(&lgpu_reg_lock);
          return gpu;
       }
@@ -121,9 +262,18 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
          const uint32_t grown = lgpu_align_up((uint32_t)(off + size),
                                               LP_LGPU_GPU_ALIGN);
          if (e->gpu + grown < LP_LGPU_GPU_SPACE_END) {
+            const uintptr_t old_last =
+               ((uintptr_t)e->host + e->size - 1) >>
+                  LGPU_REG_PAGE_SHIFT;
             e->size = (uint32_t)(off + size);
             e->span = grown;
             lgpu_reg_next = e->gpu + grown;
+            const uintptr_t new_last =
+               ((uintptr_t)e->host + e->size - 1) >>
+                  LGPU_REG_PAGE_SHIFT;
+            if (new_last > old_last)
+               lgpu_reg_index_pages((uint32_t)(e - lgpu_reg),
+                                    old_last + 1, new_last);
             if (out_e)
                *out_e = e;
             const uint32_t gpu = e->gpu + off;
@@ -161,6 +311,7 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
    e->span = span;
    e->gpu = gpu;
    lgpu_reg_next = gpu + span;
+   lgpu_reg_index_entry((uint32_t)(e - lgpu_reg));
    if (out_e)
       *out_e = e;
    simple_mtx_unlock(&lgpu_reg_lock);
@@ -178,12 +329,21 @@ lp_lgpu_host_addr_for(uint32_t gpu_addr)
 {
    void *out = NULL;
    simple_mtx_lock(&lgpu_reg_lock);
-   for (unsigned i = 0; i < lgpu_reg_n; i++) {
-      const struct lgpu_reg_entry *e = &lgpu_reg[i];
-      if (gpu_addr >= e->gpu && gpu_addr - e->gpu < e->size) {
+   /* Entries are bump-allocated in GPU order with disjoint
+    * spans, so the containing entry, if any, is the last one
+    * whose base is at or below the address. */
+   unsigned lo = 0, hi = lgpu_reg_n;
+   while (lo < hi) {
+      const unsigned mid = lo + (hi - lo) / 2;
+      if (lgpu_reg[mid].gpu <= gpu_addr)
+         lo = mid + 1;
+      else
+         hi = mid;
+   }
+   if (lo > 0) {
+      const struct lgpu_reg_entry *e = &lgpu_reg[lo - 1];
+      if (gpu_addr - e->gpu < e->size)
          out = (void *)(e->host + (gpu_addr - e->gpu));
-         break;
-      }
    }
    simple_mtx_unlock(&lgpu_reg_lock);
    return out;
@@ -221,13 +381,9 @@ lp_lgpu_gpu_addr_of(const void *host_)
       return 0;
    uint32_t gpu = 0;
    simple_mtx_lock(&lgpu_reg_lock);
-   for (unsigned i = 0; i < lgpu_reg_n; i++) {
-      const struct lgpu_reg_entry *e = &lgpu_reg[i];
-      if (host >= e->host && host < e->host + e->size) {
-         gpu = e->gpu + (uint32_t)(host - e->host);
-         break;
-      }
-   }
+   const struct lgpu_reg_entry *e = lgpu_reg_find(host);
+   if (e)
+      gpu = e->gpu + (uint32_t)(host - e->host);
    simple_mtx_unlock(&lgpu_reg_lock);
    return gpu;
 }
@@ -261,6 +417,9 @@ struct lgpu_desc_set {
    struct lgpu_desc_note *notes;
    unsigned n_notes;
    unsigned notes_cap;
+   struct lp_lgpu_desc_extent *extents;
+   unsigned n_extents;
+   unsigned extents_cap;
    uint8_t *shadow;
    uint32_t shadow_gpu;
    bool shadow_current;
@@ -310,6 +469,7 @@ lp_lgpu_note_desc_set(const void *base_, size_t size)
    }
    s->size = (uint32_t)size;
    s->n_notes = 0;
+   s->n_extents = 0;
    s->shadow_current = false;
    simple_mtx_unlock(&lgpu_reg_lock);
 }
@@ -447,6 +607,143 @@ lp_lgpu_note_desc_buffers(const void *set_base_,
 }
 
 void
+lp_lgpu_note_desc_extents(const void *set_base_,
+                          const struct lp_lgpu_desc_extent *extents_in,
+                          unsigned n_in)
+{
+   const uint8_t *set_base = (const uint8_t *)set_base_;
+   if (!lp_lgpu_sim_enabled() || !set_base)
+      return;
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lgpu_desc_set *s = lgpu_desc_find(set_base);
+   if (!s) {
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return;
+   }
+   if (n_in > s->extents_cap) {
+      struct lp_lgpu_desc_extent *grown =
+         realloc(s->extents, n_in * sizeof(*grown));
+      if (!grown) {
+         simple_mtx_unlock(&lgpu_reg_lock);
+         return;
+      }
+      s->extents = grown;
+      s->extents_cap = n_in;
+   }
+   if (n_in)
+      memcpy(s->extents, extents_in, n_in * sizeof(*s->extents));
+   s->n_extents = n_in;
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+bool
+lp_lgpu_desc_extent_for(const void *set_base_, uint32_t offset,
+                        uint32_t stride, bool is_image,
+                        bool is_storage, uint32_t *count_out,
+                        uint32_t *bias_out,
+                        uint8_t *valid_out, uint32_t valid_cap)
+{
+   const uint8_t *set_base = (const uint8_t *)set_base_;
+   if (!set_base || !stride)
+      return false;
+   const int64_t k = (int32_t)offset;
+   bool found = false;
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lgpu_desc_set *s = lgpu_desc_find(set_base);
+   if (s && s->n_extents) {
+      /* Compatible extents as [base, end) ranges, sorted by base
+       * (note order is binding order, but do not rely on it). */
+      struct { int64_t base, end; } cand[256];
+      unsigned n_cand = 0;
+      if (s->n_extents <= 256) {
+         for (unsigned i = 0; i < s->n_extents; i++) {
+            const struct lp_lgpu_desc_extent *e = &s->extents[i];
+            if (e->stride != stride || e->planes != 1 ||
+                e->count == 0)
+               continue;
+            int64_t base;
+            switch (e->kind) {
+            case LP_LGPU_EXTENT_SAMPLED:
+               if (!is_image || is_storage)
+                  continue;
+               base = e->offset;
+               break;
+            case LP_LGPU_EXTENT_STORAGE:
+               if (!is_image || !is_storage)
+                  continue;
+               base = e->offset;
+               break;
+            case LP_LGPU_EXTENT_SAMPLER:
+               if (is_image)
+                  continue;
+               base = e->offset;
+               break;
+            case LP_LGPU_EXTENT_COMBINED:
+               /* Image part at the binding offset, sampler part
+                * 64 bytes into each 96-byte element. */
+               if (is_image && is_storage)
+                  continue;
+               base = (int64_t)e->offset + (is_image ? 0 : 64);
+               break;
+            default:
+               continue;
+            }
+            /* Positions K + idx*stride must land on element
+             * starts of this extent. */
+            if ((base - k) % (int64_t)stride != 0)
+               continue;
+            const int64_t end = base + (int64_t)e->count * stride;
+            if (end <= k)
+               continue;
+            unsigned j = n_cand++;
+            while (j > 0 && cand[j - 1].base > base) {
+               cand[j] = cand[j - 1];
+               j--;
+            }
+            cand[j].base = base;
+            cand[j].end = end;
+         }
+      }
+      if (n_cand) {
+         /* Cluster from the first reachable extent, extending
+          * while the next extent starts within one position of
+          * the cluster end.  A first extent more than 1024
+          * positions past K is not this chain's binding. */
+         const int64_t first = cand[0].base;
+         const int64_t bias = first > k
+            ? (first - k) / (int64_t)stride : 0;
+         if (bias <= 1024) {
+            int64_t cluster_end = cand[0].end;
+            unsigned last = 0;
+            for (unsigned i = 1; i < n_cand; i++) {
+               if (cand[i].base > cluster_end + (int64_t)stride)
+                  break;
+               if (cand[i].end > cluster_end)
+                  cluster_end = cand[i].end;
+               last = i;
+            }
+            const int64_t guard = (cluster_end - k) / stride;
+            if (guard > 0 && guard <= (int64_t)valid_cap) {
+               memset(valid_out, 0, (size_t)guard);
+               for (unsigned i = 0; i <= last; i++) {
+                  int64_t pos = cand[i].base;
+                  if (pos < k)
+                     pos = k;
+                  for (; pos < cand[i].end; pos += stride)
+                     valid_out[(pos - k) / stride] = 1;
+               }
+               *count_out = (uint32_t)guard;
+               *bias_out = (uint32_t)bias;
+               found = true;
+            }
+         }
+      }
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+   return found;
+}
+
+void
 lp_lgpu_forget_desc_set(const void *base_)
 {
    const uint8_t *base = (const uint8_t *)base_;
@@ -458,6 +755,7 @@ lp_lgpu_forget_desc_set(const void *base_)
       if (s->base != base)
          continue;
       free(s->notes);
+      free(s->extents);
       free(s->shadow);
       for (unsigned j = 0; j < s->n_copies; j++)
          free(s->copies[j]);
@@ -537,11 +835,26 @@ lp_lgpu_ptr_struct_note_for(const void *base, size_t size,
 
 static __thread struct lp_lgpu_launch_regions lgpu_launch;
 
+/* Dedupe set for lgpu_launch_append, generation-tagged so a
+ * launch reset is O(1): the linear dedupe scan was the second
+ * quadratic in whole-array publication (thousands of distinct
+ * element regions per stamp). */
+#define LGPU_LAUNCH_DEDUPE_BITS 17
+#define LGPU_LAUNCH_DEDUPE_SIZE (1u << LGPU_LAUNCH_DEDUPE_BITS)
+static __thread uint32_t lgpu_launch_dedupe_key[LGPU_LAUNCH_DEDUPE_SIZE];
+static __thread uint32_t lgpu_launch_dedupe_gen[LGPU_LAUNCH_DEDUPE_SIZE];
+static __thread uint32_t lgpu_launch_gen;
+
 struct lp_lgpu_launch_regions *
 lp_lgpu_launch_begin(void)
 {
    lgpu_launch.n = 0;
    lgpu_launch.overflow = false;
+   if (++lgpu_launch_gen == 0) {
+      memset(lgpu_launch_dedupe_gen, 0,
+             sizeof(lgpu_launch_dedupe_gen));
+      lgpu_launch_gen = 1;
+   }
    return &lgpu_launch;
 }
 
@@ -551,13 +864,19 @@ static bool
 lgpu_launch_append(struct lp_lgpu_launch_regions *lr,
                    uint32_t gpu, const uint8_t *host, uint32_t size)
 {
-   for (unsigned i = 0; i < lr->n; i++)
-      if (lr->e[i].base == gpu)
+   unsigned h = (gpu * 0x9E3779B1u) >>
+                (32 - LGPU_LAUNCH_DEDUPE_BITS);
+   while (lgpu_launch_dedupe_gen[h] == lgpu_launch_gen) {
+      if (lgpu_launch_dedupe_key[h] == gpu)
          return true;
+      h = (h + 1) & (LGPU_LAUNCH_DEDUPE_SIZE - 1);
+   }
    if (lr->n >= LP_LGPU_LAUNCH_MAX_REGIONS) {
       lr->overflow = true;
       return false;
    }
+   lgpu_launch_dedupe_gen[h] = lgpu_launch_gen;
+   lgpu_launch_dedupe_key[h] = gpu;
    lr->e[lr->n].base = gpu;
    lr->e[lr->n].size = size;
    lr->e[lr->n].host = host;

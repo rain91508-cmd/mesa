@@ -67,11 +67,17 @@ struct lp_lgpu_tex_slot {
     * cbuf offset for this handle kind; dyn_stride is the array's
     * per-element cbuf stride (the S of the shader's idx*S address
     * arithmetic); dyn_count is the binding's declared array size
-    * (the publication scan bound and the translator's index
-    * guard).  The table builder publishes dyn_count consecutive
-    * entries, one per element, and the slot's param word carries
-    * the run's entry base; the translator computes the runtime
-    * handle as base + idx * entry_size at the use. */
+    * when the shader links it (the single-array-variable link),
+    * or 0 when the exact count is resolved at launch from the
+    * bound set's noted binding extent (handle-chain admission,
+    * 2026-12-24: runtime-sized arrays, several array bindings,
+    * RT-dispatcher shaders).  The table builder publishes that
+    * many consecutive entries, one per element, writes the
+    * resolved count into the slot's param count word, and the
+    * slot's param handle word carries the run's entry base; the
+    * translator computes the runtime handle as base + idx *
+    * entry_size at the use, guarding idx against the declared
+    * count or the published count word. */
    bool is_dynamic;
    uint32_t dyn_stride;
    uint32_t dyn_count;
@@ -228,6 +234,14 @@ struct lp_lgpu_program {
    /* Set by a shim the first time it refuses to publish this
     * program for a launch (kind=publish accounting emitted once). */
    bool publish_declined_reported;
+   /* FS: the variant's native JIT fragment functions
+    * (RAST_WHOLE / RAST_EDGE_TEST order), retained by the install
+    * site before it overwrites jit_function with the shim.  A
+    * publish refusal in the shim falls back to the native
+    * function for the stamp -- the same bounded refusal CS/VS
+    * launches already make -- instead of dropping the tile.
+    * Stored untyped: this header does not include lp_jit.h. */
+   void *fs_native_jit[2];
    struct lp_lgpu_as_slot as_slots[LP_LGPU_MAX_AS_SLOTS];
 };
 

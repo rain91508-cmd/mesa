@@ -85,9 +85,15 @@ unsigned lp_lgpu_tex_vector_length(void);
  * sampler state (from the screen's sampler matrix) and the dynamic
  * lp_jit_sampler (from the bindless sampler descriptor), both
  * copied. One image entry per mip level of a slot's texture. */
-#define LP_LGPU_MAX_IMG_ENTRIES \
-   (LP_LGPU_MAX_TEX_SLOTS * PIPE_MAX_TEXTURE_LEVELS)
-#define LP_LGPU_MAX_SAMP_ENTRIES LP_LGPU_MAX_TEX_SLOTS
+/* Entry capacities (handle-chain admission, 2026-12-24): a
+ * dynamic slot publishes its descriptor array's whole run, and
+ * descriptor-indexing arrays are frame-sized (4096 elements at
+ * the CTS frame resolution, prime-indexed across the array), so
+ * the resident tables hold two such runs.  The tex ctx and the
+ * tables are heap-allocated by the shims at these sizes; a run
+ * past capacity still refuses publication (bounded fallback). */
+#define LP_LGPU_MAX_IMG_ENTRIES 8192
+#define LP_LGPU_MAX_SAMP_ENTRIES 8192
 
 #define LP_LGPU_TEX_IMG_TABLE_BYTES \
    (LP_LGPU_MAX_IMG_ENTRIES * LGPU_IMG_DESC_SIZE)
@@ -260,6 +266,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_lgpu_index_units *index_units,
                          const struct lp_lgpu_fb_outputs *fb_outputs,
                          unsigned table_base_w, unsigned first_handle_w,
+                         unsigned count_base_w,
                          uint32_t *params, struct lp_lgpu_tex_ctx *ctx,
                          uint8_t *img_table, uint8_t *samp_table,
                          struct lp_lgpu_launch_regions *lr);
