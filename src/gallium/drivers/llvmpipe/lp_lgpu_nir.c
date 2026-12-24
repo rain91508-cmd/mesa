@@ -5344,10 +5344,13 @@ emit_tex_atomic(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
    }
 }
 
-/* Shared gates for the bindless image family: FS/CS only (the VS
- * param block has no handle area), no subpass images (subpass
- * LOADS route to the dedicated fetch path in xlate_subpass_load
- * before reaching this gate; the store / atomic / sparse forms
+/* Shared gates for the bindless image family: FS/CS/VS (the VS
+ * param block has carried a handle area, words 52..83, since
+ * B-VSTEX, and handle tracing, storage publication and the tex_op
+ * service are stage-generic; VS has no helper lanes, so image
+ * stores/atomics execute once per vertex, matching native), no
+ * subpass images (subpass LOADS route to the dedicated fetch
+ * path in xlate_subpass_load before reaching this gate; the store / atomic / sparse forms
  * stay gated here -- an input attachment is read-only), and the
  * handle src must have been traced to a slot by the prepass.
  * Multisample images are in scope since the sample-stride
@@ -5360,7 +5363,8 @@ image_op_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
                 int *out_slot)
 {
    if (x->stage != MESA_SHADER_FRAGMENT &&
-       x->stage != MESA_SHADER_COMPUTE) {
+       x->stage != MESA_SHADER_COMPUTE &&
+       x->stage != MESA_SHADER_VERTEX) {
       xlate_fail(x, "image op outside FS/CS subset");
       return false;
    }
@@ -5389,7 +5393,8 @@ image_size_common(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
                   int *out_slot)
 {
    if (x->stage != MESA_SHADER_FRAGMENT &&
-       x->stage != MESA_SHADER_COMPUTE) {
+       x->stage != MESA_SHADER_COMPUTE &&
+       x->stage != MESA_SHADER_VERTEX) {
       xlate_fail(x, "image op outside FS/CS subset");
       return false;
    }
