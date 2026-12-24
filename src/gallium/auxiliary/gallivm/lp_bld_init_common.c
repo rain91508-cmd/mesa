@@ -96,6 +96,20 @@ gallivm_get_perf_flags(void)
    return gallivm_perf;
 }
 
+static lp_bvh_addr_resolver_fn lp_bvh_addr_resolver;
+
+void
+lp_build_set_bvh_addr_resolver(lp_bvh_addr_resolver_fn fn)
+{
+   lp_bvh_addr_resolver = fn;
+}
+
+uint64_t
+lp_build_resolve_bvh_addr(uint64_t addr)
+{
+   return lp_bvh_addr_resolver ? lp_bvh_addr_resolver(addr) : addr;
+}
+
 void
 lp_init_clock_hook(struct gallivm_state *gallivm)
 {

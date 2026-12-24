@@ -30,6 +30,7 @@
 #define LP_BLD_INIT_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "util/simple_mtx.h"
 #include "util/u_pointer.h" // for func_pointer
@@ -140,6 +141,20 @@ gallivm_stub_func(struct gallivm_state *gallivm, LLVMValueRef func);
 unsigned gallivm_get_perf_flags(void);
 
 void lp_init_clock_hook(struct gallivm_state *gallivm);
+
+/* BVH instance-address resolution (resolve_bvh_addr_lvp): the driver
+ * that owns the GPU address-space registry (llvmpipe's LGPU sim)
+ * registers a resolver mapping a shader-visible BVH address to the
+ * host address native traversal must dereference (identity when the
+ * address is already a host address). libgallium cannot include the
+ * driver header, so registration is by function pointer; with no
+ * resolver registered the intrinsic is the identity. */
+typedef uint64_t (*lp_bvh_addr_resolver_fn)(uint64_t addr);
+void
+lp_build_set_bvh_addr_resolver(lp_bvh_addr_resolver_fn fn);
+/* JIT-callable wrapper: identity when no resolver is registered. */
+uint64_t
+lp_build_resolve_bvh_addr(uint64_t addr);
 
 void lp_init_env_options(void);
 

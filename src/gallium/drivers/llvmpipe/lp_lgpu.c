@@ -16,11 +16,15 @@
 #include "lp_lgpu.h"
 #include "lp_lgpu_interp.h"
 
+#include "gallivm/lp_bld_init.h"
+
 #include "util/simple_mtx.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static uint64_t lp_lgpu_resolve_bvh_addr(uint64_t addr);
 
 bool
 lp_lgpu_sim_enabled(void)
@@ -28,8 +32,11 @@ lp_lgpu_sim_enabled(void)
    /* Read once and cached. The benign race on first use can only ever
     * compute the same value twice. */
    static int cached = -1;
-   if (cached < 0)
+   if (cached < 0) {
       cached = getenv("LGPU_SIM") != NULL ? 1 : 0;
+      if (cached)
+         lp_build_set_bvh_addr_resolver(lp_lgpu_resolve_bvh_addr);
+   }
    return cached != 0;
 }
 
@@ -180,6 +187,22 @@ lp_lgpu_host_addr_for(uint32_t gpu_addr)
    }
    simple_mtx_unlock(&lgpu_reg_lock);
    return out;
+}
+
+/* Native-traversal side of resolve_bvh_addr_lvp: a BVH instance
+ * pointer in GPU form (<= 32 bits, inside a registered range) maps
+ * back to its host pointer; anything else (a real host address,
+ * sim off -- the resolver is only registered then) is identity.
+ * An unregistered <=32-bit value stays identity too: it was never a
+ * GPU address this process handed out, and native traversal faults
+ * on it exactly as it would have without the intrinsic. */
+static uint64_t
+lp_lgpu_resolve_bvh_addr(uint64_t addr)
+{
+   if (addr > UINT32_MAX)
+      return addr;
+   void *host = lp_lgpu_host_addr_for((uint32_t)addr);
+   return host ? (uint64_t)(uintptr_t)host : addr;
 }
 
 void

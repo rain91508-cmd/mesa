@@ -2451,6 +2451,16 @@ system_value("shader_call_data_offset_lvp", 1)
 
 intrinsic("load_const_buf_base_addr_lvp", src_comp=[1], bit_sizes=[64], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# Lavapipe BVH instance-pointer resolution. The encoded TLAS instance
+# node carries the BLAS address in the app-visible address space (GPU
+# space while the LGPU sim is enabled); traversal passes it through
+# this intrinsic before descending. Native gallivm resolves a
+# registered GPU address back to its host pointer (identity for host
+# addresses / sim off); the LGPU translator is the identity (GPU form
+# is already correct in GPU space). Registry entries are immutable
+# once assigned, so the result is a pure function of the input.
+intrinsic("resolve_bvh_addr_lvp", src_comp=[1], bit_sizes=[64], dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Broadcom-specific instrinc for tile buffer color reads.
 #
 # The hardware requires that we read the samples and components of a pixel

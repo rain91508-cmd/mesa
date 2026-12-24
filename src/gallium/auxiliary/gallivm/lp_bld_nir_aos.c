@@ -691,6 +691,12 @@ visit_intrinsic(struct lp_build_nir_aos_context *bld,
    case nir_intrinsic_load_ubo:
       visit_load_ubo(bld, instr, result);
       break;
+   case nir_intrinsic_resolve_bvh_addr_lvp:
+      /* Unreachable: this intrinsic only appears in ray-traversal NIR,
+       * whose load_global node fetches the AOS path does not implement
+       * (linear FS only); a traversal shader never reaches AOS. */
+      assert(!"resolve_bvh_addr_lvp in AOS path");
+      break;
    default:
       fprintf(stderr, "Unsupported intrinsic: ");
       nir_print_instr(&instr->instr, stderr);

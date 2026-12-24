@@ -1272,6 +1272,40 @@ load_ubo_base_addr(struct lp_build_nir_soa_context *bld, LLVMValueRef index)
    return base;
 }
 
+/* resolve_bvh_addr_lvp: per-lane runtime call mapping a shader-visible
+ * BVH instance address to the host address native traversal dereferences
+ * (identity for host addresses / no resolver registered). The value is
+ * scalar when uniform, a vector of i64 when divergent. */
+static LLVMValueRef
+emit_resolve_bvh_addr(struct lp_build_nir_soa_context *bld, LLVMValueRef addr)
+{
+   struct gallivm_state *gallivm = bld->base.gallivm;
+   LLVMBuilderRef builder = gallivm->builder;
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(gallivm->context);
+   LLVMTypeRef arg_types[1] = { i64 };
+   LLVMValueRef fn = lp_build_const_func_pointer(
+      gallivm, (const void *)lp_build_resolve_bvh_addr, i64, arg_types, 1,
+      "lp_build_resolve_bvh_addr");
+   LLVMTypeRef fn_type = LLVMFunctionType(i64, arg_types, 1, 0);
+
+   if (!lp_value_is_divergent(addr)) {
+      LLVMValueRef args[1] = { addr };
+      return LLVMBuildCall2(builder, fn_type, fn, args, 1, "");
+   }
+
+   unsigned length = LLVMGetVectorSize(LLVMTypeOf(addr));
+   LLVMValueRef result = LLVMGetUndef(LLVMTypeOf(addr));
+   for (unsigned i = 0; i < length; i++) {
+      LLVMValueRef lane = LLVMBuildExtractElement(
+         builder, addr, lp_build_const_int32(gallivm, i), "");
+      LLVMValueRef args[1] = { lane };
+      LLVMValueRef resolved = LLVMBuildCall2(builder, fn_type, fn, args, 1, "");
+      result = LLVMBuildInsertElement(
+         builder, result, resolved, lp_build_const_int32(gallivm, i), "");
+   }
+   return result;
+}
+
 static void
 emit_load_const(struct lp_build_nir_soa_context *bld,
                 const nir_load_const_instr *instr,
@@ -5298,6 +5332,10 @@ visit_intrinsic(struct lp_build_nir_soa_context *bld,
    }
    case nir_intrinsic_load_const_buf_base_addr_lvp: {
       result[0] = load_ubo_base_addr(bld, get_src(bld, &instr->src[0], 0));
+      break;
+   }
+   case nir_intrinsic_resolve_bvh_addr_lvp: {
+      result[0] = emit_resolve_bvh_addr(bld, get_src(bld, &instr->src[0], 0));
       break;
    }
    case nir_intrinsic_begin_invocation_interlock:

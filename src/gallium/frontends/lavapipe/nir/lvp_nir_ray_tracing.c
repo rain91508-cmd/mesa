@@ -564,8 +564,17 @@ lvp_build_ray_traversal(nir_builder *b, const struct lvp_ray_traversal_args *arg
                }
                nir_pop_if(b, NULL);
 
+               /* The instance bvh_ptr is in the app-visible address
+                * space (GPU space while the LGPU sim is enabled, where
+                * GetAccelerationStructureDeviceAddress returns the
+                * registry GPU address and encode stores it unchanged).
+                * Resolve it for the executing address space before
+                * descending: native gallivm maps a registered GPU
+                * address back to host, the LGPU translator keeps the
+                * GPU form. Without this a declined (native) merged RT
+                * shader dereferences the GPU form as a host pointer. */
                nir_store_deref(b, args->vars.bvh_base,
-                               nir_pack_64_2x32_split(b, node_data[0], node_data[1]), 1);
+                               nir_resolve_bvh_addr_lvp(b, nir_pack_64_2x32_split(b, node_data[0], node_data[1])), 1);
 
                nir_store_deref(b, args->vars.stack_base, nir_load_deref(b, args->vars.stack_ptr), 0x1);
 

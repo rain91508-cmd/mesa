@@ -6885,6 +6885,19 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       def_set(x, &instr->def, &base_w, 1, false);
       break;
    }
+   case nir_intrinsic_resolve_bvh_addr_lvp: {
+      /* Identity: the instance bvh_ptr is already in GPU form, which
+       * is the address space translated traversal dereferences. The
+       * intrinsic exists for the native (declined) path, where
+       * gallivm resolves the GPU form back to a host pointer. */
+      LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, 0, false);
+      if (!v) {
+         xlate_fail(x, "resolve_bvh_addr_lvp source missing");
+         break;
+      }
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
    case nir_intrinsic_load_ubo: {
       /* FS (S5): llvmpipe carries the Vulkan push constants as
        * UBO 0; the FS shim publishes every constant buffer's base
