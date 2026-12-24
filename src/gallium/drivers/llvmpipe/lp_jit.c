@@ -500,6 +500,12 @@ lp_jit_texture_from_pipe(struct lp_jit_texture *jit, const struct pipe_sampler_v
 void
 lp_jit_bindless_texture_from_pipe(struct lp_jit_bindless_texture *jit, const struct pipe_sampler_view *view)
 {
+   /* Fully initialize: descriptor bytes can land in app memory
+    * (descriptor buffers), where fields this function leaves
+    * unset -- residency/base_offset for a non-sparse resource --
+    * would otherwise keep whatever the app memory held, and a
+    * garbage residency pointer reads as a sparse descriptor. */
+   memset(jit, 0, sizeof(*jit));
    struct pipe_resource *res = view->texture;
    struct llvmpipe_resource *lp_tex = llvmpipe_resource(res);
    assert(!lp_tex->dt);
@@ -581,6 +587,7 @@ lp_jit_texture_buffer_from_bda(struct lp_jit_texture *jit, void *mem, size_t siz
 void
 lp_jit_bindless_texture_buffer_from_bda(struct lp_jit_bindless_texture *jit, void *mem)
 {
+   memset(jit, 0, sizeof(*jit));
    jit->base = mem;
    jit->view_min_lod = 0.0f;
 }
@@ -597,6 +604,10 @@ lp_jit_sampler_from_pipe(struct lp_jit_sampler *jit, const struct pipe_sampler_s
 void
 lp_jit_image_from_pipe(struct lp_jit_image *jit, const struct pipe_image_view *view)
 {
+   /* Fully initialize, as in lp_jit_bindless_texture_from_pipe:
+    * residency/base_offset are only set for a sparse resource,
+    * and descriptor-buffer app memory is not zeroed. */
+   memset(jit, 0, sizeof(*jit));
    struct pipe_resource *res = view->resource;
    struct llvmpipe_resource *lp_res = llvmpipe_resource(res);
 
@@ -683,6 +694,7 @@ lp_jit_image_from_pipe(struct lp_jit_image *jit, const struct pipe_image_view *v
 void
 lp_jit_image_buffer_from_bda(struct lp_jit_image *jit, void *mem, size_t size, enum pipe_format format)
 {
+   memset(jit, 0, sizeof(*jit));
    jit->base = mem;
 
    jit->height = 1;

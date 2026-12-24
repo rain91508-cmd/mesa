@@ -421,6 +421,14 @@ lvp_descriptor_set_create(struct lvp_device *device,
 /* LGPU Landing 1: refresh the sim's descriptor-shadow notes for
  * every buffer-descriptor slot of a set (lp_lgpu.h machinery). */
 void lvp_lgpu_renote_set(struct lvp_descriptor_set *set);
+/* LGPU descriptor_buffer: (re)note a descriptor-buffer set from
+ * its layout and the app bytes at base, or record a publish
+ * refusal for it (mutable layout, unbacked extent). Called at
+ * offsets execution and at draw/dispatch/trace emission, since
+ * app contents can change between binds. */
+void lvp_lgpu_renote_descriptor_buffer(
+   const struct lvp_descriptor_set_layout *layout,
+   const uint8_t *base);
 /* LGPU: carry the mutable-type record across a set clone
  * (push-descriptor and dynamic-offset copies memcpy the set
  * memory; the type record must follow it). */

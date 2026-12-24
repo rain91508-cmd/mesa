@@ -388,6 +388,26 @@ lp_lgpu_gpu_addr_of(const void *host_)
    return gpu;
 }
 
+size_t
+lp_lgpu_registered_range_remaining(const void *host_)
+{
+   const uint8_t *host = (const uint8_t *)host_;
+   if (!host)
+      return 0;
+   size_t best = 0;
+   simple_mtx_lock(&lgpu_reg_lock);
+   for (unsigned i = 0; i < lgpu_reg_n; i++) {
+      const struct lgpu_reg_entry *e = &lgpu_reg[i];
+      if (host >= e->host && (size_t)(host - e->host) < e->size) {
+         const size_t rem = e->size - (size_t)(host - e->host);
+         if (rem > best)
+            best = rem;
+      }
+   }
+   simple_mtx_unlock(&lgpu_reg_lock);
+   return best;
+}
+
 /* ------------------------------------------------------------------ */
 /* Descriptor-set shadows.                                           */
 /*                                                                   */
@@ -423,6 +443,7 @@ struct lgpu_desc_set {
    uint8_t *shadow;
    uint32_t shadow_gpu;
    bool shadow_current;
+   bool refused; /**< publish refusal, not a miss (see lp_lgpu.h) */
    void **copies;  /**< retired shadows, freed at forget */
    unsigned n_copies;
    unsigned copies_cap;
@@ -471,6 +492,26 @@ lp_lgpu_note_desc_set(const void *base_, size_t size)
    s->n_notes = 0;
    s->n_extents = 0;
    s->shadow_current = false;
+   s->refused = false;
+   simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+void
+lp_lgpu_refuse_desc_set(const void *base_, size_t size)
+{
+   const uint8_t *base = (const uint8_t *)base_;
+   if (!lp_lgpu_sim_enabled() || !base)
+      return;
+   /* Note the set first (authoritative reset), then mark it
+    * refused: the shadow lookup must find the base and decline,
+    * where a plain miss would let the caller publish the raw
+    * descriptor bytes -- host pointers and all -- or heap-scan
+    * them as if they were llvmpipe's descriptor heap. */
+   lp_lgpu_note_desc_set(base, size);
+   simple_mtx_lock(&lgpu_reg_lock);
+   struct lgpu_desc_set *s = lgpu_desc_find(base);
+   if (s)
+      s->refused = true;
    simple_mtx_unlock(&lgpu_reg_lock);
 }
 
@@ -909,7 +950,16 @@ lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
 {
    const uint8_t *host = (const uint8_t *)host_;
    *out_copy = NULL;
-   if (!host || size == 0 || (size % 16) != 0 || lr->overflow)
+   /* Size sanity (descriptor-buffer crash floor): an extent that
+    * cannot be a descriptor heap refuses publication instead of
+    * copying it. The bogus UINT32_MAX extent an un-noted
+    * descriptor-buffer set at CB1 carried derived a ~4 GiB byte
+    * count that passed the record-alignment check and segfaulted
+    * in the memcpy below; a real heap's extent is its true size,
+    * bounded by the GPU space it must be published into. */
+   if (!host || size == 0 || (size % 16) != 0 ||
+       size > LP_LGPU_GPU_SPACE_END - LP_LGPU_GPU_SPACE_BASE ||
+       lr->overflow)
       return 0;
    uint8_t *copy = malloc(size);
    if (!copy)
@@ -959,9 +1009,12 @@ lp_lgpu_launch_add_all(struct lp_lgpu_launch_regions *lr)
 
 uint32_t
 lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
-                            const void *host_, size_t size)
+                            const void *host_, size_t size,
+                            bool *refused)
 {
    const uint8_t *host = (const uint8_t *)host_;
+   if (refused)
+      *refused = false;
    if (!host || lr->overflow)
       return 0;
 
@@ -972,6 +1025,17 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
    simple_mtx_lock(&lgpu_reg_lock);
    struct lgpu_desc_set *s = lgpu_desc_find(host);
    if (!s) {
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return 0;
+   }
+   if (s->refused ||
+       size > LP_LGPU_GPU_SPACE_END - LP_LGPU_GPU_SPACE_BASE ||
+       s->size > LP_LGPU_GPU_SPACE_END - LP_LGPU_GPU_SPACE_BASE) {
+      /* Refused set (or an extent that cannot be a descriptor
+       * set): the launch must decline, never fall through to a
+       * raw or heap-scanned publish of the descriptor bytes. */
+      if (refused)
+         *refused = true;
       simple_mtx_unlock(&lgpu_reg_lock);
       return 0;
    }

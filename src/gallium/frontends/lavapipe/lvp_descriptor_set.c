@@ -576,9 +576,21 @@ lvp_lgpu_extent_kind(VkDescriptorType type)
    }
 }
 
+/* The shared re-note core: note every buffer/AS slot and image
+ * extent of the set at base, from the layout and the descriptor
+ * bytes themselves. set is the legacy descriptor set when there
+ * is one (its mutable-type record gives each mutable element's
+ * effective type); a descriptor-buffer set has no set object --
+ * the app wrote the bytes into its own buffer -- so set is NULL,
+ * types come from the layout alone, and a layout carrying a
+ * mutable binding is refused before this core runs (the current
+ * type of a mutable element is recorded nowhere). size is the
+ * set extent: the legacy bo size, or the layout size plus inline
+ * uniform blocks for a descriptor buffer. */
 static void
-lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
-                         const uint8_t *base)
+lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
+                            struct lvp_descriptor_set *set,
+                            const uint8_t *base, size_t size)
 {
    /* The re-note is authoritative: reset the set's notes first,
     * so a slot whose type switched away from buffer/AS (mutable
@@ -586,7 +598,7 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
     * shadow rewrite the first word of its new image/sampler
     * descriptor. This function is the only note source for a
     * set, so nothing else is wiped. */
-   lp_lgpu_note_desc_set(base, set->bo->width0);
+   lp_lgpu_note_desc_set(base, size);
 
    /* Image/sampler binding extents for dynamic-slot count
     * resolution, noted in this same authoritative pass. A
@@ -597,19 +609,20 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
    {
       struct lp_lgpu_desc_extent *extents = NULL;
       unsigned n_extents = 0;
-      if (set->layout->binding_count)
-         extents = malloc(set->layout->binding_count *
+      if (layout->binding_count)
+         extents = malloc(layout->binding_count *
                           sizeof(*extents));
       if (extents) {
-         for (uint32_t i = 0; i < set->layout->binding_count; i++) {
+         for (uint32_t i = 0; i < layout->binding_count; i++) {
             const struct lvp_descriptor_set_binding_layout *bind =
-               &set->layout->binding[i];
+               &layout->binding[i];
             if (!bind->valid || bind->array_size == 0)
                continue;
             int kind = -1;
             for (uint32_t j = 0; j < bind->array_size; j++) {
                const int k = lvp_lgpu_extent_kind(
-                  lvp_effective_descriptor_type(set, i, j));
+                  set ? lvp_effective_descriptor_type(set, i, j)
+                      : bind->type);
                if (j == 0)
                   kind = k;
                else if (k != kind) {
@@ -643,10 +656,10 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
     * descriptors written into mutable bindings used to reach
     * the shadow unrewritten, host pointer and all. */
    unsigned total = 0;
-   for (uint32_t i = 0; i < set->layout->binding_count; i++) {
+   for (uint32_t i = 0; i < layout->binding_count; i++) {
       const struct lvp_descriptor_set_binding_layout *bind =
-         &set->layout->binding[i];
-      if (bind->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         &layout->binding[i];
+      if (!set || bind->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
          bool is_const;
          if (lvp_lgpu_type_is_buffer(bind->type, &is_const) ||
              bind->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
@@ -668,33 +681,53 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
    if (!notes)
       return;
    unsigned n = 0;
-   for (uint32_t i = 0; i < set->layout->binding_count; i++) {
+   for (uint32_t i = 0; i < layout->binding_count; i++) {
       const struct lvp_descriptor_set_binding_layout *bind =
-         &set->layout->binding[i];
+         &layout->binding[i];
       for (uint32_t j = 0; j < bind->array_size; j++) {
          const VkDescriptorType type =
-            lvp_effective_descriptor_type(set, i, j);
+            set ? lvp_effective_descriptor_type(set, i, j)
+                : bind->type;
          bool is_const;
          if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
             /* An AS descriptor is a bare u64 device address in set
-             * memory (the host VA of the AS range).  Note it like a
-             * buffer slot so the shadow carries the GPU address the
-             * registry assigns that range; without the note the
-             * shadow kept the host VA and a shader-side traversal
-             * (the trace-rays dispatcher) dereferenced it in GPU
-             * space.  The size is 0: the shadow resolves the pointer
-             * by containment in the AS buffer's registered range,
-             * which the bind-time note already established.  A VA
+             * memory.  Note it like a buffer slot so the shadow
+             * carries the GPU address of the AS range and the
+             * range joins the launch region table; without the
+             * note a shader-side traversal dereferences the wrong
+             * address space.  The value's form depends on the set
+             * kind: a legacy set holds the host VA lvp assigned, a
+             * descriptor-buffer set holds the app-visible device
+             * address verbatim -- the registry GPU address while
+             * the sim is enabled, already the value the shadow
+             * must carry, noted here by its host-resolved target.
+             * The size is the registered range remaining at the
+             * target, not 0: a size-0 note resolves by earliest
+             * containment, and a small stale registration inside
+             * the AS buffer's host range (a recycled allocation
+             * from an earlier submission) would win over the AS
+             * buffer's own range, publishing a root address whose
+             * region ends before the traversal's first node read.
+             * Naming the full remaining extent forces resolution
+             * to a range that actually contains the AS.  A VA
              * naming no registered range (capture-replay form) is
              * left unnoted, keeping the set memory's value, exactly
              * as the heap-copy publication leaves it. */
             uint64_t va;
             memcpy(&va, base + bind->offset + j * bind->stride, 8);
-            if (!va || !lp_lgpu_gpu_addr_of((const void *)(uintptr_t)va))
+            const void *data = NULL;
+            if (va && va <= UINT32_MAX)
+               data = lp_lgpu_host_addr_for((uint32_t)va);
+            else if (va &&
+                     lp_lgpu_gpu_addr_of((const void *)(uintptr_t)va))
+               data = (const void *)(uintptr_t)va;
+            if (!data)
                continue;
             notes[n].slot_off = bind->offset + j * bind->stride;
-            notes[n].data = (const void *)(uintptr_t)va;
-            notes[n].size = 0;
+            notes[n].data = data;
+            notes[n].size =
+               (uint32_t)MIN2(lp_lgpu_registered_range_remaining(data),
+                              (size_t)UINT32_MAX);
             n++;
             continue;
          }
@@ -714,6 +747,59 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
    }
    lp_lgpu_note_desc_buffers(base, notes, n);
    free(notes);
+}
+
+static void
+lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
+                         const uint8_t *base)
+{
+   lvp_lgpu_renote_layout_base(set->layout, set, base,
+                               set->bo->width0);
+}
+
+/* Note a descriptor-buffer set from its layout and the app bytes
+ * at base (descriptor_buffer mechanism): buffer slots are noted
+ * by layout type reading the host pointer out of app memory, AS
+ * slots by their host-resolved target, image extents for dynamic
+ * tex slots -- the same shadow a legacy set gets, so FS/CS/VS
+ * translate instead of falling back and no host pointer reaches a
+ * shader (the shadow is the only carrier; app memory is never
+ * rewritten here). Called at offsets execution and re-called at
+ * draw/dispatch/trace emission, because the app can change the
+ * contents between binds without re-binding offsets.
+ *
+ * Refusal predicates (accounted publish decline to native
+ * fallback, never a crash, never a raw publish):
+ *  - a layout carrying a VK_DESCRIPTOR_TYPE_MUTABLE_EXT binding:
+ *    the current type of each mutable element is recorded
+ *    nowhere for app-written bytes, so noting cannot know
+ *    whether a slot holds a buffer (rewrite), an image (leave),
+ *    or an AS;
+ *  - an extent not backed by the allocation the base names
+ *    (no registered range contains it, or the layout extent
+ *    runs past the registered range: sparse holes inside the
+ *    descriptor extent and rebind races land here). */
+void
+lvp_lgpu_renote_descriptor_buffer(
+   const struct lvp_descriptor_set_layout *layout,
+   const uint8_t *base)
+{
+   if (!lp_lgpu_sim_enabled() || !layout || !base)
+      return;
+   size_t size = layout->size;
+   bool mutable_layout = false;
+   for (uint32_t i = 0; i < layout->binding_count; i++) {
+      size += layout->binding[i].uniform_block_size;
+      if (layout->binding[i].valid &&
+          layout->binding[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+         mutable_layout = true;
+   }
+   if (mutable_layout ||
+       lp_lgpu_registered_range_remaining(base) < size) {
+      lp_lgpu_refuse_desc_set(base, size);
+      return;
+   }
+   lvp_lgpu_renote_layout_base(layout, NULL, base, size);
 }
 
 void

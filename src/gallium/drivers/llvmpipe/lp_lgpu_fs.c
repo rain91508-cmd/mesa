@@ -2879,8 +2879,13 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
           * them, so an access faults cleanly as unmapped. */
          uint32_t gpu = 0;
          if (bytes) {
-            gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes);
-            if (!gpu)
+            bool refused = false;
+            gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes, &refused);
+            if (refused)
+               /* Refused descriptor set: decline, never publish
+                * the raw descriptor bytes (host pointers). */
+               publish_failed = true;
+            else if (!gpu)
                gpu = lp_lgpu_launch_add(lr, host, bytes);
             if (!gpu)
                publish_failed = true;
@@ -2915,17 +2920,30 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
       /* M5: acceleration-structure handles. Each AS slot names a
        * u64 inside a constant buffer (the descriptor set's AS
        * entry); publish its value -- the AS buffer's GPU address
-       * (the value in set memory is the host address lvp assigned;
-       * the registry resolves it to the GPU space) -- at handle
-       * word 4 + slot. */
+       * -- at handle word 4 + slot. The value's form depends on
+       * the set kind: a legacy set holds the host address lvp
+       * assigned (the registry resolves it to the GPU space),
+       * a descriptor-buffer set holds the app-visible device
+       * address verbatim, which is already the registry GPU
+       * address while the sim is enabled. Resolve the GPU form
+       * back to its host range for publication; a <=32-bit value
+       * naming no registered range is not an address this
+       * process handed out, so refuse rather than register the
+       * bare value as a host range. */
       for (unsigned i = 0; i < prog->nr_as_slots; i++) {
          const uint8_t *cbuf_base =
             (const uint8_t *)(uintptr_t)res->constants[prog->as_slots[i].cbuf_idx].u;
          uint64_t va = 0;
          if (cbuf_base)
             memcpy(&va, cbuf_base + prog->as_slots[i].offset, 8);
-         const uint32_t gpu = va
-            ? lp_lgpu_launch_add(lr, (const void *)(uintptr_t)va, 1)
+         const void *host = (const void *)(uintptr_t)va;
+         if (va && va <= UINT32_MAX) {
+            host = lp_lgpu_host_addr_for((uint32_t)va);
+            if (!host)
+               publish_failed = true;
+         }
+         const uint32_t gpu = host
+            ? lp_lgpu_launch_add(lr, host, 1)
             : 0;
          if (va && !gpu)
             publish_failed = true;

@@ -72,6 +72,13 @@ struct descriptor_buffer_offset {
    VkDeviceSize offset;
 
    const struct lvp_descriptor_set_layout *sampler_layout;
+   /* LGPU descriptor_buffer noting state: the set layout the
+    * offsets were set with, and whether this (pipeline type, set)
+    * currently names a descriptor-buffer set. The layout plus the
+    * bound buffer address and offset are what the emission-time
+    * re-note reads app contents through. */
+   const struct lvp_descriptor_set_layout *layout;
+   bool valid;
 };
 
 struct lvp_render_attachment {
@@ -244,21 +251,72 @@ struct rendering_state {
 };
 
 static void
-handle_set_stage_buffer(struct rendering_state *state,
-                        struct pipe_resource *bo,
-                        size_t offset,
-                        mesa_shader_stage stage,
-                        uint32_t index)
+handle_set_stage_buffer_sized(struct rendering_state *state,
+                              struct pipe_resource *bo,
+                              size_t offset,
+                              mesa_shader_stage stage,
+                              uint32_t index,
+                              size_t size)
 {
    state->const_buffer[stage][index].buffer = bo;
    state->const_buffer[stage][index].buffer_offset = offset;
-   state->const_buffer[stage][index].buffer_size = bo->width0;
+   state->const_buffer[stage][index].buffer_size = size;
    state->const_buffer[stage][index].user_buffer = NULL;
 
    state->constbuf_dirty[stage] = true;
 
    if (state->num_const_bufs[stage] <= index)
       state->num_const_bufs[stage] = index + 1;
+}
+
+static void
+handle_set_stage_buffer(struct rendering_state *state,
+                        struct pipe_resource *bo,
+                        size_t offset,
+                        mesa_shader_stage stage,
+                        uint32_t index)
+{
+   handle_set_stage_buffer_sized(state, bo, offset, stage, index,
+                                 bo->width0);
+}
+
+/* The descriptor-set extent a layout occupies in a descriptor
+ * buffer: descriptor bytes plus inline uniform blocks, the same
+ * total vkGetDescriptorSetLayoutSizeEXT reports. */
+static size_t
+descriptor_set_layout_size(const struct lvp_descriptor_set_layout *layout)
+{
+   size_t size = layout->size;
+   for (uint32_t i = 0; i < layout->binding_count; i++)
+      size += layout->binding[i].uniform_block_size;
+   return size;
+}
+
+/* LGPU descriptor_buffer: re-note every descriptor-buffer set
+ * bound for this pipeline type from the current app contents.
+ * Contents can change between binds (host writes, transfer
+ * copies into the buffer, sparse rebind) without the offsets
+ * being re-set, so noting only at offsets execution would shadow
+ * stale bytes; emission is the last point before the launch
+ * reads them. Sets whose buffer is not bound (embedded-sampler
+ * sets ride the immutable legacy set) are skipped. */
+static void
+renote_descriptor_buffers(struct rendering_state *state,
+                          enum lvp_pipeline_type pipeline_type)
+{
+   if (!lp_lgpu_sim_enabled())
+      return;
+   for (unsigned set = 0; set < MAX_SETS; set++) {
+      const struct descriptor_buffer_offset *dbo =
+         &state->desc_buffer_offsets[pipeline_type][set];
+      if (!dbo->valid || !dbo->layout ||
+          dbo->buffer_index >= MAX_SETS ||
+          !state->desc_buffer_addrs[dbo->buffer_index])
+         continue;
+      lvp_lgpu_renote_descriptor_buffer(
+         dbo->layout,
+         state->desc_buffer_addrs[dbo->buffer_index] + dbo->offset);
+   }
 }
 
 static struct pipe_resource *
@@ -403,6 +461,7 @@ update_pcbuf(struct rendering_state *state, mesa_shader_stage pstage,
 
 static void emit_compute_state(struct rendering_state *state)
 {
+   renote_descriptor_buffers(state, LVP_PIPELINE_COMPUTE);
    struct lvp_shader *shader = state->shaders[MESA_SHADER_COMPUTE];
 
    memset(&state->dispatch_info, 0, sizeof(state->dispatch_info));
@@ -559,6 +618,7 @@ emit_advanced_blend_fs(struct rendering_state *state)
 
 static void emit_state(struct rendering_state *state)
 {
+   renote_descriptor_buffers(state, LVP_PIPELINE_GRAPHICS);
    emit_advanced_blend_fs(state);
 
    if (!state->shaders[MESA_SHADER_FRAGMENT] && !state->noop_fs_bound) {
@@ -1424,6 +1484,13 @@ handle_descriptor_sets(VkBindDescriptorSetsInfoKHR *bds, struct rendering_state 
    uint32_t types = lvp_pipeline_types_from_shader_stages(bds->stageFlags);
    u_foreach_bit(pipeline_type, types) {
       for (uint32_t i = 0; i < bds->descriptorSetCount; i++) {
+         /* A legacy set bound at this index supersedes any
+          * descriptor-buffer set there: emission must not
+          * re-note the stale descriptor-buffer layout over the
+          * legacy set's notes. */
+         if (bds->firstSet + i < MAX_SETS)
+            state->desc_buffer_offsets[pipeline_type]
+                                      [bds->firstSet + i].valid = false;
          if (state->desc_buffers[bds->firstSet + i]) {
             /* always unset descriptor buffers when binding sets */
             if (pipeline_type == LVP_PIPELINE_COMPUTE) {
@@ -4904,17 +4971,37 @@ handle_descriptor_buffer_offsets(struct vk_cmd_queue_entry *cmd, struct renderin
          state->desc_buffer_offsets[pipeline_type][idx].buffer_index = dbo->pBufferIndices[i];
          state->desc_buffer_offsets[pipeline_type][idx].offset = dbo->pOffsets[i];
          const struct lvp_descriptor_set_layout *set_layout = get_set_layout(layout, idx);
+         state->desc_buffer_offsets[pipeline_type][idx].layout = set_layout;
+         state->desc_buffer_offsets[pipeline_type][idx].valid = true;
 
+         /* The stage constant buffer carries the set's true
+          * layout extent, not the descriptor buffer resource's
+          * bogus UINT32_MAX width: the extent is what the sim
+          * publishes (shadow size, robust-access bound), and a
+          * bogus extent is what made CS/VS heap-copy gigabytes
+          * and FS refuse publication. */
+         const size_t set_size = descriptor_set_layout_size(set_layout);
          if (pipeline_type == LVP_PIPELINE_RAY_TRACING) {
-            handle_set_stage_buffer(state, state->desc_buffers[dbo->pBufferIndices[i]], dbo->pOffsets[i], MESA_SHADER_RAYGEN, idx);
+            handle_set_stage_buffer_sized(state, state->desc_buffers[dbo->pBufferIndices[i]], dbo->pOffsets[i], MESA_SHADER_RAYGEN, idx, set_size);
          } else {
             /* set for all stages */
             u_foreach_bit(stage, set_layout->shader_stages) {
                mesa_shader_stage pstage = vk_to_mesa_shader_stage(1<<stage);
-               handle_set_stage_buffer(state, state->desc_buffers[dbo->pBufferIndices[i]], dbo->pOffsets[i], pstage, idx);
+               handle_set_stage_buffer_sized(state, state->desc_buffers[dbo->pBufferIndices[i]], dbo->pOffsets[i], pstage, idx, set_size);
             }
          }
          bind_db_samplers(state, pipeline_type, idx);
+         /* Note the set from the app bytes now (after the
+          * embedded-sampler write above, the one sanctioned
+          * driver write into descriptor-buffer contents);
+          * emission re-notes it, since contents can change
+          * between binds. */
+         if (dbo->pBufferIndices[i] < MAX_SETS &&
+             state->desc_buffer_addrs[dbo->pBufferIndices[i]])
+            lvp_lgpu_renote_descriptor_buffer(
+               set_layout,
+               state->desc_buffer_addrs[dbo->pBufferIndices[i]] +
+                  dbo->pOffsets[i]);
       }
    }
 }
@@ -4926,9 +5013,16 @@ handle_heap(struct vk_cmd_queue_entry *cmd, struct rendering_state *state, enum 
    pipe_resource_reference(&state->desc_buffers[heap], NULL);
    state->desc_buffer_addrs[heap] = lvp_lgpu_resolve_bda(bind->heapRange.address);
    state->desc_buffers[heap] = get_buffer_resource(state->pctx, state->desc_buffer_addrs[heap]);
+   /* A heap bound at this index supersedes any descriptor-buffer
+    * set there; emission must not re-note the stale layout. The
+    * stage buffer carries the heap's true extent (heapRange.size),
+    * not the resource's bogus UINT32_MAX width, so the sim's heap
+    * copy is bounded by the real heap size. */
+   for (unsigned t = 0; t < LVP_PIPELINE_TYPE_COUNT; t++)
+      state->desc_buffer_offsets[t][heap].valid = false;
    for (unsigned i = 0; i < MESA_SHADER_RAYGEN + 1; i++)
       if (state->desc_buffers[heap])
-         handle_set_stage_buffer(state, state->desc_buffers[heap], 0, i, heap);
+         handle_set_stage_buffer_sized(state, state->desc_buffers[heap], 0, i, heap, bind->heapRange.size);
    memset(state->pcbuf_dirty, 1, sizeof(state->pcbuf_dirty));
    memset(state->constbuf_dirty, 1, sizeof(state->constbuf_dirty));
 
@@ -5059,6 +5153,7 @@ dispatch_graph(struct rendering_state *state, const VkDispatchGraphInfoAMDX *inf
 static void
 handle_dispatch_graph(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
 {
+   renote_descriptor_buffers(state, LVP_PIPELINE_EXEC_GRAPH);
    const struct vk_cmd_dispatch_graph_amdx *dispatch = &cmd->u.dispatch_graph_amdx;
 
    for (uint32_t i = 0; i < dispatch->count_info->count; i++) {
@@ -5168,6 +5263,7 @@ handle_write_acceleration_structures_properties(struct vk_cmd_queue_entry *cmd, 
 static void
 lvp_trace_rays(struct rendering_state *state, VkTraceRaysIndirectCommand2KHR *command)
 {
+   renote_descriptor_buffers(state, LVP_PIPELINE_RAY_TRACING);
    /* Emit ray tracing state. */
    /* The internal ray-tracing compute shader always executes on
     * the native JIT (the LGPU translator declines it: multiple

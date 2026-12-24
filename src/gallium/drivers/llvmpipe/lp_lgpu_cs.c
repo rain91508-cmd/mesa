@@ -237,15 +237,22 @@ lp_lgpu_cs_func(const void *prog_,
       const size_t bytes = (size_t)resources->constants[i].num_elements * 4;
       uint32_t gpu = 0;
       if (bytes) {
-         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes);
-         if (!gpu && i == 1)
+         bool refused = false;
+         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes, &refused);
+         if (refused)
+            /* A refused descriptor set (mutable descriptor-buffer
+             * layout, unbacked extent): decline the launch. The
+             * raw bytes hold host pointers and must not be
+             * heap-scanned or published as-is. */
+            publish_failed = true;
+         else if (!gpu && i == 1)
             /* CB1 is llvmpipe's descriptor heap: an array of
              * lp_jit_buffer records holding HOST data pointers.
              * Publish a translated copy (field 0 -> GPU address)
              * or the kernel's form-2 descriptor reads dereference
              * host values as GPU addresses. */
             gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &heap_copy);
-         if (!gpu)
+         if (!gpu && !publish_failed)
             gpu = lp_lgpu_launch_add(lr, host, bytes);
          if (!gpu)
             publish_failed = true;

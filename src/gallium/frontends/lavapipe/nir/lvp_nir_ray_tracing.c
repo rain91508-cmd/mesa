@@ -514,7 +514,17 @@ lvp_build_ray_traversal(nir_builder *b, const struct lvp_ray_traversal_args *arg
          {
             nir_store_deref(b, args->vars.stack_base, nir_imm_int(b, -1), 1);
 
-            nir_store_deref(b, args->vars.bvh_base, args->root_bvh_base, 1);
+            /* The root bvh_base is resolved exactly as the
+             * instance pointer below: a descriptor-buffer AS
+             * descriptor holds the app-visible device address
+             * verbatim (the registry GPU address while the LGPU
+             * sim is enabled), where a legacy set holds the host
+             * form. Native gallivm maps a registered GPU address
+             * back to host, the translator keeps the GPU form,
+             * and host-form/unregistered values are identity, so
+             * legacy shapes are unchanged. */
+            nir_store_deref(b, args->vars.bvh_base,
+                            nir_resolve_bvh_addr_lvp(b, args->root_bvh_base), 1);
             nir_store_deref(b, args->vars.origin, args->origin, 7);
             nir_store_deref(b, args->vars.dir, args->dir, 7);
             nir_store_deref(b, args->vars.inv_dir, nir_fdiv(b, vec3ones, args->dir), 7);

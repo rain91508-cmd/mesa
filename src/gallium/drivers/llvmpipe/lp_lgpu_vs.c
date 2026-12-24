@@ -539,14 +539,21 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       const size_t bytes = (size_t)resources->constants[i].num_elements * 4;
       uint32_t gpu = 0;
       if (bytes) {
-         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes);
-         if (!gpu && i == 1)
+         bool refused = false;
+         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes, &refused);
+         if (refused)
+            /* A refused descriptor set (mutable descriptor-buffer
+             * layout, unbacked extent): decline the launch. The
+             * raw bytes hold host pointers and must not be
+             * heap-scanned or published as-is. */
+            publish_failed = true;
+         else if (!gpu && i == 1)
             /* CB1 is llvmpipe's descriptor heap, as in the CS
              * shim: publish the translated copy (field 0 -> GPU
              * address) or descriptor-form reads dereference host
              * values as GPU addresses. */
             gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &heap_copy);
-         if (!gpu)
+         if (!gpu && !publish_failed)
             gpu = lp_lgpu_launch_add(lr, host, bytes);
          if (!gpu)
             publish_failed = true;

@@ -331,8 +331,17 @@ lower_rq_initialize(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
 
    nir_def *accel_struct = instr->src[1].ssa;
 
-   rq_store_var(b, index, vars->root_bvh_base, accel_struct, 0x1);
-   rq_store_var(b, index, vars->trav.bvh_base, accel_struct, 1);
+   /* Resolve the root for the executing address space, as the
+    * traversal resolves the instance pointer: a descriptor-buffer
+    * AS descriptor carries the app-visible (GPU-form, while the
+    * LGPU sim is enabled) device address, a legacy set the host
+    * form; the resolver is identity for the latter. The stored
+    * root is what proceed hands back as root_bvh_base, and the
+    * initial trav.bvh_base is the first node fetch's base, so
+    * both stores take the resolved value. */
+   nir_def *root_bvh_base = nir_resolve_bvh_addr_lvp(b, accel_struct);
+   rq_store_var(b, index, vars->root_bvh_base, root_bvh_base, 0x1);
+   rq_store_var(b, index, vars->trav.bvh_base, root_bvh_base, 1);
 
    rq_store_var(b, index, vars->trav.current_node, nir_imm_int(b, LVP_BVH_ROOT_NODE), 0x1);
    rq_store_var(b, index, vars->trav.stack_ptr, nir_imm_int(b, 0), 0x1);

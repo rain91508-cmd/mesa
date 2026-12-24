@@ -757,6 +757,15 @@ lvp_trace_ray(nir_builder *b, struct lvp_ray_tracing_pipeline_compiler *compiler
 
    lvp_ray_traversal_state_init(b->impl, &state->traversal);
 
+   /* Resolve the root AS address for the executing address
+    * space (descriptor-buffer AS descriptors carry the
+    * app-visible GPU form while the LGPU sim is enabled;
+    * legacy sets carry the host form, which resolves as
+    * identity). Every root consumer below -- the initial
+    * traversal base and the traversal's root_bvh_base -- takes
+    * the resolved value. */
+   accel_struct = nir_resolve_bvh_addr_lvp(b, accel_struct);
+
    nir_store_var(b, state->bvh_base, accel_struct, 0x1);
    nir_store_var(b, state->flags, flags, 0x1);
    nir_store_var(b, state->cull_mask, cull_mask, 0x1);

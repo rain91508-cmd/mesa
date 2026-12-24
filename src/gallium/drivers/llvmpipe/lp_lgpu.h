@@ -146,6 +146,22 @@ void lp_lgpu_note_buffer(const void *map, size_t size);
  * base sees GPU addresses while the native path keeps reading the
  * original set memory untouched. */
 void lp_lgpu_note_desc_set(const void *base, size_t size);
+/* Mark a descriptor-set base as refused for publication: the set
+ * exists at this base but its contents must not reach a translated
+ * shader (a descriptor-buffer set whose layout carries a mutable
+ * binding, whose extent is not backed, or the like). The shims'
+ * shadow lookup then reports a refusal -- an accounted publish
+ * decline to native fallback -- instead of a miss, so no caller
+ * falls through to publishing the raw app memory (whose buffer
+ * slots hold host pointers) or heap-scanning it. A later
+ * authoritative lp_lgpu_note_desc_set at the same base clears the
+ * refusal. */
+void lp_lgpu_refuse_desc_set(const void *base, size_t size);
+/* Bytes from host to the end of the longest registered range
+ * containing it, or 0 when no registered range contains host.
+ * Used to check that a descriptor-buffer set's layout extent is
+ * backed by the allocation its address names. */
+size_t lp_lgpu_registered_range_remaining(const void *host);
 void lp_lgpu_note_desc_buffer(const void *set_base, size_t byte_off,
                               const void *data, size_t size);
 void lp_lgpu_forget_desc_set(const void *base);
@@ -264,9 +280,15 @@ uint32_t lp_lgpu_launch_add(struct lp_lgpu_launch_regions *lr,
  * its shadow, append the shadow's region and every descriptor
  * target's region to the launch table, and return the shadow's GPU
  * address. Returns 0 when host is not a noted set base (the caller
- * then publishes the range itself) or on failure (overflow set). */
+ * then publishes the range itself) or on failure (overflow set).
+ * When the set at host is noted as refused (lp_lgpu_refuse_desc_set)
+ * or its extent cannot be published, returns 0 with *refused set:
+ * the caller must refuse the launch (accounted publish decline),
+ * never publish the range itself. refused may be NULL only where
+ * the caller already refuses on any 0. */
 uint32_t lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
-                                     const void *host, size_t size);
+                                     const void *host, size_t size,
+                                     bool *refused);
 
 /* The GPU address of a host pointer that an existing registry
  * entry already covers, or 0 when no entry covers it. Never
@@ -280,7 +302,11 @@ uint32_t lp_lgpu_gpu_addr_of(const void *host);
  * in the copy; the copy is registered and appended like
  * lp_lgpu_launch_add. *out_copy receives the copy (the caller
  * frees it once the launch completes; the registration stays).
- * Returns 0 on failure (out_copy NULL then). */
+ * Returns 0 on failure (out_copy NULL then), including an extent
+ * that cannot be a descriptor heap: zero, not a multiple of the
+ * 16-byte record, or larger than the GPU address space (a bogus
+ * UINT32_MAX extent from an un-noted descriptor-buffer set bound
+ * at CB1 must refuse publication, never memcpy gigabytes). */
 uint32_t lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
                                  const void *host, size_t size,
                                  void **out_copy);
