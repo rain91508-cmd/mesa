@@ -388,6 +388,21 @@ struct lvp_descriptor_set {
    struct pipe_memory_allocation *pmem;
    struct pipe_resource *bo;
    uint8_t *map;
+
+   /* LGPU: current descriptor type of each element of each
+    * VK_DESCRIPTOR_TYPE_MUTABLE_EXT binding, concatenated in
+    * binding order (NULL when the layout has no mutable
+    * binding). A mutable slot's bytes mean whatever type was
+    * last written/copied into it, and the sim's descriptor
+    * shadow can only be rebuilt if that type is known: buffer
+    * and acceleration-structure slots carry host addresses the
+    * shadow must rewrite to GPU addresses, image/sampler slots
+    * must be left alone. VK_DESCRIPTOR_TYPE_MUTABLE_EXT itself
+    * is the not-yet-written sentinel. Native lavapipe needs no
+    * such record (the shader's declared type interprets the
+    * bytes), so this is sim bookkeeping only. */
+   VkDescriptorType *mutable_types;
+   uint32_t mutable_type_count;
 };
 
 struct lvp_descriptor_pool {
@@ -406,6 +421,11 @@ lvp_descriptor_set_create(struct lvp_device *device,
 /* LGPU Landing 1: refresh the sim's descriptor-shadow notes for
  * every buffer-descriptor slot of a set (lp_lgpu.h machinery). */
 void lvp_lgpu_renote_set(struct lvp_descriptor_set *set);
+/* LGPU: carry the mutable-type record across a set clone
+ * (push-descriptor and dynamic-offset copies memcpy the set
+ * memory; the type record must follow it). */
+void lvp_descriptor_set_clone_mutable_types(struct lvp_descriptor_set *dst,
+                                            const struct lvp_descriptor_set *src);
 void *lvp_lgpu_resolve_bda(uint64_t addr);
 
 void

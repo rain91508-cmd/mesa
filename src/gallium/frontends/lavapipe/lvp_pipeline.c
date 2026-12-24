@@ -469,6 +469,75 @@ lvp_ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, ui
    return NULL;
 }
 
+/* LGPU (M5): whether the LGPU translator will carry this
+ * shader's ray queries in intrinsic form. The translator's
+ * subset is fragment-stage, compile-time-constant Opaque flags
+ * and cull mask, an acceleration-structure operand that traces
+ * to a constant descriptor-set load, committed rq_loads only,
+ * and at most 8 queries (lp_lgpu_nir.c rq_initialize). Outside
+ * that subset the translator declines, and a declined shader
+ * whose rq_* intrinsics were left unlowered reaches gallivm,
+ * which does not implement them and aborts the process -- so
+ * the native lowering must run for every shader the translator
+ * will not carry. This predicate is the bounded refusal: it
+ * mirrors the translator's rq gate, and anything it cannot
+ * prove translatable is lowered and runs natively. */
+static bool
+lvp_lgpu_keep_ray_queries(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+   unsigned nr_queries = 0;
+   bool has_rq = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (!nir_intrinsic_is_ray_query(intrin->intrinsic))
+            continue;
+         has_rq = true;
+         switch (intrin->intrinsic) {
+         case nir_intrinsic_rq_initialize: {
+            if (++nr_queries > 8)
+               return false;
+            if (!nir_src_is_const(intrin->src[2]) ||
+                !nir_src_is_const(intrin->src[3]))
+               return false;
+            /* SpvRayFlagsOpaqueKHRMask */
+            if (!(nir_src_as_uint(intrin->src[2]) & 0x1))
+               return false;
+            nir_instr *accel = nir_def_instr(intrin->src[1].ssa);
+            if (!accel || accel->type != nir_instr_type_intrinsic)
+               return false;
+            nir_intrinsic_instr *accel_ii =
+               nir_instr_as_intrinsic(accel);
+            /* The AS operand must be a descriptor load; its
+             * block/offset sources are not yet constant at this
+             * stage (later passes fold them, as the translator's
+             * traced-load_ubo gate then sees). Requiring constness
+             * here would refuse the M5 rtquery shape itself. */
+            if (accel_ii->intrinsic != nir_intrinsic_load_ubo)
+               return false;
+            break;
+         }
+         case nir_intrinsic_rq_proceed:
+            break;
+         case nir_intrinsic_rq_load:
+            if (!nir_intrinsic_committed(intrin))
+               return false;
+            break;
+         default:
+            return false;
+         }
+      }
+   }
+   return has_rq;
+}
+
 /* pipeline is NULL for shader objects. */
 static void
 lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader *shader,
@@ -592,9 +661,13 @@ lvp_shader_lower(struct lvp_device *pdevice, nir_shader *nir, struct lvp_shader 
    /* LGPU (M5): with LGPU_SIM set, the llvmpipe LGPU translator
     * consumes ray queries in intrinsic form (rq_initialize /
     * rq_proceed / rq_load -> trace.query sends), so the lowering
-    * to inlined traversal must not run. The native path is
-    * unaffected whenever the env is unset. */
-   if (!getenv("LGPU_SIM"))
+    * to inlined traversal must not run -- but only for the
+    * shaders the translator will actually carry
+    * (lvp_lgpu_keep_ray_queries). Every other shader is lowered
+    * and runs natively; leaving its rq_* intrinsics in place
+    * would abort in gallivm after the translator declines.
+    * The native path is unaffected whenever the env is unset. */
+   if (!getenv("LGPU_SIM") || !lvp_lgpu_keep_ray_queries(nir))
       NIR_PASS(_, nir, lvp_nir_lower_ray_queries);
 
    if (nir->info.stage == MESA_SHADER_COMPUTE ||

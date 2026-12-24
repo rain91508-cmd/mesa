@@ -1393,6 +1393,7 @@ apply_dynamic_offsets(struct lvp_descriptor_set **out_set, const uint32_t *offse
    util_dynarray_append(&state->push_desc_sets, set);
 
    memcpy(set->map, in_set->map, in_set->bo->width0);
+   lvp_descriptor_set_clone_mutable_types(set, in_set);
 
    *out_set = set;
 
@@ -3743,8 +3744,10 @@ static void handle_push_descriptor_set(struct vk_cmd_queue_entry *cmd,
    uint32_t types = lvp_pipeline_types_from_shader_stages(pds->stageFlags);
    u_foreach_bit(pipeline_type, types) {
       struct lvp_descriptor_set *base = state->desc_sets[pipeline_type][pds->set];
-      if (base)
+      if (base) {
          memcpy(set->map, base->map, MIN2(set->bo->width0, base->bo->width0));
+         lvp_descriptor_set_clone_mutable_types(set, base);
+      }
 
       VkDescriptorSet set_handle = lvp_descriptor_set_to_handle(set);
 
@@ -3779,8 +3782,10 @@ static void handle_push_descriptor_set_with_template(struct vk_cmd_queue_entry *
    util_dynarray_append(&state->push_desc_sets, set);
 
    struct lvp_descriptor_set *base = state->desc_sets[lvp_pipeline_type_from_bind_point(templ->bind_point)][pds->set];
-   if (base)
+   if (base) {
       memcpy(set->map, base->map, MIN2(set->bo->width0, base->bo->width0));
+      lvp_descriptor_set_clone_mutable_types(set, base);
+   }
 
    VkDescriptorSet set_handle = lvp_descriptor_set_to_handle(set);
    lvp_descriptor_set_update_with_template(lvp_device_to_handle(state->device), set_handle,
