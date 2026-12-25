@@ -178,19 +178,42 @@ typedef uint64_t (*lp_lgpu_atomic_fn)(void *opaque,
  * subset of its parent's, so depth == warp width is unreachable
  * overflow). Public because warp_state embeds the saved stack for
  * bar.wg suspension (S4). */
-#define LP_LGPU_MASK_STACK_MAX 32
+/* Depth: nesting frames plus parked escape entries (one per
+ * loop iteration whose lanes broke/continued ahead of the rest,
+ * elect-peeling loops included), so the bound is a small multiple
+ * of the warp width rather than the width itself. */
+#define LP_LGPU_MASK_STACK_MAX 128
 
 struct lp_lgpu_mask_frame {
    uint32_t restore_mask;   /**< active mask before the divergent branch */
    uint32_t deferred_mask;  /**< lanes of the not-yet-executed side */
    uint32_t deferred_pc;    /**< first PC of the deferred side */
-   uint32_t recon_pc;       /**< reconvergence PC (RECON_NONE = warp end) */
+   uint32_t recon_pc;       /**< merge reconvergence PC (RECON_NONE =
+                             * warp end); for a parked entry, the
+                             * release PC (loop exit or header) */
+   uint32_t break_pc;       /**< loop-exit escape PC named by
+                             * setrecon.break (RECON_NONE = none);
+                             * a parked continue entry also carries
+                             * its loop exit here */
+   uint32_t continue_pc;    /**< loop-header escape PC named by
+                             * setrecon.continue (RECON_NONE = none) */
+   uint32_t arrived_mask;   /**< lanes that reached recon_pc */
+   uint32_t escaped_break_mask;    /**< lanes parked at break_pc;
+                                    * a parked break entry carries
+                                    * its lanes here */
+   uint32_t escaped_continue_mask; /**< lanes parked at continue_pc;
+                                    * a parked continue entry carries
+                                    * its lanes here */
    bool deferred_done;
    bool armed;              /**< branch was named by a setrecon (a
                              * genuine region split); unarmed frames
                              * are compiler-created branches, whose
                              * deferred lanes stay groupmask
                              * participants (spec section 5.1) */
+   uint8_t parked;          /**< 0 = divergence frame, 1 = parked
+                             * break lanes awaiting the loop exit,
+                             * 2 = parked continue lanes awaiting
+                             * the loop header */
 };
 
 struct lp_lgpu_warp_state {
@@ -363,6 +386,8 @@ struct lp_lgpu_warp_state {
    uint32_t exec_pc;
    uint32_t exec_active, exec_exited, exec_dead, exec_killed;
    uint32_t exec_pending_recon;
+   uint32_t exec_pending_break;
+   uint32_t exec_pending_continue;
    struct lp_lgpu_mask_frame exec_stack[LP_LGPU_MASK_STACK_MAX];
    int exec_sp;
    unsigned exec_steps;

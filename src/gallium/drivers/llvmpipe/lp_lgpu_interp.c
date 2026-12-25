@@ -59,6 +59,10 @@
 #define FENCE_ACQREL_FUNCT7 LGPU_FENCE_ACQREL_FUNCT7
 
 #define RECON_NONE 0xFFFFFFFFu
+#define SETRECON_BREAK_FUNCT7 LGPU_SETRECON_BREAK_FUNCT7
+#define SETRECON_CONTINUE_FUNCT7 LGPU_SETRECON_CONTINUE_FUNCT7
+#define SETRECON_BREAK_FAR_FUNCT7 LGPU_SETRECON_BREAK_FAR_FUNCT7
+#define SETRECON_CONTINUE_FAR_FUNCT7 LGPU_SETRECON_CONTINUE_FAR_FUNCT7
 /* Hang guard, not a contract: the S5 fractal FS runs up to ~200k
  * warp steps per stamp in the worst (long-march) case, times the
  * serialization of divergent sides, so the S1-era 1M bound faults
@@ -721,43 +725,319 @@ lgpu_sfu_cos(float fx)
    return r;
 }
 
-/* Arrival processing when the running side reaches a frame's
- * reconvergence point (or the warp runs out of work with a frame
- * pending): switch to the deferred side, or pop and restore. */
+/* Arrival processing (spec sections 5.1/5.2, escape points pinned
+ * 2026-12-25).  A divergence frame names up to three arrival PCs:
+ * the merge reconvergence point (setrecon) and the loop exit /
+ * header its lanes may escape to by break / continue
+ * (setrecon.break / setrecon.continue).  Lanes arriving at the
+ * merge accumulate in arrived_mask; lanes arriving at an escape
+ * point park there (escaped_*_mask) and, once both sides of the
+ * branch are accounted for, become parked stack entries that
+ * release into the active mask when the remaining lanes reach
+ * that point.  This is what maximal reconvergence requires of a
+ * partial loop escape -- an arm whose lanes split between
+ * breaking out of the loop and falling through to the merge:
+ * the fallthrough lanes reconverge with the deferred arm at the
+ * merge, the broken lanes rejoin only at the loop exit, and
+ * continued lanes rejoin at the header for the next iteration
+ * (or, if every remaining lane breaks instead, run the next
+ * iteration on their own before the exit code executes). */
 
 static void
-arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active, uint32_t exited,
-       uint32_t *pc, bool *done)
+stack_remove(struct lp_lgpu_mask_frame *stack, int *sp, int i)
 {
-   while (*sp > 0) {
-      struct lp_lgpu_mask_frame *fr = &stack[*sp - 1];
-      if (!fr->deferred_done) {
-         fr->deferred_done = true;
-         *active = fr->deferred_mask & ~exited;
-         *pc = fr->deferred_pc;
-         if (*active)
-            return;
-         /* Deferred side is empty too: fall through to the pop. */
+   memmove(&stack[i], &stack[i + 1],
+           (size_t)(*sp - i - 1) * sizeof(stack[0]));
+   (*sp)--;
+}
+
+static bool
+stack_push_parked(struct lp_lgpu_mask_frame *stack, int *sp,
+                  uint8_t parked, uint32_t release_pc,
+                  uint32_t break_pc, uint32_t mask)
+{
+   if (!mask)
+      return true;
+   if (*sp >= MASK_STACK_MAX)
+      return false;
+   struct lp_lgpu_mask_frame *fr = &stack[(*sp)++];
+   memset(fr, 0, sizeof(*fr));
+   fr->recon_pc = release_pc;
+   fr->break_pc = break_pc;
+   fr->continue_pc = RECON_NONE;
+   fr->deferred_done = true;
+   fr->armed = true;
+   fr->parked = parked;
+   if (parked == 1)
+      fr->escaped_break_mask = mask;
+   else
+      fr->escaped_continue_mask = mask;
+   return true;
+}
+
+/* Convert a finished frame's escaped lanes to parked entries. */
+static bool
+frame_park_escaped(struct lp_lgpu_mask_frame *stack, int *sp,
+                   const struct lp_lgpu_mask_frame *fr)
+{
+   return stack_push_parked(stack, sp, 1, fr->break_pc, RECON_NONE,
+                            fr->escaped_break_mask) &&
+          stack_push_parked(stack, sp, 2, fr->continue_pc, fr->break_pc,
+                            fr->escaped_continue_mask);
+}
+
+/* Can this frame's deferred lanes still arrive at pc?  A frame
+ * inside a loop names the loop exit/continue point as escape points
+ * (the translator emits them for every in-loop if), so this
+ * separates deferred lanes still in the loop from a deferred
+ * arm outside it, which will never reach the exit. */
+static bool
+frame_can_reach(const struct lp_lgpu_mask_frame *fr, uint32_t pc)
+{
+   return fr->recon_pc == pc || fr->break_pc == pc ||
+          fr->continue_pc == pc;
+}
+
+/* Process one arrival at *pc, if the stack names it.  Returns 1
+ * when state changed (the caller re-checks arrival at the new
+ * PC/mask), 0 when *pc is not an arrival point for the innermost
+ * frame, -1 on mask-stack overflow.  Parked entries above the
+ * innermost frame are scanned through: escaped lanes park above
+ * the frame whose deferred side has yet to run, and the merge
+ * arrival of that frame must still fire beneath them. */
+static int
+process_arrival(struct lp_lgpu_mask_frame *stack, int *sp,
+                uint32_t *active, uint32_t exited, uint32_t *pc)
+{
+   for (int i = *sp - 1; i >= 0; i--) {
+      struct lp_lgpu_mask_frame *fr = &stack[i];
+      if (fr->parked == 1) {
+         if (fr->recon_pc != *pc)
+            continue;
+         /* A frame below still owes its deferred side: those lanes
+          * are still in the loop, so park the arriving lanes here
+          * and run the deferred side before releasing anyone at
+          * the exit. */
+         for (int j = i - 1; j >= 0; j--)
+            if (!stack[j].parked && !stack[j].deferred_done &&
+                frame_can_reach(&stack[j], *pc)) {
+               fr->escaped_break_mask |= *active;
+               stack[j].deferred_done = true;
+               *active = stack[j].deferred_mask & ~exited;
+               *pc = stack[j].deferred_pc;
+               return 1;
+            }
+         /* Remaining lanes reached the loop exit.  If continued
+          * lanes are still parked for another iteration, they run
+          * it first: park the arriving lanes here and resume the
+          * innermost continued set at the header. */
+         for (int j = *sp - 1; j >= 0; j--) {
+            if (stack[j].parked != 2)
+               continue;
+            fr->escaped_break_mask |= *active;
+            *active = stack[j].escaped_continue_mask & ~exited;
+            *pc = stack[j].recon_pc;
+            stack_remove(stack, sp, j);
+            return 1;
+         }
+         uint32_t mask = *active;
+         for (int j = *sp - 1; j >= 0; j--)
+            if (stack[j].parked == 1 && stack[j].recon_pc == *pc) {
+               mask |= stack[j].escaped_break_mask;
+               stack_remove(stack, sp, j);
+            }
+         *active = mask & ~exited;
+         return 1;
       }
-      /* Second arrival: restore the pre-divergence mask and continue
-       * at the reconvergence point. */
-      *active = fr->restore_mask & ~exited;
-      *pc = fr->recon_pc;
-      (*sp)--;
-      if (fr->recon_pc == RECON_NONE) {
-         /* No recon point (top-level unarmed divergence): both sides
-          * ran to the end of their region, so the restored lanes are
-          * finished. Fold them into the local exited set and keep
-          * unwinding; the warp is done only when the stack empties.
-          * (Previously this declared the warp done on the spot,
-          * discarding every frame below and its deferred lanes.) */
-         exited |= fr->restore_mask;
-         *active = 0;
+      if (fr->parked == 2) {
+         if (*pc == fr->recon_pc || *pc == fr->break_pc) {
+            /* As at the exit: a deferred side owed below runs
+             * before continued lanes join a new iteration.  Park
+             * the arriving lanes at whichever point they reached. */
+            for (int j = i - 1; j >= 0; j--)
+               if (!stack[j].parked && !stack[j].deferred_done &&
+                   (frame_can_reach(&stack[j], fr->recon_pc) ||
+                    frame_can_reach(&stack[j], fr->break_pc))) {
+                  if (*pc == fr->recon_pc)
+                     fr->escaped_continue_mask |= *active;
+                  else if (!stack_push_parked(stack, sp, 1, *pc,
+                                              RECON_NONE, *active))
+                     return -1;
+                  stack[j].deferred_done = true;
+                  *active = stack[j].deferred_mask & ~exited;
+                  *pc = stack[j].deferred_pc;
+                  return 1;
+               }
+         }
+         if (*pc == fr->recon_pc) {
+            /* Remaining lanes reached the header: continued lanes
+             * join the next iteration. */
+            uint32_t mask = *active;
+            for (int j = *sp - 1; j >= 0; j--)
+               if (stack[j].parked == 2 && stack[j].recon_pc == *pc) {
+                  mask |= stack[j].escaped_continue_mask;
+                  stack_remove(stack, sp, j);
+               }
+            *active = mask & ~exited;
+            return 1;
+         }
+         if (*pc == fr->break_pc) {
+            /* Every remaining lane broke out while continued lanes
+             * are parked: park the arriving lanes at the exit and
+             * run the continued lanes' next iteration. */
+            const uint32_t mask = fr->escaped_continue_mask;
+            const uint32_t header = fr->recon_pc;
+            stack_remove(stack, sp, i);
+            if (!stack_push_parked(stack, sp, 1, *pc, RECON_NONE,
+                                   *active))
+               return -1;
+            *active = mask & ~exited;
+            *pc = header;
+            return 1;
+         }
          continue;
       }
+      /* Divergence frame: only the innermost one can arrive; a
+       * non-matching frame stops the scan (its deferred lanes
+       * must run before any outer arrival fires). */
+      if (*pc == fr->recon_pc && *pc != RECON_NONE) {
+         fr->arrived_mask |= *active;
+         if (!fr->deferred_done) {
+            fr->deferred_done = true;
+            *active = fr->deferred_mask & ~exited;
+            *pc = fr->deferred_pc;
+            if (*active)
+               return 1;
+         }
+         const struct lp_lgpu_mask_frame done = *fr;
+         stack_remove(stack, sp, i);
+         *active = done.arrived_mask & ~exited;
+         *pc = done.recon_pc;
+         return frame_park_escaped(stack, sp, &done) ? 1 : -1;
+      }
+      if (*pc == fr->break_pc || *pc == fr->continue_pc) {
+         if (*pc == fr->break_pc)
+            fr->escaped_break_mask |= *active;
+         else
+            fr->escaped_continue_mask |= *active;
+         if (!fr->deferred_done) {
+            fr->deferred_done = true;
+            *active = fr->deferred_mask & ~exited;
+            *pc = fr->deferred_pc;
+            if (*active)
+               return 1;
+         }
+         const struct lp_lgpu_mask_frame done = *fr;
+         stack_remove(stack, sp, i);
+         if (done.arrived_mask) {
+            /* One side merged, the other escaped. */
+            *active = done.arrived_mask & ~exited;
+            *pc = done.recon_pc;
+            return frame_park_escaped(stack, sp, &done) ? 1 : -1;
+         }
+         if (done.escaped_break_mask && done.escaped_continue_mask) {
+            /* Both sides escaped, to different points: continued
+             * lanes run the next iteration, broken lanes park. */
+            *active = done.escaped_continue_mask & ~exited;
+            *pc = done.continue_pc;
+            return stack_push_parked(stack, sp, 1, done.break_pc,
+                                     RECON_NONE,
+                                     done.escaped_break_mask) ? 1 : -1;
+         }
+         if (done.escaped_break_mask) {
+            *active = done.escaped_break_mask & ~exited;
+            *pc = done.break_pc;
+         } else {
+            *active = done.escaped_continue_mask & ~exited;
+            *pc = done.continue_pc;
+         }
+         return 1;
+      }
+      break;
+   }
+   return 0;
+}
+
+/* Cascade when the running side runs out of work (active mask
+ * empty, end of program, endpgm): resume the next pending side
+ * or parked set, or declare the warp done.  A frame awaiting its
+ * deferred side outranks parked break lanes (the deferred side
+ * must execute before the loop-exit code they wait at); parked
+ * continue lanes outrank parked break lanes (their next
+ * iteration precedes the exit). */
+static void
+arrive(struct lp_lgpu_mask_frame *stack, int *sp, uint32_t *active,
+       uint32_t exited, uint32_t *pc, bool *done)
+{
+   while (*sp > 0) {
+      int frame_i = -1;
+      for (int i = *sp - 1; i >= 0; i--)
+         if (!stack[i].parked) {
+            frame_i = i;
+            break;
+         }
+      /* An owed deferred side outranks parked escaped lanes only
+       * when its lanes can still arrive where they wait (same
+       * loop); a deferred arm outside that loop runs after the
+       * parked lanes, whose exit code precedes its merge. */
+      int parked_i = -1;
+      for (int i = *sp - 1; i >= 0; i--)
+         if (stack[i].parked) {
+            parked_i = i;
+            break;
+         }
+      if (frame_i >= 0 && !stack[frame_i].deferred_done &&
+          (parked_i < 0 ||
+           frame_can_reach(&stack[frame_i], stack[parked_i].recon_pc) ||
+           frame_can_reach(&stack[frame_i], stack[parked_i].break_pc))) {
+         stack[frame_i].deferred_done = true;
+         *active = stack[frame_i].deferred_mask & ~exited;
+         *pc = stack[frame_i].deferred_pc;
+         if (*active)
+            return;
+         continue;
+      }
+      int cont_i = -1;
+      for (int i = *sp - 1; i >= 0; i--)
+         if (stack[i].parked == 2) {
+            cont_i = i;
+            break;
+         }
+      if (cont_i >= 0) {
+         *active = stack[cont_i].escaped_continue_mask & ~exited;
+         *pc = stack[cont_i].recon_pc;
+         stack_remove(stack, sp, cont_i);
+         if (*active)
+            return;
+         continue;
+      }
+      struct lp_lgpu_mask_frame *fr = &stack[*sp - 1];
+      if (fr->parked == 1) {
+         *active = fr->escaped_break_mask & ~exited;
+         *pc = fr->recon_pc;
+         (*sp)--;
+         if (*active)
+            return;
+         continue;
+      }
+      const struct lp_lgpu_mask_frame done = *fr;
+      (*sp)--;
+      if (done.recon_pc == RECON_NONE) {
+         /* No recon point (top-level unarmed divergence): both
+          * sides ran to the end of their region, so the restored
+          * lanes are finished.  Fold them into the exited set and
+          * keep unwinding; the warp is done only when the stack
+          * empties. */
+         exited |= done.restore_mask;
+         *active = 0;
+         frame_park_escaped(stack, sp, &done);
+         continue;
+      }
+      frame_park_escaped(stack, sp, &done);
+      *active = done.arrived_mask & ~exited;
+      *pc = done.recon_pc;
       if (*active)
          return;
-      /* Restored mask is empty (all lanes exited): keep unwinding. */
    }
    *done = true;
 }
@@ -817,6 +1097,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
 {
    const uint32_t prog_bytes = prog_words * 4;
    uint32_t active, exited, dead, killed, pc, pending_recon;
+   uint32_t pending_break, pending_continue;
    struct lp_lgpu_mask_frame stack[MASK_STACK_MAX];
    int sp;
    unsigned steps;
@@ -837,6 +1118,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       killed = w->initial_dead;
       pc = 0;
       pending_recon = RECON_NONE;
+      pending_break = RECON_NONE;
+      pending_continue = RECON_NONE;
       sp = 0;
       steps = 0;
       memset(w->rt_written, 0, sizeof(w->rt_written));
@@ -855,25 +1138,34 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       killed = w->exec_killed;
       pc = w->exec_pc;
       pending_recon = w->exec_pending_recon;
+      pending_break = w->exec_pending_break;
+      pending_continue = w->exec_pending_continue;
       sp = w->exec_sp;
       steps = w->exec_steps;
       memcpy(stack, w->exec_stack, sizeof(stack));
    }
 
-#define SAVE_EXEC() do {       w->exec_active = active; w->exec_exited = exited;       w->exec_dead = dead; w->exec_killed = killed; w->exec_pc = pc;       w->exec_pending_recon = pending_recon; w->exec_sp = sp;       w->exec_steps = steps;       memcpy(w->exec_stack, stack, sizeof(stack)); } while (0)
+#define SAVE_EXEC() do {       w->exec_active = active; w->exec_exited = exited;       w->exec_dead = dead; w->exec_killed = killed; w->exec_pc = pc;       w->exec_pending_recon = pending_recon;       w->exec_pending_break = pending_break;       w->exec_pending_continue = pending_continue; w->exec_sp = sp;       w->exec_steps = steps;       memcpy(w->exec_stack, stack, sizeof(stack)); } while (0)
 #define RET_DONE() do { SAVE_EXEC(); w->exec_done = true;       return LP_LGPU_RUN_DONE; } while (0)
 #define FAULT() do { w->fault_pc = pc; w->fault_word = insn;       SAVE_EXEC(); w->exec_done = true; return -1; } while (0)
 
    while (true) {
-      /* Reconvergence arrival: the running side reached the top
-       * frame's reconvergence PC (either phase — arrive() switches to
-       * the deferred side on the first arrival and pops on the second). */
-      if (sp > 0 && stack[sp - 1].recon_pc == pc) {
-         bool done = false;
-         arrive(stack, &sp, &active, exited, &pc, &done);
-         if (done)
-            RET_DONE();
-         continue;
+      /* Reconvergence/escape arrival: the running side reached a
+       * merge, loop-exit or loop-header point named by the stack
+       * (process_arrival switches sides, parks escaped lanes, or
+       * releases parked lanes; re-check at the resulting PC). */
+      {
+         const int arrived = process_arrival(stack, &sp, &active,
+                                             exited, &pc);
+         if (arrived < 0) {
+            w->fault_pc = pc;
+            w->fault_word = prog[pc / 4];
+            SAVE_EXEC();
+            w->exec_done = true;
+            return -1;
+         }
+         if (arrived)
+            continue;
       }
       if (active == 0 || pc >= prog_bytes) {
          /* Warp (or current side) finished: exit remaining lanes and
@@ -999,6 +1291,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (sp >= MASK_STACK_MAX)
                FAULT();
             uint32_t recon = armed_recon;
+            uint32_t break_pc = pending_break;
+            uint32_t continue_pc = pending_continue;
             if (recon == RECON_NONE) {
                /* No setrecon names this branch's merge: the RISC-V
                 * backend created or duplicated the branch after the
@@ -1007,21 +1301,39 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                 * Reconverge at the nearest enclosing frame's point
                 * instead: both sides lie inside that region, so both
                 * reach it, and the arrival cascade at that pc
-                * restores this frame before the enclosing one. */
-               for (int i = sp - 1; i >= 0; i--)
-                  if (stack[i].recon_pc != RECON_NONE) {
+                * restores this frame before the enclosing one.  The
+                * escape points inherit the same way, so a
+                * compiler-created branch on the way to a break or
+                * continue parks its escaped side instead of
+                * stranding the deferred one. */
+               for (int i = sp - 1; i >= 0; i--) {
+                  if (stack[i].parked)
+                     continue;
+                  if (recon == RECON_NONE)
                      recon = stack[i].recon_pc;
+                  if (break_pc == RECON_NONE)
+                     break_pc = stack[i].break_pc;
+                  if (continue_pc == RECON_NONE)
+                     continue_pc = stack[i].continue_pc;
+                  if (recon != RECON_NONE &&
+                      break_pc != RECON_NONE &&
+                      continue_pc != RECON_NONE)
                      break;
-                  }
+               }
             }
+            memset(&stack[sp], 0, sizeof(stack[sp]));
             stack[sp].restore_mask = active;
             stack[sp].deferred_mask = fall;
             stack[sp].deferred_pc = pc + 4;
             stack[sp].recon_pc = recon;
+            stack[sp].break_pc = break_pc;
+            stack[sp].continue_pc = continue_pc;
             stack[sp].deferred_done = false;
             stack[sp].armed = armed_recon != RECON_NONE;
             sp++;
             pending_recon = RECON_NONE;
+            pending_break = RECON_NONE;
+            pending_continue = RECON_NONE;
             active = taken;
             next_pc = (uint32_t)(pc + off);
             if (next_pc < pc && dead && !(active & ~dead))
@@ -1665,20 +1977,42 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          break;
       }
       case OP_CUSTOM0: {
-         if (f7 == LGPU_SETRECON_FAR_FUNCT7) {
+         if (f7 == LGPU_SETRECON_FAR_FUNCT7 ||
+             f7 == SETRECON_BREAK_FAR_FUNCT7 ||
+             f7 == SETRECON_CONTINUE_FAR_FUNCT7) {
             /* setrecon.far (pinned, spec D-ISA-14; see lgpu_enc.h):
              * 18-bit signed byte offset, imm[12:0] in bits [24:12],
-             * imm[17:13] in bits [11:7]. */
+             * imm[17:13] in bits [11:7].  The .break/.continue
+             * companions (pinned 2026-12-25) share the layout. */
             const int64_t off = sext((((insn >> 12) & 0x1FFF)) |
                                      (((insn >> 7) & 0x1F) << 13), 18);
-            pending_recon = (uint32_t)(pc + off);
-         } else if (f7 == SETRECON_FUNCT7) {
+            if (f7 == LGPU_SETRECON_FAR_FUNCT7) {
+               pending_recon = (uint32_t)(pc + off);
+               pending_break = RECON_NONE;
+               pending_continue = RECON_NONE;
+            } else if (f7 == SETRECON_BREAK_FAR_FUNCT7)
+               pending_break = (uint32_t)(pc + off);
+            else
+               pending_continue = (uint32_t)(pc + off);
+         } else if (f7 == SETRECON_FUNCT7 ||
+                    f7 == SETRECON_BREAK_FUNCT7 ||
+                    f7 == SETRECON_CONTINUE_FUNCT7) {
             /* setrecon: imm13 signed byte offset in bits [24:12].
              * The imm's low bits occupy the funct3 position, so
              * decode is by funct7 alone (the Spike extlib agrees;
-             * the pin's "funct3 = 0" phrase is erratum E-S4-2). */
+             * the pin's "funct3 = 0" phrase is erratum E-S4-2).
+             * A merge setrecon clears any escape points armed for
+             * an earlier branch; the translator emits the escape
+             * companions immediately after it. */
             const int64_t off = sext((insn >> 12) & 0x1FFF, 13);
-            pending_recon = (uint32_t)(pc + off);
+            if (f7 == SETRECON_FUNCT7) {
+               pending_recon = (uint32_t)(pc + off);
+               pending_break = RECON_NONE;
+               pending_continue = RECON_NONE;
+            } else if (f7 == SETRECON_BREAK_FUNCT7)
+               pending_break = (uint32_t)(pc + off);
+            else
+               pending_continue = (uint32_t)(pc + off);
          } else if (f7 == MASKCTL_FUNCT7 && f3 == KILL_FUNCT3) {
             dead |= active; /* deferred kill: side effects stop, data flows */
             killed |= active;

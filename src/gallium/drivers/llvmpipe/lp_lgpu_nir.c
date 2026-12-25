@@ -311,9 +311,12 @@ struct lgpu_xlate {
    unsigned nr_phi_edges, cap_phi_edges;
    struct lgpu_recon_site {
       nir_if *if_node;
-      nir_block *target;
+      nir_block *target;         /**< merge reconvergence block */
+      nir_block *break_target;   /**< loop exit (in-loop ifs) */
+      nir_block *continue_target;/**< loop continue point (in-loop ifs) */
       unsigned label;
-      bool label_emitted;
+      unsigned break_label;
+      unsigned continue_label;
    } *recon_sites;
    unsigned nr_recon_sites, cap_recon_sites;
    unsigned next_label;
@@ -9804,8 +9807,39 @@ cf_add_phi_edge(struct lgpu_xlate *x, nir_block *pred, nir_def *phi,
    return true;
 }
 
+/* One label per arrival BLOCK, shared by every site slot that
+ * targets it (merge, break and continue slots alike).  Several
+ * ifs commonly reconverge at the same block (an if at the end of
+ * an arm merges where the enclosing if merges; nested elect-break
+ * ifs share a loop exit).  With a distinct label nop per site at
+ * the block head, the mask-stack arrival cascade pops frames in
+ * stack order but walks the label nops in emission order: when
+ * the two orders disagree, a frame whose recon PC sits behind
+ * the current PC never arrives, and the code after the block
+ * runs under that frame's un-restored mask (reconvergence
+ * maximal Fail shape: final ballot under the last elect-peeling
+ * lane only).  A shared label gives every such frame the same
+ * arrival PC, so the cascade pops them all there. */
+static unsigned
+cf_label_for_block(struct lgpu_xlate *x, nir_block *target)
+{
+   if (!target)
+      return 0;
+   for (unsigned i = 0; i < x->nr_recon_sites; i++) {
+      const struct lgpu_recon_site *site = &x->recon_sites[i];
+      if (site->target == target)
+         return site->label;
+      if (site->break_target == target)
+         return site->break_label;
+      if (site->continue_target == target)
+         return site->continue_label;
+   }
+   return ++x->next_label;
+}
+
 static bool
-cf_add_site(struct lgpu_xlate *x, nir_if *if_node, nir_block *target)
+cf_add_site(struct lgpu_xlate *x, nir_if *if_node, nir_block *target,
+            nir_block *break_target, nir_block *continue_target)
 {
    if (x->nr_recon_sites == x->cap_recon_sites) {
       const unsigned ncap = x->cap_recon_sites ? x->cap_recon_sites * 2 : 32;
@@ -9815,11 +9849,20 @@ cf_add_site(struct lgpu_xlate *x, nir_if *if_node, nir_block *target)
       x->recon_sites = p;
       x->cap_recon_sites = ncap;
    }
+   /* Labels are resolved against the sites recorded so far, so
+    * resolve them before appending this one. */
+   const unsigned label = cf_label_for_block(x, target);
+   const unsigned break_label = cf_label_for_block(x, break_target);
+   const unsigned continue_label =
+      cf_label_for_block(x, continue_target);
    struct lgpu_recon_site *site = &x->recon_sites[x->nr_recon_sites++];
    site->if_node = if_node;
    site->target = target;
-   site->label = ++x->next_label;
-   site->label_emitted = false;
+   site->break_target = break_target;
+   site->continue_target = continue_target;
+   site->label = label;
+   site->break_label = break_label;
+   site->continue_label = continue_label;
    return true;
 }
 
@@ -9848,34 +9891,9 @@ cf_next_block(struct exec_list *list, nir_cf_node *node, nir_block *cont)
    return NULL;
 }
 
-/* Does this CF list contain a break/continue escaping to the loop
- * that encloses the list? Jumps inside nested loops target those
- * loops and do not count; jumps inside nested ifs do. */
-static void
-cf_list_escapes(struct exec_list *list, bool *has_break, bool *has_continue)
-{
-   foreach_list_typed(nir_cf_node, node, node, list) {
-      if (node->type == nir_cf_node_block) {
-         nir_block *block = nir_cf_node_as_block(node);
-         nir_instr *last = nir_block_last_instr(block);
-         if (last && last->type == nir_instr_type_jump) {
-            nir_jump_instr *jump = nir_instr_as_jump(last);
-            if (jump->type == nir_jump_break)
-               *has_break = true;
-            else if (jump->type == nir_jump_continue)
-               *has_continue = true;
-         }
-      } else if (node->type == nir_cf_node_if) {
-         nir_if *f = nir_cf_node_as_if(node);
-         cf_list_escapes(&f->then_list, has_break, has_continue);
-         cf_list_escapes(&f->else_list, has_break, has_continue);
-      }
-   }
-}
-
 static bool
 cf_scan_list(struct lgpu_xlate *x, struct exec_list *list, nir_block *cont,
-             unsigned depth, nir_block *loop_header, nir_block *loop_exit)
+             unsigned depth, nir_block *loop_continue, nir_block *loop_exit)
 {
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
@@ -9885,22 +9903,30 @@ cf_scan_list(struct lgpu_xlate *x, struct exec_list *list, nir_block *cont,
             xlate_fail(x, "if without a merge block");
             return false;
          }
-         if (!cf_scan_list(x, &f->then_list, merge, depth, loop_header,
+         if (!cf_scan_list(x, &f->then_list, merge, depth, loop_continue,
                            loop_exit) ||
-             !cf_scan_list(x, &f->else_list, merge, depth, loop_header,
+             !cf_scan_list(x, &f->else_list, merge, depth, loop_continue,
                            loop_exit))
             return false;
-         nir_block *target = merge;
-         if (depth > 0) {
-            bool has_break = false, has_continue = false;
-            cf_list_escapes(&f->then_list, &has_break, &has_continue);
-            cf_list_escapes(&f->else_list, &has_break, &has_continue);
-            if (has_break)
-               target = loop_exit;
-            else if (has_continue)
-               target = loop_header;
-         }
-         if (!cf_add_site(x, f, target)) {
+         /* The frame always reconverges at the merge; arms that
+          * can escape the loop additionally name the exit/continue
+          * point as escape points (setrecon.break/.continue, pinned
+          * 2026-12-25), where escaped lanes park until the
+          * remaining lanes arrive.  Naming only the escape point
+          * (the previous form) deferred the other arm until the
+          * loop ended, so a partial escape -- arm lanes split
+          * between breaking out and falling through to the merge
+          * -- ran the merge code without the deferred arm. */
+         /* Every if inside a loop names both escape points, even
+          * when neither arm escapes: the interpreter uses them to
+          * tell a frame whose deferred lanes are still in this
+          * loop (and may yet arrive at its exit/continue point, so parked
+          * escaped lanes must wait for them) from a frame outside
+          * the loop, whose deferred arm will never reach this
+          * exit and must not hold parked lanes back. */
+         nir_block *break_target = depth > 0 ? loop_exit : NULL;
+         nir_block *continue_target = depth > 0 ? loop_continue : NULL;
+         if (!cf_add_site(x, f, merge, break_target, continue_target)) {
             xlate_fail(x, "out of memory (recon sites)");
             return false;
          }
@@ -9912,11 +9938,22 @@ cf_scan_list(struct lgpu_xlate *x, struct exec_list *list, nir_block *cont,
             xlate_fail(x, "loop without an exit block");
             return false;
          }
-         if (!cf_scan_list(x, &loop->body, header, depth + 1, header, exit))
+         /* Continue jumps land on the continue construct when the
+          * loop has one (the walker's continue target), else the
+          * header: the escape point must name that block, or
+          * continued lanes execute the construct alone and park
+          * at the header while the remaining lanes are still in
+          * the body. */
+         nir_block *cont_block =
+            nir_loop_has_continue_construct(loop)
+               ? nir_loop_first_continue_block(loop)
+               : header;
+         if (!cf_scan_list(x, &loop->body, header, depth + 1,
+                           cont_block, exit))
             return false;
          if (nir_loop_has_continue_construct(loop) &&
              !cf_scan_list(x, &loop->continue_list, header, depth + 1,
-                           header, exit))
+                           cont_block, exit))
             return false;
       }
    }
@@ -10041,10 +10078,20 @@ emit_setrecon(struct lgpu_xlate *x, struct lgpu_recon_site *site)
 {
    /* Placeholder form: the imm field carries the site's label
     * number. codegen() knows every label's address from the object
-    * symbol table and patches in the true 13-bit offset (checking
-    * the range), so no assembler expression is involved. */
+    * symbol table and patches in the true offset (checking the
+    * range), so no assembler expression is involved.  The merge
+    * setrecon comes first (it clears any escape points armed for
+    * an earlier branch), then the escape companions. */
    emit_word_asm(x, (LGPU_SETRECON_FUNCT7 << 25) |
                     ((site->label & 0x1FFF) << 12) | LGPU_OP_CUSTOM0);
+   if (site->break_label)
+      emit_word_asm(x, (LGPU_SETRECON_BREAK_FUNCT7 << 25) |
+                       ((site->break_label & 0x1FFF) << 12) |
+                       LGPU_OP_CUSTOM0);
+   if (site->continue_label)
+      emit_word_asm(x, (LGPU_SETRECON_CONTINUE_FUNCT7 << 25) |
+                       ((site->continue_label & 0x1FFF) << 12) |
+                       LGPU_OP_CUSTOM0);
 }
 
 static void
@@ -10080,9 +10127,29 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
     * the nop that follows it. */
    for (unsigned s = 0; s < x->nr_recon_sites; s++) {
       struct lgpu_recon_site *site = &x->recon_sites[s];
-      if (site->target != block || site->label_emitted)
+      /* Any slot (merge/break/continue) targeting this block names
+       * its shared label (see cf_label_for_block): emit it once,
+       * at its first occurrence in site/slot order. */
+      unsigned label = 0;
+      if (site->target == block)
+         label = site->label;
+      else if (site->break_target == block)
+         label = site->break_label;
+      else if (site->continue_target == block)
+         label = site->continue_label;
+      if (!label)
          continue;
-      site->label_emitted = true;
+      bool seen = false;
+      for (unsigned t = 0; t < s && !seen; t++) {
+         const struct lgpu_recon_site *prev = &x->recon_sites[t];
+         seen = (prev->target == block && prev->label == label) ||
+                (prev->break_target == block &&
+                 prev->break_label == label) ||
+                (prev->continue_target == block &&
+                 prev->continue_label == label);
+      }
+      if (seen)
+         continue;
       char asm_text[96];
       /* M5: the nop carries the label number as an addi-to-x0
        * immediate, making every label's encoding unique. Morton's
@@ -10094,13 +10161,13 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
        * interpreters execute as such, but its encoding differs
        * per label, so no two label blocks are fold-identical.
        * Label numbers are bounded by the 12-bit immediate. */
-      if (site->label >= 2048) {
+      if (label >= 2048) {
          xlate_fail(x, "recon label count outside M5 subset");
          return;
       }
       snprintf(asm_text, sizeof(asm_text),
                "lgpu_recon_%u:\n\taddi x0, x0, %u",
-               site->label, site->label);
+               label, label);
       LLVMTypeRef asm_ty =
          LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), NULL, 0, false);
       LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
@@ -10707,9 +10774,20 @@ codegen(struct lgpu_xlate *x)
    static bool llc_opts_done;
    if (!llc_opts_done) {
       llc_opts_done = true;
+      /* Tail duplication must not copy a block carrying a recon
+       * label (or a setrecon placeholder): the duplicated label
+       * definition is an assembler error that kills the process
+       * before the fixup can decline (reconvergence maximal Crash
+       * shape), and a duplicated setrecon breaks the placeholder
+       * count the fixup checks.  Reconvergence blocks are
+       * compiler-owned merge points; duplicating them into their
+       * predecessors is exactly what the mask-stack discipline
+       * forbids. */
       const char *llc_argv[] = { "lgpu", "--riscv-lower-fpimm-cost=16",
-                                 "--riscv-disable-using-constant-pool-for-large-ints" };
-      LLVMParseCommandLineOptions(3, llc_argv, "lgpu codegen");
+                                 "--riscv-disable-using-constant-pool-for-large-ints",
+                                 "--disable-tail-duplicate",
+                                 "--disable-early-taildup" };
+      LLVMParseCommandLineOptions(5, llc_argv, "lgpu codegen");
    }
 
    LLVMTargetRef target;
@@ -10911,11 +10989,40 @@ codegen(struct lgpu_xlate *x)
     * instead of running a warp with a wrong reconvergence point. */
    if (prog && x->nr_recon_sites > 0) {
       unsigned found = 0;
-      bool ok = nr_recon_addrs == x->nr_recon_sites;
+      /* Sites sharing an arrival block share its label, so the
+       * object carries one label per distinct target block, while
+       * every site slot (merge, plus break/continue where the arm
+       * can escape) still emits its own setrecon placeholder. */
+      unsigned nr_labels = 0, nr_placeholders = 0;
+      for (unsigned i = 0; i < x->nr_recon_sites; i++) {
+         const unsigned labels[3] = { x->recon_sites[i].label,
+                                      x->recon_sites[i].break_label,
+                                      x->recon_sites[i].continue_label };
+         for (unsigned k = 0; k < 3; k++) {
+            if (!labels[k])
+               continue;
+            nr_placeholders++;
+            bool seen = false;
+            for (unsigned j = 0; j <= i && !seen; j++) {
+               const unsigned prev[3] = { x->recon_sites[j].label,
+                                          x->recon_sites[j].break_label,
+                                          x->recon_sites[j].continue_label };
+               for (unsigned m = 0; m < 3; m++)
+                  if (prev[m] == labels[k] && (j < i || m < k))
+                     seen = true;
+            }
+            if (!seen)
+               nr_labels++;
+         }
+      }
+      bool ok = nr_recon_addrs == nr_labels;
       for (unsigned wi = 0; ok && wi < prog->n_words; wi++) {
          const uint32_t w = prog->words[wi];
+         const uint32_t f7 = (w >> 25) & 0x7F;
          if ((w & 0x7F) != LGPU_OP_CUSTOM0 ||
-             ((w >> 25) & 0x7F) != LGPU_SETRECON_FUNCT7)
+             (f7 != LGPU_SETRECON_FUNCT7 &&
+              f7 != LGPU_SETRECON_BREAK_FUNCT7 &&
+              f7 != LGPU_SETRECON_CONTINUE_FUNCT7))
             continue;
          found++;
          const unsigned label = (w >> 12) & 0x1FFF;
@@ -10931,7 +11038,7 @@ codegen(struct lgpu_xlate *x)
             break;
          }
          if (off >= -4096 && off <= 4094) {
-            prog->words[wi] = (LGPU_SETRECON_FUNCT7 << 25) |
+            prog->words[wi] = (f7 << 25) |
                               ((uint32_t)(off & 0x1FFF) << 12) |
                               LGPU_OP_CUSTOM0;
          } else {
@@ -10946,13 +11053,19 @@ codegen(struct lgpu_xlate *x)
              * emits this form, only when the standard form cannot
              * reach; the interpreter decodes both. */
             const uint32_t imm = (uint32_t)(off & 0x3FFFF);
-            prog->words[wi] = (LGPU_SETRECON_FAR_FUNCT7 << 25) |
+            const uint32_t far_f7 =
+               f7 == LGPU_SETRECON_BREAK_FUNCT7
+                  ? LGPU_SETRECON_BREAK_FAR_FUNCT7
+               : f7 == LGPU_SETRECON_CONTINUE_FUNCT7
+                  ? LGPU_SETRECON_CONTINUE_FAR_FUNCT7
+                  : LGPU_SETRECON_FAR_FUNCT7;
+            prog->words[wi] = (far_f7 << 25) |
                               ((imm & 0x1FFF) << 12) |
                               (((imm >> 13) & 0x1F) << 7) |
                               LGPU_OP_CUSTOM0;
          }
       }
-      if (!ok || found != x->nr_recon_sites) {
+      if (!ok || found != nr_placeholders) {
          if (lp_lgpu_debug_enabled())
             fprintf(stderr, "lp_lgpu: setrecon fixup failed "
                     "(sites %u, labels %u, setrecons %u)\n",

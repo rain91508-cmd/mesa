@@ -307,4 +307,16 @@
  * (large shaders: the fractal FS's sites sit up to ~74 KiB away). */
 #define LGPU_SETRECON_FAR_FUNCT7 0x04u
 
+/* setrecon.break / setrecon.continue (pinned 2026-12-25,
+ * reconvergence maximal landing): escape-point companions to
+ * setrecon.  A divergent branch inside a loop names, beside its
+ * merge reconvergence point, the loop exit (break) and continue
+ * point (continue) its lanes may escape to; lanes arriving there
+ * park until the remaining lanes reconverge.  Same offset layouts
+ * as setrecon (13-bit) and setrecon.far (18-bit split). */
+#define LGPU_SETRECON_BREAK_FUNCT7 0x09u
+#define LGPU_SETRECON_CONTINUE_FUNCT7 0x0Au
+#define LGPU_SETRECON_BREAK_FAR_FUNCT7 0x0Bu
+#define LGPU_SETRECON_CONTINUE_FAR_FUNCT7 0x0Cu
+
 #endif /* LGPU_ENC_H */
