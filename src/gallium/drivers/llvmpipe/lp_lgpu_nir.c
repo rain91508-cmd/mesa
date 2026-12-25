@@ -322,7 +322,7 @@ struct lgpu_xlate {
    bool cur_terminated;
 
    /* Reduce lowering: nesting depth inside divergent nir_if arms
-    * and loop bodies (see xlate_reduce). */
+    * and loop bodies (see xlate_group_fold). */
    unsigned divergent_depth;
    /* Loop nesting depth alone (emit_loop): the FS
     * read_first_invocation step-cost bound reads it. */
@@ -1498,16 +1498,20 @@ emit_ballot(struct lgpu_xlate *x, LLVMValueRef pred_i32)
    return LLVMBuildCall2(x->bld, asm_ty, asm_val, args, 1, "");
 }
 
-/* activemask (M5, E-M5-3): snapshot the warp's current exec mask
- * (rd = t5; the interpreter ignores rs1 for this form).  The
- * subgroup reduce lowering uses it to decide which cluster lanes
- * contribute their value and which contribute the identity,
- * mirroring gallivm's exec-mask masking of reduce inputs. */
+/* groupmask (pinned 2026-12-25): snapshot the subgroup
+ * participant mask (rd = t5; the interpreter ignores rs1 for
+ * this form) -- the innermost setrecon region's exec mask minus
+ * dead/helper and exited lanes, expanding through compiler-
+ * created (unarmed) divergence.  The subgroup lowerings below
+ * use it to decide which lanes participate, mirroring gallivm's
+ * group_op_mask_vec (coverage mask AND exec mask); the raw
+ * activemask carries neither the helper exclusion nor the
+ * deferred-lane inclusion, so no lowering reads it. */
 static LLVMValueRef
-emit_activemask(struct lgpu_xlate *x)
+emit_groupmask(struct lgpu_xlate *x)
 {
    const uint32_t word = (LGPU_MASK_FUNCT7 << 25) |
-                         (LGPU_MASK_F3_ACTIVEMASK << 12) | (30 << 7) |
+                         (LGPU_MASK_F3_GROUPMASK << 12) | (30 << 7) |
                          LGPU_OP_CUSTOM0;
    char asm_text[96];
    snprintf(asm_text, sizeof(asm_text), ".word 0x%08x\n\tmv $0, t5",
@@ -1575,7 +1579,7 @@ static LLVMValueRef
 emit_fma(struct lgpu_xlate *x, LLVMValueRef a, LLVMValueRef b,
          LLVMValueRef c)
 {
-   /* Width from the operand: llvm.fma.f32 -> fmadd.s, llvm.fma.f64
+/* Width from the operand: llvm.fma.f32 -> fmadd.s, llvm.fma.f64
     * -> fmadd.d, both single native instructions on this target. */
    LLVMTypeRef ty = LLVMTypeOf(a);
    LLVMValueRef fn = intrinsic_decl(x, "llvm.fma", &ty, 1);
@@ -1585,6 +1589,10 @@ emit_fma(struct lgpu_xlate *x, LLVMValueRef a, LLVMValueRef b,
                          args, 3, "");
 }
 
+static LLVMValueRef emit_blend_int(struct lgpu_xlate *x,
+                                   LLVMValueRef cond, LLVMValueRef a,
+                                   LLVMValueRef b);
+
 static LLVMValueRef
 emit_minmax(struct lgpu_xlate *x, bool is_min, LLVMValueRef a,
             LLVMValueRef b)
@@ -1593,9 +1601,44 @@ emit_minmax(struct lgpu_xlate *x, bool is_min, LLVMValueRef a,
     * f64), whose semantics are exactly NIR fmin/fmax and RISC-V:
     * a NaN operand yields the other operand, both NaN yields the
     * canonical NaN, and min(+0,-0) = -0 / max(+0,-0) = +0. The
-    * interpreter's fmin_s / fmax_s (and fmin_d / fmax_d) implement
-    * the same rules (verified in S5). */
+    * interpreter's fmin_s / fmax_s implement the same rules
+    * (verified in S5); the f64 form is spelled out below. */
    LLVMTypeRef ty = LLVMTypeOf(a);
+   if (ty == f64_type(x)) {
+      /* llvm.minnum.f64 lowers to a libm call on this target
+       * (the .rela.text codegen refusal), so spell the fmin.d /
+       * fmax.d semantics branchlessly on the bit patterns: the
+       * ordered compare picks the winner, an equal-zero pair
+       * picks -0 for min and +0 for max, a NaN operand yields
+       * the other operand, and both NaN yields the canonical
+       * NaN. */
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      a = fp64_unfold_const(x, a);
+      b = fp64_unfold_const(x, b);
+      LLVMValueRef ab = LLVMBuildBitCast(x->bld, a, i64, "");
+      LLVMValueRef bb = LLVMBuildBitCast(x->bld, b, i64, "");
+      LLVMValueRef pick_a = LLVMBuildFCmp(
+         x->bld, is_min ? LLVMRealOLT : LLVMRealOGT, a, b, "");
+      LLVMValueRef r = emit_blend_int(x, pick_a, ab, bb);
+      LLVMValueRef zero_eq = LLVMBuildAnd(
+         x->bld, LLVMBuildFCmp(x->bld, LLVMRealOEQ, a, b, ""),
+         LLVMBuildFCmp(
+            x->bld, LLVMRealOEQ, a,
+            LLVMBuildBitCast(x->bld, LLVMConstInt(i64, 0, false), ty,
+                             ""), ""), "");
+      LLVMValueRef zero_bits = is_min
+         ? LLVMBuildOr(x->bld, ab, bb, "")
+         : LLVMBuildAnd(x->bld, ab, bb, "");
+      r = emit_blend_int(x, zero_eq, zero_bits, r);
+      LLVMValueRef a_nan = LLVMBuildFCmp(x->bld, LLVMRealUNO, a, a, "");
+      LLVMValueRef b_nan = LLVMBuildFCmp(x->bld, LLVMRealUNO, b, b, "");
+      r = emit_blend_int(x, a_nan, bb, r);
+      r = emit_blend_int(x, b_nan, ab, r);
+      r = emit_blend_int(
+         x, LLVMBuildAnd(x->bld, a_nan, b_nan, ""),
+         LLVMConstInt(i64, 0x7ff8000000000000ull, false), r);
+      return LLVMBuildBitCast(x->bld, r, ty, "");
+   }
    LLVMValueRef fn = intrinsic_decl(x, is_min ? "llvm.minnum" : "llvm.maxnum",
                                     &ty, 1);
    LLVMTypeRef pty[2] = { ty, ty };
@@ -5254,17 +5297,25 @@ cs_load(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr)
    const unsigned bs = instr->def.bit_size;
    if (LLVMGetIntTypeWidth(LLVMTypeOf(addr)) != 32)
       addr = LLVMBuildTrunc(x->bld, addr, int_type(x, 32), "");
+   /* A bool element occupies one byte in memory and reloads as
+    * a clean i32 0/1. */
+   const unsigned elem_bytes = bs == 1 ? 1 : bs / 8;
+   const unsigned load_bs = bs == 1 ? 8 : bs;
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < instr->def.num_components; c++) {
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, addr,
-         LLVMConstInt(int_type(x, 32), c * (bs / 8), false),
+         LLVMConstInt(int_type(x, 32), c * elem_bytes, false),
          "");
-      LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, a,
-                                           LLVMPointerType(int_type(x, bs), 0),
-                                           "");
-      comps[c] = LLVMBuildLoad2(x->bld, int_type(x, bs), ptr, "");
-      LLVMSetAlignment(comps[c], bs / 8);
+      LLVMValueRef ptr = LLVMBuildIntToPtr(
+         x->bld, a, LLVMPointerType(int_type(x, load_bs), 0), "");
+      comps[c] = LLVMBuildLoad2(x->bld, int_type(x, load_bs), ptr, "");
+      LLVMSetAlignment(comps[c], elem_bytes);
+      if (bs == 1)
+         comps[c] = LLVMBuildAnd(
+            x->bld,
+            LLVMBuildZExt(x->bld, comps[c], int_type(x, 32), ""),
+            LLVMConstInt(int_type(x, 32), 1, false), "");
    }
    def_set(x, &instr->def, comps, instr->def.num_components, false);
 }
@@ -5287,15 +5338,19 @@ cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
          xlate_fail(x, "store value missing");
          return;
       }
+      /* A bool element occupies one byte in memory. */
+      const unsigned elem_bytes = bs == 1 ? 1 : bs / 8;
+      const unsigned store_bs = bs == 1 ? 8 : bs;
+      if (bs == 1 && LLVMGetIntTypeWidth(LLVMTypeOf(v)) != 8)
+         v = LLVMBuildTrunc(x->bld, v, int_type(x, 8), "");
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, addr,
-         LLVMConstInt(int_type(x, 32), c * (bs / 8), false),
+         LLVMConstInt(int_type(x, 32), c * elem_bytes, false),
          "");
-      LLVMValueRef ptr = LLVMBuildIntToPtr(x->bld, a,
-                                           LLVMPointerType(int_type(x, bs), 0),
-                                           "");
+      LLVMValueRef ptr = LLVMBuildIntToPtr(
+         x->bld, a, LLVMPointerType(int_type(x, store_bs), 0), "");
       LLVMValueRef st = LLVMBuildStore(x->bld, v, ptr);
-      LLVMSetAlignment(st, bs / 8);
+      LLVMSetAlignment(st, elem_bytes);
    }
 }
 
@@ -5434,20 +5489,28 @@ cs_load_checked(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
    const unsigned bs = instr->def.bit_size;
    if (LLVMGetIntTypeWidth(LLVMTypeOf(base)) != 32)
       base = LLVMBuildTrunc(x->bld, base, int_type(x, 32), "");
+   const unsigned elem_bytes = bs == 1 ? 1 : bs / 8;
+   const unsigned load_bs = bs == 1 ? 8 : bs;
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < instr->def.num_components; c++) {
       LLVMValueRef in_range = robust_in_range(x, off, c, bs, limit);
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, LLVMBuildAdd(x->bld, base, off, ""),
-         LLVMConstInt(int_type(x, 32), c * (bs / 8), false), "");
+         LLVMConstInt(int_type(x, 32), c * elem_bytes, false), "");
       LLVMValueRef safe = LLVMBuildSelect(x->bld, in_range, a, desc, "");
       LLVMValueRef ptr = LLVMBuildIntToPtr(
-         x->bld, safe, LLVMPointerType(int_type(x, bs), 0), "");
-      LLVMValueRef v = LLVMBuildLoad2(x->bld, int_type(x, bs), ptr, "");
-      LLVMSetAlignment(v, bs / 8);
-      comps[c] = LLVMBuildSelect(x->bld, in_range, v,
-                                 LLVMConstInt(int_type(x, bs), 0, false),
-                                 "");
+         x->bld, safe, LLVMPointerType(int_type(x, load_bs), 0), "");
+      LLVMValueRef v = LLVMBuildLoad2(x->bld, int_type(x, load_bs),
+                                      ptr, "");
+      LLVMSetAlignment(v, elem_bytes);
+      comps[c] = LLVMBuildSelect(
+         x->bld, in_range, v,
+         LLVMConstInt(int_type(x, load_bs), 0, false), "");
+      if (bs == 1)
+         comps[c] = LLVMBuildAnd(
+            x->bld,
+            LLVMBuildZExt(x->bld, comps[c], int_type(x, 32), ""),
+            LLVMConstInt(int_type(x, 32), 1, false), "");
    }
    def_set(x, &instr->def, comps, instr->def.num_components, false);
 }
@@ -5477,12 +5540,16 @@ cs_store_checked(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
          xlate_fail(x, "store value missing");
          return;
       }
+      const unsigned elem_bytes = bs == 1 ? 1 : bs / 8;
+      const unsigned store_bs = bs == 1 ? 8 : bs;
+      if (bs == 1 && LLVMGetIntTypeWidth(LLVMTypeOf(v)) != 8)
+         v = LLVMBuildTrunc(x->bld, v, int_type(x, 8), "");
       LLVMValueRef in_range = robust_in_range(x, off, c, bs, limit);
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, LLVMBuildAdd(x->bld, base, off, ""),
-         LLVMConstInt(int_type(x, 32), c * (bs / 8), false), "");
+         LLVMConstInt(int_type(x, 32), c * elem_bytes, false), "");
       LLVMValueRef ptr = LLVMBuildIntToPtr(
-         x->bld, a, LLVMPointerType(int_type(x, bs), 0), "");
+         x->bld, a, LLVMPointerType(int_type(x, store_bs), 0), "");
       LLVMBasicBlockRef then_bb = LLVMAppendBasicBlockInContext(
          x->ctx, x->func, "lgpu_robust_then");
       LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(
@@ -5490,7 +5557,7 @@ cs_store_checked(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       LLVMBuildCondBr(x->bld, in_range, then_bb, cont_bb);
       LLVMPositionBuilderAtEnd(x->bld, then_bb);
       LLVMValueRef st = LLVMBuildStore(x->bld, v, ptr);
-      LLVMSetAlignment(st, bs / 8);
+      LLVMSetAlignment(st, elem_bytes);
       LLVMBuildBr(x->bld, cont_bb);
       LLVMPositionBuilderAtEnd(x->bld, cont_bb);
    }
@@ -6769,85 +6836,127 @@ emit_atomic_guarded(struct lgpu_xlate *x, LLVMValueRef addr,
    return res;
 }
 
-/* Subgroup reduce (nir_intrinsic_reduce), mirroring gallivm's
+/* Subgroup reduce and scan (nir_intrinsic_reduce /
+ * inclusive_scan / exclusive_scan), mirroring gallivm's
  * emit_reduce (lp_bld_nir_soa.c) for the subgroup case.  Gallivm
- * masks the input by the exec mask -- inactive lanes contribute
- * the op's nir_alu_binop_identity -- and folds with
- * llvm.vector.reduce.*, which without fast flags accumulates
- * strictly in ascending lane order.  fadd's fold starts from
- * -0.0 (the intrinsic's start value) while its inactive-lane
- * identity is +0.0; fmul starts from its identity 1.0; the
- * min/max and integer folds start from the (absorbing) identity.
- * 16-bit floats fold at f32 (the width LLVM's own f16 reduction
- * legalization promotes through) and round back once at the end;
- * narrow integers fold in an i32 container at their natural
- * width (bit_size 1 is treated as 8-bit unsigned, as gallivm
- * zexts it to 8).
+ * masks the input by the group-op mask -- non-participant lanes
+ * contribute the op's nir_alu_binop_identity -- and folds in
+ * ascending lane order (llvm.vector.reduce.* without fast flags
+ * for a full-cluster reduce; the element loop for clustered
+ * reduce and both scans).  A reduce fadd fold starts from -0.0
+ * (the intrinsic's start value) while its non-participant
+ * identity is +0.0; a scan fadd seeds from the identity +0.0
+ * (the element loop's scan_store); fmul starts from its identity
+ * 1.0; the min/max and integer folds start from the (absorbing)
+ * identity.  16-bit floats fold at f32 (the width LLVM's own f16
+ * reduction legalization promotes through) and round back once
+ * at the end; narrow integers fold in an i32 container at their
+ * natural width (bit_size 1 is treated as 8-bit unsigned, as
+ * gallivm zexts it to 8).
  *
- * Which lanes participate depends on the execution context:
- *
- * - Under genuine NIR divergence (an enclosing divergent nir_if
- *   or a loop), the region's setrecon restores the true mask at
- *   the region head, so snapshot ACTIVEMASK once, pull each
- *   cluster lane's value with shfl.idx, and select the identity
- *   for inactive lanes.
- *
- * - In convergent code every cluster lane participates, and the
- *   fold must NOT consult ACTIVEMASK: the interpreter defers one
- *   side of each backend-created divergent branch (the branches
- *   the RISC-V backend makes of NIR bcsel selects) to the
- *   region's reconvergence point, so in a straight-line region
- *   the main flow's exec mask is progressively eroded by those
- *   branches while the deferred lanes' registers -- and hence
- *   the shfl snapshot -- stay coherent.  An ACTIVEMASK-based
- *   fold there would substitute identities for lanes that are
- *   in fact participants (measured: in a bcsel chain
- *   acc = (inv == j) ? reduce_j : acc, group j's mask read back
- *   as all-but-{1..j-1}).  Folding all cluster lanes
- *   unconditionally is exact there, in both the main flow and
- *   the deferred sides (which execute the same fold with their
- *   own coherent snapshots).  The cluster lies inside the
- *   8-lane subgroup. */
-/* Contribution of cluster lane i under divergence: the lane's
- * fetched value when its ACTIVEMASK bit is set, else the
- * identity. */
+ * The participant set is the groupmask (see emit_groupmask):
+ * partial-subgroup lanes, fragment helpers and lanes outside a
+ * divergent region contribute the identity, and lanes deferred
+ * by a compiler-created branch still contribute their value --
+ * the shfl snapshot reads every lane's source register, so the
+ * fold is exact in the main flow and in each deferred side.
+ * (The previous convergent fold-all / divergent ACTIVEMASK split
+ * folded partial-subgroup lanes as their zero-initialized source
+ * register, which is the identity only for add/or/xor.)  The
+ * cluster lies inside the 8-lane subgroup; a scan's cluster is
+ * the whole subgroup, and its result is the prefix fold up to
+ * the lane's own invocation index (inclusive) or before it
+ * (exclusive), captured branchlessly as the fold passes it. */
+/* Contribution of cluster lane i: the lane's fetched value when
+ * its groupmask bit is set, else the identity. */
 static LLVMValueRef
-reduce_contrib(struct lgpu_xlate *x, LLVMValueRef active_mask,
+reduce_contrib(struct lgpu_xlate *x, LLVMValueRef group_mask,
                LLVMValueRef cbase, unsigned i, LLVMValueRef fetched,
                LLVMValueRef id_val)
 {
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMValueRef bit = LLVMBuildAnd(
       x->bld,
-      LLVMBuildLShr(x->bld, active_mask,
+      LLVMBuildLShr(x->bld, group_mask,
                     LLVMBuildAdd(x->bld, cbase,
                                  LLVMConstInt(i32, i, false), ""), ""),
       LLVMConstInt(i32, 1, false), "");
    LLVMValueRef cond = LLVMBuildICmp(x->bld, LLVMIntNE, bit,
                                      LLVMConstInt(i32, 0, false), "");
-   if (LLVMGetTypeKind(LLVMTypeOf(fetched)) == LLVMFloatTypeKind) {
+   const LLVMTypeKind kind = LLVMGetTypeKind(LLVMTypeOf(fetched));
+   if (kind == LLVMFloatTypeKind) {
       LLVMValueRef fb = LLVMBuildBitCast(x->bld, fetched, i32, "");
       LLVMValueRef ib = LLVMBuildBitCast(x->bld, id_val, i32, "");
       return LLVMBuildBitCast(x->bld,
                               emit_blend_int(x, cond, fb, ib),
                               f32_type(x), "");
    }
+   if (kind == LLVMDoubleTypeKind) {
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      LLVMValueRef fb = LLVMBuildBitCast(x->bld, fetched, i64, "");
+      LLVMValueRef ib = LLVMBuildBitCast(x->bld, id_val, i64, "");
+      return LLVMBuildBitCast(x->bld,
+                              emit_blend_int(x, cond, fb, ib),
+                              f64_type(x), "");
+   }
    return emit_blend_int(x, cond, fetched, id_val);
 }
 
+/* Branchless capture of a scan prefix: result = (inv == i) ?
+ * acc : result, on the value's bit pattern for floats. */
+static LLVMValueRef
+scan_capture(struct lgpu_xlate *x, LLVMValueRef inv, unsigned i,
+             LLVMValueRef acc, LLVMValueRef result)
+{
+   LLVMValueRef cond = LLVMBuildICmp(
+      x->bld, LLVMIntEQ, inv,
+      LLVMConstInt(int_type(x, 32), i, false), "");
+   const LLVMTypeKind kind = LLVMGetTypeKind(LLVMTypeOf(acc));
+   if (kind == LLVMFloatTypeKind) {
+      LLVMTypeRef i32 = int_type(x, 32);
+      return LLVMBuildBitCast(
+         x->bld,
+         emit_blend_int(x, cond,
+                        LLVMBuildBitCast(x->bld, acc, i32, ""),
+                        LLVMBuildBitCast(x->bld, result, i32, "")),
+         f32_type(x), "");
+   }
+   if (kind == LLVMDoubleTypeKind) {
+      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+      return LLVMBuildBitCast(
+         x->bld,
+         emit_blend_int(x, cond,
+                        LLVMBuildBitCast(x->bld, acc, i64, ""),
+                        LLVMBuildBitCast(x->bld, result, i64, "")),
+         f64_type(x), "");
+   }
+   return emit_blend_int(x, cond, acc, result);
+}
+
+enum group_fold_mode {
+   FOLD_REDUCE,
+   FOLD_INCLUSIVE,
+   FOLD_EXCLUSIVE,
+};
+
 static void
-xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
+xlate_group_fold(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+                 enum group_fold_mode mode)
 {
    const nir_op rop = nir_intrinsic_reduction_op(instr);
-   unsigned cluster = nir_intrinsic_cluster_size(instr);
-   if (cluster == 0)
-      cluster = 8;
+   unsigned cluster = 8;
+   if (mode == FOLD_REDUCE) {
+      cluster = nir_intrinsic_cluster_size(instr);
+      if (cluster == 0)
+         cluster = 8;
+   }
    if (cluster > 8 || (cluster & (cluster - 1)) != 0) {
       xlate_fail(x, "reduce cluster size outside subset");
       return;
    }
    const unsigned bs = instr->def.bit_size;
    LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
    LLVMValueRef lane = LLVMBuildTrunc(
       x->bld, emit_csrr(x, LGPU_CSR_LANEID), i32, "");
    LLVMValueRef cbase = LLVMBuildAdd(
@@ -6857,8 +6966,9 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          x->bld,
          LLVMBuildAnd(x->bld, lane, LLVMConstInt(i32, 7, false), ""),
          LLVMConstInt(i32, ~(cluster - 1), false), ""), "");
-   const bool convergent = x->divergent_depth == 0;
-   LLVMValueRef active_mask = convergent ? NULL : emit_activemask(x);
+   LLVMValueRef inv = LLVMBuildAnd(
+      x->bld, lane, LLVMConstInt(i32, cluster - 1, false), "");
+   LLVMValueRef group_mask = emit_groupmask(x);
    LLVMValueRef src_bits = def_comp_bits(x, instr->src[0].ssa, 0);
    if (!src_bits) {
       xlate_fail(x, "reduce operand missing");
@@ -6867,41 +6977,77 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 
    if (rop == nir_op_fadd || rop == nir_op_fmul ||
        rop == nir_op_fmin || rop == nir_op_fmax) {
-      if (bs != 16 && bs != 32) {
+      if (bs != 16 && bs != 32 && bs != 64) {
          xlate_fail(x, "reduce float width outside subset");
          return;
       }
-      /* Identity (inactive lanes) and fold start, as f32 bits:
-       * fadd identity +0.0 but start -0.0; fmul 1.0 both;
-       * fmin +inf, fmax -inf (no start: identity seeds). */
-      uint32_t id_bits, start_bits;
-      bool has_start = true;
+      /* Identity (non-participants) and fold seed, as bits at the
+       * fold width: fadd identity +0.0, reduce seed -0.0, scan
+       * seed +0.0; fmul 1.0 both; fmin +inf, fmax -inf. */
+      const bool wide = bs == 64;
+      uint64_t id_bits, seed_bits;
       switch (rop) {
-      case nir_op_fadd: id_bits = 0x00000000u; start_bits = 0x80000000u; break;
-      case nir_op_fmul: id_bits = 0x3f800000u; start_bits = 0x3f800000u; break;
-      case nir_op_fmin: id_bits = 0x7f800000u; has_start = false; break;
-      case nir_op_fmax: id_bits = 0xff800000u; has_start = false; break;
+      case nir_op_fadd:
+         id_bits = 0;
+         seed_bits = mode == FOLD_REDUCE
+                        ? (wide ? 0x8000000000000000ull : 0x80000000ull)
+                        : 0;
+         break;
+      case nir_op_fmul:
+         id_bits = seed_bits = wide ? 0x3ff0000000000000ull
+                                    : 0x3f800000ull;
+         break;
+      case nir_op_fmin:
+         id_bits = seed_bits = wide ? 0x7ff0000000000000ull
+                                    : 0x7f800000ull;
+         break;
+      case nir_op_fmax:
+         id_bits = seed_bits = wide ? 0xfff0000000000000ull
+                                    : 0xff800000ull;
+         break;
       default: UNREACHABLE("float reduce op");
       }
+      LLVMTypeRef fty = wide ? f64_type(x) : f32_type(x);
+      LLVMTypeRef ity = wide ? i64 : i32;
       LLVMValueRef id_val = LLVMBuildBitCast(
-         x->bld, LLVMConstInt(i32, id_bits, false), f32_type(x), "");
-      LLVMValueRef acc = has_start
-         ? LLVMBuildBitCast(x->bld, LLVMConstInt(i32, start_bits, false),
-                            f32_type(x), "")
-         : id_val;
-      LLVMValueRef src32 = LLVMBuildTrunc(x->bld, src_bits, i32, "");
+         x->bld, LLVMConstInt(ity, id_bits, false), fty, "");
+      LLVMValueRef acc = LLVMBuildBitCast(
+         x->bld, LLVMConstInt(ity, seed_bits, false), fty, "");
+      LLVMValueRef result = id_val;
+      LLVMValueRef src_lo = LLVMBuildTrunc(x->bld, src_bits, i32, "");
+      LLVMValueRef src_hi = wide
+         ? LLVMBuildTrunc(
+              x->bld,
+              LLVMBuildLShr(x->bld, src_bits,
+                            LLVMConstInt(i64, 32, false), ""),
+              i32, "")
+         : NULL;
       for (unsigned i = 0; i < cluster; i++) {
+         if (mode == FOLD_EXCLUSIVE)
+            result = scan_capture(x, inv, i, acc, result);
          LLVMValueRef al = LLVMBuildAdd(
             x->bld, cbase, LLVMConstInt(i32, i, false), "");
-         LLVMValueRef fetched_bits = emit_shfl_idx(x, src32, al);
-         LLVMValueRef fetched = bs == 16
-            ? def16_as_f32(x, LLVMBuildTrunc(x->bld, fetched_bits,
-                                             int_type(x, 16), ""))
-            : LLVMBuildBitCast(x->bld, fetched_bits, f32_type(x), "");
-         LLVMValueRef contrib = convergent
-            ? fetched
-            : reduce_contrib(x, active_mask, cbase, i, fetched,
-                             id_val);
+         LLVMValueRef fetched_bits = emit_shfl_idx(x, src_lo, al);
+         LLVMValueRef fetched;
+         if (wide) {
+            LLVMValueRef fhi = emit_shfl_idx(x, src_hi, al);
+            fetched = LLVMBuildBitCast(
+               x->bld,
+               LLVMBuildOr(
+                  x->bld, LLVMBuildZExt(x->bld, fetched_bits, i64, ""),
+                  LLVMBuildShl(x->bld,
+                               LLVMBuildZExt(x->bld, fhi, i64, ""),
+                               LLVMConstInt(i64, 32, false), ""), ""),
+               fty, "");
+         } else if (bs == 16) {
+            fetched = def16_as_f32(
+               x, LLVMBuildTrunc(x->bld, fetched_bits,
+                                 int_type(x, 16), ""));
+         } else {
+            fetched = LLVMBuildBitCast(x->bld, fetched_bits, fty, "");
+         }
+         LLVMValueRef contrib = reduce_contrib(
+            x, group_mask, cbase, i, fetched, id_val);
          switch (rop) {
          case nir_op_fadd:
             acc = LLVMBuildFAdd(x->bld, acc, contrib, "");
@@ -6917,18 +7063,22 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             break;
          default: UNREACHABLE("float reduce op");
          }
+         if (mode == FOLD_INCLUSIVE)
+            result = scan_capture(x, inv, i, acc, result);
       }
+      if (mode == FOLD_REDUCE)
+         result = acc;
       LLVMValueRef r;
       bool rf;
       if (bs == 16) {
          r = LLVMBuildBitCast(
             x->bld,
-            LLVMBuildFPTrunc(x->bld, acc, LLVMHalfTypeInContext(x->ctx),
-                             ""),
+            LLVMBuildFPTrunc(x->bld, result,
+                             LLVMHalfTypeInContext(x->ctx), ""),
             int_type(x, 16), "");
          rf = false;
       } else {
-         r = acc;
+         r = result;
          rf = true;
       }
       def_set(x, &instr->def, &r, 1, rf);
@@ -6945,7 +7095,6 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    if (bs == 64) {
-      LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
       uint64_t id_bits;
       switch (rop) {
       case nir_op_iadd: case nir_op_ior: case nir_op_ixor:
@@ -6964,7 +7113,10 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
                        ""),
          i32, "");
       LLVMValueRef acc = id_val;
+      LLVMValueRef result = id_val;
       for (unsigned i = 0; i < cluster; i++) {
+         if (mode == FOLD_EXCLUSIVE)
+            result = scan_capture(x, inv, i, acc, result);
          LLVMValueRef al = LLVMBuildAdd(
             x->bld, cbase, LLVMConstInt(i32, i, false), "");
          LLVMValueRef flo = emit_shfl_idx(x, lo, al);
@@ -6973,10 +7125,8 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             x->bld, LLVMBuildZExt(x->bld, flo, i64, ""),
             LLVMBuildShl(x->bld, LLVMBuildZExt(x->bld, fhi, i64, ""),
                          LLVMConstInt(i64, 32, false), ""), "");
-         LLVMValueRef contrib = convergent
-            ? fetched
-            : reduce_contrib(x, active_mask, cbase, i, fetched,
-                             id_val);
+         LLVMValueRef contrib = reduce_contrib(
+            x, group_mask, cbase, i, fetched, id_val);
          switch (rop) {
          case nir_op_iadd:
             acc = LLVMBuildAdd(x->bld, acc, contrib, "");
@@ -7015,8 +7165,12 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             break;
          default: UNREACHABLE("int reduce op");
          }
+         if (mode == FOLD_INCLUSIVE)
+            result = scan_capture(x, inv, i, acc, result);
       }
-      def_set(x, &instr->def, &acc, 1, false);
+      if (mode == FOLD_REDUCE)
+         result = acc;
+      def_set(x, &instr->def, &result, 1, false);
       return;
    }
 
@@ -7048,7 +7202,10 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    LLVMValueRef id_val = LLVMConstInt(i32, id_bits, false);
    LLVMValueRef src32 = LLVMBuildTrunc(x->bld, src_bits, i32, "");
    LLVMValueRef acc = id_val;
+   LLVMValueRef result = id_val;
    for (unsigned i = 0; i < cluster; i++) {
+      if (mode == FOLD_EXCLUSIVE)
+         result = scan_capture(x, inv, i, acc, result);
       LLVMValueRef al = LLVMBuildAdd(
          x->bld, cbase, LLVMConstInt(i32, i, false), "");
       LLVMValueRef fetched = emit_shfl_idx(x, src32, al);
@@ -7057,10 +7214,14 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          LLVMValueRef sh = LLVMConstInt(i32, 32 - eff_bs, false);
          fetched = LLVMBuildAShr(
             x->bld, LLVMBuildShl(x->bld, fetched, sh, ""), sh, "");
+      } else if (eff_bs < 32) {
+         /* Confine the fetched pattern to the operand width: the
+          * source register may carry wider producer bits. */
+         fetched = LLVMBuildAnd(x->bld, fetched,
+                                LLVMConstInt(i32, mask, false), "");
       }
-      LLVMValueRef contrib = convergent
-         ? fetched
-         : reduce_contrib(x, active_mask, cbase, i, fetched, id_val);
+      LLVMValueRef contrib = reduce_contrib(
+         x, group_mask, cbase, i, fetched, id_val);
       switch (rop) {
       case nir_op_iadd:
          acc = LLVMBuildAdd(x->bld, acc, contrib, "");
@@ -7103,13 +7264,194 @@ xlate_reduce(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          break;
       default: UNREACHABLE("int reduce op");
       }
+      if (mode == FOLD_INCLUSIVE)
+         result = scan_capture(x, inv, i, acc, result);
    }
-   LLVMValueRef r = acc;
+   LLVMValueRef r = mode == FOLD_REDUCE ? acc : result;
    if (bs == 8 || bs == 16)
-      r = LLVMBuildTrunc(x->bld, acc, int_type(x, bs), "");
+      r = LLVMBuildTrunc(x->bld, r, int_type(x, bs), "");
+   else if (bs == 1)
+      /* The iand identity in the 8-bit fold domain is 0xff; a
+       * bool def is a clean i32 0/1 (an exclusive scan's first
+       * lane captures the identity itself). */
+      r = LLVMBuildAnd(x->bld, r, LLVMConstInt(i32, 1, false), "");
    else if (eff_bs < 32)
-      r = LLVMBuildAnd(x->bld, acc, LLVMConstInt(i32, mask, false), "");
+      r = LLVMBuildAnd(x->bld, r, LLVMConstInt(i32, mask, false), "");
    def_set(x, &instr->def, &r, 1, false);
+}
+
+/* First participant lane of the lane's subgroup, from the
+ * groupmask: the lowest set bit of the subgroup-relative mask,
+ * via ctpop((m & -m) - 1) (llvm.cttz would pull a .rodata table
+ * this target rejects).  An all-non-participant subgroup yields
+ * the subgroup base lane.  Also returns the relative mask. */
+static LLVMValueRef
+first_participant_lane(struct lgpu_xlate *x, LLVMValueRef group_mask,
+                       LLVMValueRef lane, LLVMValueRef *rel_out)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef base = LLVMBuildAnd(
+      x->bld, lane, LLVMConstInt(i32, ~7u, false), "");
+   LLVMValueRef rel = LLVMBuildAnd(
+      x->bld, LLVMBuildLShr(x->bld, group_mask, base, ""),
+      LLVMConstInt(i32, 0xFF, false), "");
+   if (rel_out)
+      *rel_out = rel;
+   LLVMTypeRef ty[1] = { i32 };
+   LLVMValueRef decl = intrinsic_decl(x, "llvm.ctpop", ty, 1);
+   if (!decl) {
+      xlate_fail(x, "ctpop unavailable");
+      return base;
+   }
+   LLVMValueRef lowbit = LLVMBuildAnd(
+      x->bld, rel, LLVMBuildNeg(x->bld, rel, ""), "");
+   LLVMValueRef below = LLVMBuildSub(
+      x->bld, lowbit, LLVMConstInt(i32, 1, false), "");
+   LLVMValueRef args[1] = { below };
+   LLVMValueRef tz = LLVMBuildCall2(
+      x->bld, LLVMFunctionType(i32, ty, 1, false), decl, args, 1, "");
+   LLVMValueRef is_zero = LLVMBuildICmp(
+      x->bld, LLVMIntEQ, rel, LLVMConstInt(i32, 0, false), "");
+   tz = emit_blend_int(x, is_zero, LLVMConstInt(i32, 0, false), tz);
+   return LLVMBuildAdd(x->bld, base, tz, "");
+}
+
+/* Subgroup vote (vote_all / vote_any / vote_ieq / vote_feq),
+ * mirroring gallivm's emit_vote: fold over the groupmask
+ * participants in ascending lane order; non-participants
+ * contribute the identity (all/allequal: true, any: false), so
+ * an empty participant set answers all/allequal true, any
+ * false.  Allequal compares each participant against the first
+ * participant's value (gallivm compares against the last; the
+ * outcomes agree, NaN included: any NaN makes a UEQ comparison
+ * false on either reference). */
+static void
+xlate_vote(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
+{
+   if (instr->def.num_components != 1) {
+      xlate_fail(x, "vote components outside subset");
+      return;
+   }
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+   LLVMValueRef lane = LLVMBuildTrunc(
+      x->bld, emit_csrr(x, LGPU_CSR_LANEID), i32, "");
+   LLVMValueRef base = LLVMBuildAnd(
+      x->bld, lane, LLVMConstInt(i32, ~7u, false), "");
+   LLVMValueRef group_mask = emit_groupmask(x);
+   const bool is_eq = instr->intrinsic == nir_intrinsic_vote_ieq ||
+                      instr->intrinsic == nir_intrinsic_vote_feq;
+   LLVMValueRef acc = LLVMConstInt(
+      i32, instr->intrinsic == nir_intrinsic_vote_any ? 0 : 1, false);
+   if (!is_eq) {
+      LLVMValueRef pred = def_comp_as(x, instr->src[0].ssa, 0, false);
+      if (!pred) {
+         xlate_fail(x, "vote operand missing");
+         return;
+      }
+      if (LLVMGetIntTypeWidth(LLVMTypeOf(pred)) < 32)
+         pred = LLVMBuildZExt(x->bld, pred, i32, "");
+      pred = LLVMBuildAnd(x->bld, pred, LLVMConstInt(i32, 1, false),
+                          "");
+      LLVMValueRef id_val = acc;
+      for (unsigned i = 0; i < 8; i++) {
+         LLVMValueRef al = LLVMBuildAdd(
+            x->bld, base, LLVMConstInt(i32, i, false), "");
+         LLVMValueRef fetched = emit_shfl_idx(x, pred, al);
+         LLVMValueRef contrib = reduce_contrib(
+            x, group_mask, base, i, fetched, id_val);
+         acc = instr->intrinsic == nir_intrinsic_vote_any
+                  ? LLVMBuildOr(x->bld, acc, contrib, "")
+                  : LLVMBuildAnd(x->bld, acc, contrib, "");
+      }
+      def_set(x, &instr->def, &acc, 1, false);
+      return;
+   }
+   const unsigned bs = nir_src_bit_size(instr->src[0]);
+   LLVMValueRef src_bits = def_comp_bits(x, instr->src[0].ssa, 0);
+   if (!src_bits) {
+      xlate_fail(x, "vote operand missing");
+      return;
+   }
+   LLVMValueRef first = first_participant_lane(x, group_mask, lane,
+                                               NULL);
+   if (x->fail)
+      return;
+   LLVMValueRef src_lo = LLVMBuildTrunc(x->bld, src_bits, i32, "");
+   LLVMValueRef src_hi = bs == 64
+      ? LLVMBuildTrunc(
+           x->bld,
+           LLVMBuildLShr(x->bld, src_bits,
+                         LLVMConstInt(i64, 32, false), ""),
+           i32, "")
+      : NULL;
+   /* The reference value, fetched once from the first
+    * participant lane (two halves at 64 bits). */
+   LLVMValueRef ref_lo = emit_shfl_idx(x, src_lo, first);
+   LLVMValueRef ref_hi = bs == 64 ? emit_shfl_idx(x, src_hi, first)
+                                  : NULL;
+   const uint32_t mask32 = bs >= 32 ? 0xffffffffu
+                                    : ((1u << bs) - 1);
+   if (bs < 32)
+      ref_lo = LLVMBuildAnd(x->bld, ref_lo,
+                            LLVMConstInt(i32, mask32, false), "");
+   for (unsigned i = 0; i < 8; i++) {
+      LLVMValueRef al = LLVMBuildAdd(
+         x->bld, base, LLVMConstInt(i32, i, false), "");
+      LLVMValueRef flo = emit_shfl_idx(x, src_lo, al);
+      if (bs < 32)
+         flo = LLVMBuildAnd(x->bld, flo,
+                            LLVMConstInt(i32, mask32, false), "");
+      LLVMValueRef eq;
+      if (instr->intrinsic == nir_intrinsic_vote_feq) {
+         if (bs == 64) {
+            LLVMValueRef fhi = emit_shfl_idx(x, src_hi, al);
+            LLVMValueRef fv = LLVMBuildBitCast(
+               x->bld,
+               LLVMBuildOr(
+                  x->bld, LLVMBuildZExt(x->bld, flo, i64, ""),
+                  LLVMBuildShl(x->bld,
+                               LLVMBuildZExt(x->bld, fhi, i64, ""),
+                               LLVMConstInt(i64, 32, false), ""), ""),
+               f64_type(x), "");
+            LLVMValueRef rv = LLVMBuildBitCast(
+               x->bld,
+               LLVMBuildOr(
+                  x->bld, LLVMBuildZExt(x->bld, ref_lo, i64, ""),
+                  LLVMBuildShl(x->bld,
+                               LLVMBuildZExt(x->bld, ref_hi, i64, ""),
+                               LLVMConstInt(i64, 32, false), ""), ""),
+               f64_type(x), "");
+            eq = LLVMBuildFCmp(x->bld, LLVMRealUEQ, rv, fv, "");
+         } else if (bs == 16) {
+            LLVMValueRef fv = def16_as_f32(
+               x, LLVMBuildTrunc(x->bld, flo, int_type(x, 16), ""));
+            LLVMValueRef rv = def16_as_f32(
+               x, LLVMBuildTrunc(x->bld, ref_lo, int_type(x, 16),
+                                 ""));
+            eq = LLVMBuildFCmp(x->bld, LLVMRealUEQ, rv, fv, "");
+         } else {
+            eq = LLVMBuildFCmp(
+               x->bld, LLVMRealUEQ,
+               LLVMBuildBitCast(x->bld, ref_lo, f32_type(x), ""),
+               LLVMBuildBitCast(x->bld, flo, f32_type(x), ""), "");
+         }
+      } else if (bs == 64) {
+         LLVMValueRef fhi = emit_shfl_idx(x, src_hi, al);
+         eq = LLVMBuildAnd(
+            x->bld,
+            LLVMBuildICmp(x->bld, LLVMIntEQ, flo, ref_lo, ""),
+            LLVMBuildICmp(x->bld, LLVMIntEQ, fhi, ref_hi, ""), "");
+      } else {
+         eq = LLVMBuildICmp(x->bld, LLVMIntEQ, flo, ref_lo, "");
+      }
+      LLVMValueRef eq32 = LLVMBuildZExt(x->bld, eq, i32, "");
+      LLVMValueRef contrib = reduce_contrib(
+         x, group_mask, base, i, eq32,
+         LLVMConstInt(i32, 1, false));
+      acc = LLVMBuildAnd(x->bld, acc, contrib, "");
+   }
+   def_set(x, &instr->def, &acc, 1, false);
 }
 
 
@@ -7537,10 +7879,19 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             x->bld, LLVMInt64TypeInContext(x->ctx), r->base, &slot, 1, "");
          LLVMValueRef bits = LLVMBuildLoad2(
             x->bld, LLVMInt64TypeInContext(x->ctx), gep, "");
+         /* A bool register reloads as a clean i32 0/1, matching
+          * every other bool producer (an i1 def makes same-block
+          * consumers build mixed-width IR). */
          comps[c] = r->bit_size == 64
                        ? bits
-                       : LLVMBuildTrunc(x->bld, bits,
-                                        int_type(x, r->bit_size), "");
+                       : LLVMBuildTrunc(
+                            x->bld, bits,
+                            int_type(x, r->bit_size == 1
+                                           ? 32 : r->bit_size), "");
+         if (r->bit_size == 1)
+            comps[c] = LLVMBuildAnd(
+               x->bld, comps[c],
+               LLVMConstInt(int_type(x, 32), 1, false), "");
       }
       def_set(x, &instr->def, comps, instr->def.num_components, false);
       break;
@@ -7730,14 +8081,44 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
+   case nir_intrinsic_load_num_subgroups: {
+      /* Native CS sets num_subgroups to the workgroup's subgroup
+       * loop count, ceil(invocations / subgroup size)
+       * (lp_state_cs.c); derive it from the workgroup-size CSRs
+       * at the ISA subgroup size 8.  Other stages have no such
+       * count in this model: decline by name. */
+      if (x->stage != MESA_SHADER_COMPUTE) {
+         xlate_fail(x, "load_num_subgroups in non-CS stage");
+         break;
+      }
+      LLVMTypeRef i32 = int_type(x, 32);
+      LLVMValueRef n = LLVMBuildMul(
+         x->bld,
+         LLVMBuildMul(x->bld, emit_csrr(x, LGPU_CSR_WGSIZE_X),
+                      emit_csrr(x, LGPU_CSR_WGSIZE_Y), ""),
+         emit_csrr(x, LGPU_CSR_WGSIZE_Z), "");
+      LLVMValueRef v = LLVMBuildLShr(
+         x->bld,
+         LLVMBuildAdd(x->bld, n, LLVMConstInt(i32, 7, false), ""),
+         LLVMConstInt(i32, 3, false), "");
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
    case nir_intrinsic_elect: {
+      /* Gallivm elects the first group-mask lane; a helper or
+       * non-participant subgroup lane 0 must not elect (and a
+       * divergent region's first participant must). */
       LLVMValueRef lane = emit_csrr(x, LGPU_CSR_LANEID);
-      LLVMValueRef first = LLVMBuildICmp(
-         x->bld, LLVMIntEQ,
-         LLVMBuildAnd(x->bld,
-                      LLVMBuildTrunc(x->bld, lane, int_type(x, 32), ""),
-                      LLVMConstInt(int_type(x, 32), 7, false), ""),
-         LLVMConstInt(int_type(x, 32), 0, false), "");
+      LLVMValueRef rel;
+      LLVMValueRef first_lane = first_participant_lane(
+         x, emit_groupmask(x), lane, &rel);
+      if (x->fail) break;
+      LLVMValueRef first = LLVMBuildAnd(
+         x->bld,
+         LLVMBuildICmp(x->bld, LLVMIntEQ, lane, first_lane, ""),
+         LLVMBuildICmp(x->bld, LLVMIntNE, rel,
+                       LLVMConstInt(int_type(x, 32), 0, false), ""),
+         "");
       LLVMValueRef v = LLVMBuildZExt(x->bld, first, int_type(x, 32), "");
       def_set(x, &instr->def, &v, 1, false);
       break;
@@ -7745,6 +8126,8 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_ballot: {
       LLVMValueRef pred = def_comp_as(x, instr->src[0].ssa, 0, false);
       if (!pred) { xlate_fail(x, "ballot predicate missing"); break; }
+      if (LLVMGetIntTypeWidth(LLVMTypeOf(pred)) < 32)
+         pred = LLVMBuildZExt(x->bld, pred, int_type(x, 32), "");
       LLVMValueRef mask = emit_ballot(x, pred);
       /* Warp-absolute bits -> subgroup-relative: shift down by
        * the subgroup base lane and keep 8 bits. */
@@ -7916,50 +8299,19 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             abs_lane = lane;
             break;
          }
-         /* Ballot the non-helper lanes, take the lowest set bit
-          * of the subgroup-relative mask, shuffle from there.
-          * Helper lanes are excluded from the predicate exactly
-          * as gallivm's first_active_invocation excludes them
-          * (mask_vec, not the helper-inclusive mask): a helper's
-          * index value must not become the value every real lane
-          * compares against in the non-uniform-access loop.  The
-          * trailing-zero count rides ctpop((m & -m) - 1), the
-          * find_lsb construction (llvm.cttz would pull a .rodata
-          * table this target rejects); an all-helper subgroup
-          * yields lane 0 of the subgroup, gallivm's
-          * any_active=false outcome. */
-         LLVMTypeRef i32 = int_type(x, 32);
-         LLVMValueRef helper = emit_csrr(x, LGPU_CSR_HELPER);
-         LLVMValueRef pred = LLVMBuildICmp(
-            x->bld, LLVMIntEQ, helper,
-            LLVMConstInt(i32, 0, false), "");
-         pred = LLVMBuildZExt(x->bld, pred, i32, "");
-         LLVMValueRef mask = emit_ballot(x, pred);
-         LLVMValueRef base = LLVMBuildAnd(
-            x->bld, lane, LLVMConstInt(i32, ~7u, false), "");
-         LLVMValueRef rel = LLVMBuildAnd(
-            x->bld, LLVMBuildLShr(x->bld, mask, base, ""),
-            LLVMConstInt(i32, 0xFF, false), "");
-         LLVMTypeRef ty[1] = { i32 };
-         LLVMValueRef decl = intrinsic_decl(x, "llvm.ctpop", ty, 1);
-         if (!decl) {
-            xlate_fail(x, "ctpop unavailable");
-            abs_lane = base;
-            break;
-         }
-         LLVMValueRef lowbit = LLVMBuildAnd(
-            x->bld, rel, LLVMBuildNeg(x->bld, rel, ""), "");
-         LLVMValueRef below = LLVMBuildSub(
-            x->bld, lowbit, LLVMConstInt(i32, 1, false), "");
-         LLVMValueRef args[1] = { below };
-         LLVMValueRef tz = LLVMBuildCall2(
-            x->bld, LLVMFunctionType(i32, ty, 1, false), decl,
-            args, 1, "");
-         LLVMValueRef is_zero = LLVMBuildICmp(
-            x->bld, LLVMIntEQ, rel, LLVMConstInt(i32, 0, false), "");
-         tz = LLVMBuildSelect(x->bld, is_zero,
-                              LLVMConstInt(i32, 0, false), tz, "");
-         abs_lane = LLVMBuildAdd(x->bld, base, tz, "");
+         /* The first participant lane of the subgroup, from the
+          * groupmask: helper lanes, partial-subgroup lanes and
+          * lanes outside the divergent region are not
+          * participants, exactly as gallivm's
+          * first_active_invocation excludes them (mask_vec, not
+          * the helper-inclusive mask): a helper's index value
+          * must not become the value every real lane compares
+          * against in the non-uniform-access loop.  An
+          * all-non-participant subgroup yields the subgroup
+          * base lane, gallivm's any_active=false outcome. */
+         abs_lane = first_participant_lane(x, emit_groupmask(x),
+                                           lane, NULL);
+         if (x->fail) break;
          break;
       }
       case nir_intrinsic_shuffle:
@@ -8025,14 +8377,35 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          if (LLVMGetIntTypeWidth(LLVMTypeOf(val)) < 32)
             v32 = LLVMBuildZExt(x->bld, val, int_type(x, 32), "");
          r = emit_shfl_idx(x, v32, abs_lane);
-         r = LLVMBuildTrunc(x->bld, r, int_type(x, instr->def.bit_size),
-                            "");
+         if (instr->def.bit_size == 1) {
+            /* Bool defs are i32 0/1 lanes (the bcsel invariant);
+             * an i1 def here makes same-block consumers build
+             * mixed-width IR the backend rejects fatally. */
+            r = LLVMBuildAnd(x->bld, r,
+                             LLVMConstInt(int_type(x, 32), 1, false),
+                             "");
+         } else {
+            r = LLVMBuildTrunc(x->bld, r,
+                               int_type(x, instr->def.bit_size), "");
+         }
       }
       def_set(x, &instr->def, &r, 1, is_float);
       break;
    }
    case nir_intrinsic_reduce:
-      xlate_reduce(x, instr);
+      xlate_group_fold(x, instr, FOLD_REDUCE);
+      break;
+   case nir_intrinsic_inclusive_scan:
+      xlate_group_fold(x, instr, FOLD_INCLUSIVE);
+      break;
+   case nir_intrinsic_exclusive_scan:
+      xlate_group_fold(x, instr, FOLD_EXCLUSIVE);
+      break;
+   case nir_intrinsic_vote_all:
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_ieq:
+   case nir_intrinsic_vote_feq:
+      xlate_vote(x, instr);
       break;
    case nir_intrinsic_rq_initialize: {
       if (x->stage != MESA_SHADER_FRAGMENT)
@@ -9897,8 +10270,13 @@ emit_instr(struct lgpu_xlate *x, nir_instr *instr)
       }
       LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
       for (unsigned i = 0; i < lc->def.num_components; i++)
-         comps[i] = LLVMConstInt(int_type(x, lc->def.bit_size),
-                                 lc->value[i].u64, false);
+         /* Bool constants are i32 0/1 lanes like every other
+          * bool producer. */
+         comps[i] = LLVMConstInt(
+            int_type(x, lc->def.bit_size == 1 ? 32
+                                              : lc->def.bit_size),
+            lc->def.bit_size == 1 ? (lc->value[i].u64 != 0)
+                                  : lc->value[i].u64, false);
       def_set(x, &lc->def, comps, lc->def.num_components, false);
       break;
    }
@@ -10035,7 +10413,7 @@ emit_loop(struct lgpu_xlate *x, struct exec_list *list, nir_cf_node *node,
       inner.continue_target = nir_loop_first_continue_block(loop);
    /* Loop bodies count as divergent context for reduce lowering:
     * the participant set of a reduce there is the dynamic mask,
-    * not the full cluster (see xlate_reduce). */
+    * not the full cluster (see xlate_group_fold). */
    x->divergent_depth++;
    x->loop_depth++;
    if (!emit_cf_list(x, &loop->body, header, &inner))
@@ -10955,6 +11333,7 @@ out:
       prog->fs_deferred_z_write =
          nir->info.fs.uses_discard ||
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
+      prog->fs_require_full_quads = nir->info.fs.require_full_quads;
    }
    LLVMDisposeBuilder(x->bld);
    LLVMDisposeModule(x->mod);

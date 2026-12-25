@@ -3319,6 +3319,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
        * iteration mask. */
       w.initial_mask = 0xFFFF;
       w.initial_dead = (~iter_mask) & 0xFFFF;
+      w.group_include_dead = prog->fs_require_full_quads;
       w.trace_op = lp_lgpu_fs_trace_op;
       w.trace_opaque = NULL;
       if (prog->uses_textures) {

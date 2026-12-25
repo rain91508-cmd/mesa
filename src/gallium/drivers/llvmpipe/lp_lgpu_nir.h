@@ -231,6 +231,11 @@ struct lp_lgpu_program {
    bool fs_post_depth_coverage;  /**< layout(post_depth_coverage): SampleMaskIn is post-ZS */
    bool fs_late_z_forced;        /**< depth/stencil outputs, fb-fetch output, or writes memory */
    bool fs_deferred_z_write;     /**< uses discard or writes the sample mask */
+   /* FS: layout(full_quads) (nir info.fs.require_full_quads):
+    * subgroup participants include helper lanes (gallivm's
+    * group_op_mask_vec returns the helper-inclusive mask), so
+    * the FS shim launches the warp in group-include-dead mode. */
+   bool fs_require_full_quads;
    /* Set by a shim the first time it refuses to publish this
     * program for a launch (kind=publish accounting emitted once). */
    bool publish_declined_reported;

@@ -186,6 +186,11 @@ struct lp_lgpu_mask_frame {
    uint32_t deferred_pc;    /**< first PC of the deferred side */
    uint32_t recon_pc;       /**< reconvergence PC (RECON_NONE = warp end) */
    bool deferred_done;
+   bool armed;              /**< branch was named by a setrecon (a
+                             * genuine region split); unarmed frames
+                             * are compiler-created branches, whose
+                             * deferred lanes stay groupmask
+                             * participants (spec section 5.1) */
 };
 
 struct lp_lgpu_warp_state {
@@ -226,6 +231,11 @@ struct lp_lgpu_warp_state {
    uint32_t initial_dead;          /**< lanes born dead (helpers): they
                                     * execute data flow but have no side
                                     * effects; seeded into dead at start */
+   bool group_include_dead;        /**< full-quads launch mode: dead
+                                    * (helper) lanes are subgroup
+                                    * participants (groupmask/ballot/
+                                    * vote), as gallivm's
+                                    * group_op_mask_vec requires */
 
    /* Tex channel (S3): callback + resident descriptor tables the
     * callback validates handles against. */

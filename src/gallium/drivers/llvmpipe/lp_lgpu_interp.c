@@ -927,6 +927,18 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (active & (1u << l))
                w->x[l][rd] = pc + 4;
          next_pc = (uint32_t)(pc + off);
+         /* Helper-only loop continuation ends the loop: native
+          * gallivm's loop-end condition is (exec mask AND
+          * coverage mask) != 0 (lp_exec_endloop), so helper
+          * lanes alone never keep a loop alive -- a peeling
+          * loop whose covered lanes all broke would otherwise
+          * spin on helpers whose exit condition names a
+          * participant value no helper holds.  Emptying the
+          * active mask hands control to the arrival cascade,
+          * which resumes the deferred side or restores the
+          * enclosing region at its reconvergence point. */
+         if (next_pc < pc && dead && !(active & ~dead))
+            active = 0;
          break;
       }
       case 0x67: { /* JALR */
@@ -1007,12 +1019,17 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             stack[sp].deferred_pc = pc + 4;
             stack[sp].recon_pc = recon;
             stack[sp].deferred_done = false;
+            stack[sp].armed = armed_recon != RECON_NONE;
             sp++;
             pending_recon = RECON_NONE;
             active = taken;
             next_pc = (uint32_t)(pc + off);
+            if (next_pc < pc && dead && !(active & ~dead))
+               active = 0; /* helper-only loop side: see JAL */
          } else if (taken) {
             next_pc = (uint32_t)(pc + off);
+            if (next_pc < pc && dead && !(active & ~dead))
+               active = 0; /* helper-only loop side: see JAL */
          }
          break;
       }
@@ -1695,16 +1712,36 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             SAVE_EXEC();
             return LP_LGPU_RUN_BARRIER;
          } else if (f7 == LGPU_MASK_FUNCT7) {
-            /* Mask group (pinned M5, E-M5-3): participants are the
-             * current exec mask; results are participant-uniform. */
+            /* Mask group (pinned M5, E-M5-3; groupmask pinned
+             * 2026-12-25): ballot/vote participants are the
+             * groupmask lanes -- the innermost setrecon region's
+             * exec mask minus dead/helper and exited lanes.
+             * Expanding through unarmed (compiler-created) frames
+             * keeps lanes deferred by a backend-expanded select
+             * in the participant set, and dropping dead lanes
+             * keeps fragment helpers and partial-subgroup lanes
+             * out of it; both are subgroup semantics the raw
+             * exec mask does not carry. Results are written to
+             * the executing lanes; a deferred participant writes
+             * the same value when its side runs. */
+            uint32_t group = active;
+            for (int i = sp - 1; i >= 0 && !stack[i].armed; i--)
+               group = stack[i].restore_mask & ~exited;
+            group &= ~exited;
+            if (!w->group_include_dead)
+               group &= ~dead;
             if (f3 == LGPU_MASK_F3_ACTIVEMASK) {
                for (unsigned l = 0; l < 32; l++)
                   if (active & (1u << l))
                      w->x[l][rd] = active;
+            } else if (f3 == LGPU_MASK_F3_GROUPMASK) {
+               for (unsigned l = 0; l < 32; l++)
+                  if (active & (1u << l))
+                     w->x[l][rd] = group;
             } else if (f3 == LGPU_MASK_F3_BALLOT) {
                uint32_t m = 0;
                for (unsigned l = 0; l < 32; l++)
-                  if ((active & (1u << l)) && w->x[l][rs1] != 0)
+                  if ((group & (1u << l)) && w->x[l][rs1] != 0)
                      m |= 1u << l;
                for (unsigned l = 0; l < 32; l++)
                   if (active & (1u << l))
@@ -1714,7 +1751,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                        f3 == LGPU_MASK_F3_VOTE_UNI) {
                bool any_t = false, any_f = false;
                for (unsigned l = 0; l < 32; l++)
-                  if (active & (1u << l)) {
+                  if (group & (1u << l)) {
                      if (w->x[l][rs1] != 0) any_t = true;
                      else any_f = true;
                   }
