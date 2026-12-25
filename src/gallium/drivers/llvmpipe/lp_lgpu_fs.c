@@ -22,7 +22,11 @@
  * any color-buffer count (the population's shaders write output 0
  * only; further outputs stay untouched), per-output formats in
  * the commit's pack classes, per-output sample counts up to the
- * coverage count, and a depth/stencil surface the shim's ZS
+ * coverage count (or, for a non-multisample variant -- bresenham
+ * / rectangular-smooth lines into a multisample framebuffer,
+ * coverage 1 -- up to LP_MAX_SAMPLES, the commit replicating the
+ * single mask to every plane as the native blend loop does), and
+ * a depth/stencil surface the shim's ZS
  * machinery implements, with the native depth/stencil test run in
  * the native placement. Gates B-EPI + B-OCC added the output
  * epilogue (colormask / blend / logic-op / alpha-to-coverage,
@@ -613,7 +617,22 @@ lp_lgpu_fs_variant_reasons(const struct lp_fragment_shader_variant_key *key)
     * the commit's pack classes; a zsbuf the shim's ZS machinery
     * implements, with the depth test it carries; and per-output
     * sample counts up to the coverage count (the native blend loop
-    * bounds each output's stores by its own count). */
+    * bounds each output's stores by its own count).  A
+    * non-multisample variant may carry cbuf counts above the
+    * coverage count, up to LP_MAX_SAMPLES: bresenham /
+    * rectangular-smooth line mode clears rasterizer multisample
+    * into a multisample framebuffer (coverage 1, cbuf 4/8), and
+    * the native blend loop replicates mask 0 to every plane
+    * (mask_idx = multisample ? s : 0); the commit below mirrors
+    * that index.  The ZS bound is unchanged -- an MS zsbuf under
+    * coverage 1 still refuses (variant_zsbuf), since the ZS
+    * planes iterate by coverage.  Occlusion and load_output need
+    * no extra guard at cbuf > coverage: the visible counter
+    * counts the single coverage mask once, as native counts
+    * lp_build_mask_value(&mask) when !multisample, and the
+    * fb-fetch sample is SAMPLEID, 0 in the single tier, reading
+    * plane 0 exactly as native fs_fb_fetch applies no sample
+    * offset when !multisample. */
    if (key->nr_cbufs > PIPE_MAX_COLOR_BUFS)
       reasons |= LP_LGPU_FSVAR_NR_CBUFS;
    for (unsigned rt = 0; rt < key->nr_cbufs &&
@@ -632,7 +651,9 @@ lp_lgpu_fs_variant_reasons(const struct lp_fragment_shader_variant_key *key)
                            rt < PIPE_MAX_COLOR_BUFS; rt++)
       if (key->cbuf_format[rt] != PIPE_FORMAT_NONE &&
           (key->cbuf_nr_samples[rt] < 1 ||
-           key->cbuf_nr_samples[rt] > key->coverage_samples))
+           key->cbuf_nr_samples[rt] >
+              (key->multisample ? key->coverage_samples
+                                : LP_MAX_SAMPLES)))
          reasons |= LP_LGPU_FSVAR_CBUF_SAMPLES;
    if (key->min_samples != 1 &&
        key->min_samples != key->coverage_samples)
@@ -3595,8 +3616,17 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
          const unsigned s_end = per_sample ? iter + 1 : rt_samples;
          const unsigned blocksize = util_format_get_blocksize(cfmt);
          for (unsigned s = s_begin; s < s_end; s++) {
+         /* Native mask_idx (lp_state_fs.c blend loop): a
+          * non-multisample variant (coverage 1) into a multisample
+          * cbuf replicates the single final mask -- group, a2c,
+          * smask and late-ZS folding all land in color_mask[0] --
+          * to every sample plane; color_mask[s] for s >= nr_samples
+          * is never built.  Per-plane dst read-modify-write in the
+          * epilogue below already matches native per-plane blend. */
+         const uint32_t plane_mask =
+            color_mask[lp_lgpu_fs_multisample ? s : 0];
          for (unsigned i = 0; i < 16; i++) {
-            if (!(color_mask[s] & (1u << i)))
+            if (!(plane_mask & (1u << i)))
                continue;
             if (!(w.rt_written[rt] & (1u << i)))
                continue;
