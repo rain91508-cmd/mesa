@@ -1908,10 +1908,28 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
                continue;
             const unsigned l = block * 8 + i;
             if (is_lodq) {
-               /* (clamped, computed) at x[rd]/x[rd+1]. */
-               w->x[l][op->rd] = lp_lgpu_bits_from_f32(out[0][i]);
-               w->x[l][op->rd + 1] =
-                  lp_lgpu_bits_from_f32(out[1][i]);
+               /* (clamped, computed) at x[rd]/x[rd+1].  A null
+                * descriptor (zero levels, the null entry)
+                * answers textureQueryLod with zero in both
+                * components: the gallivm lod selector over the
+                * entry's 1x1 zero-page dyn state computes a
+                * nonzero lod from the coordinate derivatives
+                * for 3D/cube targets, which is not the null
+                * semantics.  Groups are per-entry, so the
+                * check is exact per lane. */
+               const struct lp_lgpu_img_desc *desc =
+                  (const struct lp_lgpu_img_desc *)
+                     (w->tex_img_table +
+                      (size_t)groups[g].img_entry *
+                         LGPU_IMG_DESC_SIZE);
+               if (desc->levels == 0) {
+                  w->x[l][op->rd] = 0;
+                  w->x[l][op->rd + 1] = 0;
+               } else {
+                  w->x[l][op->rd] = lp_lgpu_bits_from_f32(out[0][i]);
+                  w->x[l][op->rd + 1] =
+                     lp_lgpu_bits_from_f32(out[1][i]);
+               }
                continue;
             }
             for (unsigned c = 0; c < 4; c++) {
@@ -2089,7 +2107,12 @@ lp_lgpu_publish_null_img_entry(struct lp_lgpu_tex_ctx *ctx,
    d->levels = 0;
    ctx->img_entry_shader_target[e] = target;
    ctx->img_entry_funcs[e] = funcs;
-   ctx->img_entry_samples[e] = 1;
+   /* Null descriptor samples query is zero, like size/levels
+    * (robustness2 textureSamples/imageSamples on a null MS
+    * descriptor); the store/iatom/fetch bounds treat 0 as the
+    * single-sample bound and the zero dims drop every access
+    * anyway, so no access path changes. */
+   ctx->img_entry_samples[e] = 0;
    ctx->img_entry_sample_stride[e] = 0;
    ctx->img_entry_is_fetch[e] = slot->is_subpass;
    struct lp_jit_texture *dyn = &ctx->img_entry_dyn[e];

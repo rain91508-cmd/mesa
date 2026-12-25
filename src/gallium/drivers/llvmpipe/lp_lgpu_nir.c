@@ -6103,10 +6103,16 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
        * builder fetches through the view format's description
        * (lp_build_fetch_rgba_soa on the R64 descriptor): channel
        * 0 is the texel and the remaining channels are the
-       * descriptor's swizzle fill -- 0, 0, 1 -- as constants,
-       * not fetched data (visit_load_image's R64G64B64A64 type
-       * override does not change the access descriptor, which
-       * stays the view's).  Reproduce that fill here. */
+       * descriptor's swizzle fill -- 0, 0, 1 -- not fetched
+       * data (visit_load_image's R64G64B64A64 type override
+       * does not change the access descriptor, which stays
+       * the view's).  The fill is a descriptor property, not a
+       * translator constant: the service returns it in bank
+       * slots 2 (green fill) and 3 (alpha fill) -- 0 and 1 for
+       * a real R64 entry, but 0 and 0 for a null descriptor,
+       * whose robustness load is zero in every component.
+       * Blue fill is 0 in both.  Take the fill from the
+       * service slots so a null entry reads as null. */
       LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
       LLVMValueRef v = LLVMBuildOr(
          x->bld, LLVMBuildZExt(x->bld, out_bits[0], i64, ""),
@@ -6117,8 +6123,10 @@ xlate_bindless_image_load(struct lgpu_xlate *x,
                                              f64_type(x), "")
                           : v;
       for (unsigned c = 1; c < ntexel; c++) {
-         LLVMValueRef fill = LLVMConstInt(i64, c == 3 ? 1 : 0,
-                                          false);
+         LLVMValueRef fill = c == 2
+            ? LLVMConstInt(i64, 0, false)
+            : LLVMBuildZExt(x->bld, out_bits[c == 1 ? 2 : 3],
+                            i64, "");
          comps[c] = is_float ? LLVMBuildBitCast(x->bld, fill,
                                                 f64_type(x), "")
                              : fill;
@@ -6229,10 +6237,20 @@ xlate_bindless_image_store(struct lgpu_xlate *x,
        * to the store -- the same consultation the iatom gate
        * makes). Only component 0 names a texel channel; the
        * remaining data slots are staged zero. */
+      /* No format qualifier (PIPE_FORMAT_NONE, the
+       * shaderStorageImageWriteWithoutFormat form): the shader
+       * names no format, so there is nothing to check against
+       * here -- the tex service takes the texel width from the
+       * bound descriptor format at execution (ruling (a)), and
+       * a 64-bit sampled type is only compatible with the R64
+       * view formats.  A named format must still be the
+       * 64-bit single channel. */
+      const enum pipe_format fmt = nir_intrinsic_format(instr);
       const struct util_format_description *fdesc =
-         util_format_description(nir_intrinsic_format(instr));
-      if (!fdesc || fdesc->channel[0].size != 64 ||
-          fdesc->channel[0].shift % 8 != 0) {
+         util_format_description(fmt);
+      if (fmt != PIPE_FORMAT_NONE &&
+          (!fdesc || fdesc->channel[0].size != 64 ||
+           fdesc->channel[0].shift % 8 != 0)) {
          xlate_fail(x, "image store format outside subset");
          return;
       }
@@ -6355,10 +6373,16 @@ xlate_bindless_image_atomic(struct lgpu_xlate *x,
       xlate_fail(x, "image atomic 64-bit float outside subset");
       return;
    }
+   /* PIPE_FORMAT_NONE (no format qualifier) as in the store:
+    * the service takes the RMW width from the bound
+    * descriptor format; a named format must match the
+    * operand width. */
+   const enum pipe_format fmt = nir_intrinsic_format(instr);
    const struct util_format_description *fdesc =
-      util_format_description(nir_intrinsic_format(instr));
-   if (!fdesc || fdesc->channel[0].size != value_width ||
-       fdesc->channel[0].shift % 8 != 0) {
+      util_format_description(fmt);
+   if (fmt != PIPE_FORMAT_NONE &&
+       (!fdesc || fdesc->channel[0].size != value_width ||
+        fdesc->channel[0].shift % 8 != 0)) {
       xlate_fail(x, "image atomic format outside subset");
       return;
    }

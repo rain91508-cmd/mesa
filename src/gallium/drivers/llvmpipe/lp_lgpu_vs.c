@@ -692,6 +692,12 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             unsigned ncomp = desc->nr_channels;
             if (ncomp > 4)
                ncomp = 4;
+            /* Out-of-range fetch outcome: fetched components
+             * read zero; only components the format does not
+             * carry take the (0,0,1) conversion fill.  A
+             * four-component format therefore reads
+             * (0,0,0,0) out of range, not (0,0,0,1). */
+            rec[3] = ncomp < 4 ? 1.0f : 0.0f;
             /* The gate restricts elements to float32 formats; copy
              * the raw float components verbatim. The address is
              * the native fetch's: buffer base + the binding's
@@ -704,10 +710,33 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
              * VS UBO gate, so the fetch never ran on such a draw. */
             const uint8_t *map =
                (const uint8_t *)vbuffers[elem->vertex_buffer_index].map;
-            memcpy(rec, map +
-                   vertex_buffers[elem->vertex_buffer_index].buffer_offset +
-                   (size_t)vi * elem->src_stride +
-                   elem->src_offset, ncomp * sizeof(float));
+            /* Robust vertex fetch bound, mirroring the native
+             * draw fetch (draw_llvm.c buffer_size_adj): the
+             * element at vi is in range only when
+             * vi * stride < size - (blocksize - 1) -
+             * (buffer_offset + src_offset), with underflow
+             * making every index out of range.  A null vertex
+             * buffer (robustness2 null descriptor) has no map
+             * and size 0; an out-of-range index likewise must
+             * not read past the buffer.  Both keep the fill
+             * already in rec -- the robust fetch outcome with
+             * format conversion applied to the components the
+             * format does not carry. */
+            const uint32_t vb_size =
+               vbuffers[elem->vertex_buffer_index].size;
+            const uint32_t buf_off =
+               vertex_buffers[elem->vertex_buffer_index].buffer_offset +
+               elem->src_offset;
+            const uint32_t blocksize =
+               util_format_get_blocksize(elem->src_format);
+            uint32_t adj = 0;
+            if (vb_size >= blocksize - 1 &&
+                vb_size - (blocksize - 1) >= buf_off)
+               adj = vb_size - (blocksize - 1) - buf_off;
+            if (map && (uint32_t)(vi * elem->src_stride) < adj)
+               memcpy(rec, map + buf_off +
+                      (size_t)vi * elem->src_stride,
+                      ncomp * sizeof(float));
          }
          w.x[i][10] = params_gpu; /* a0 */
          w.x[i][11] = attrs_gpu + (uint32_t)i * 2 * 4 * 4; /* a1 */
