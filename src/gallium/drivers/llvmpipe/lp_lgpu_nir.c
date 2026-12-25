@@ -4138,6 +4138,17 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          return;
       }
       const unsigned slot = base + io_offset / 4;
+      if (slot >= 2) {
+         /* The shim's per-lane attribute record is 2 vec4 slots
+          * (lp_lgpu_vs.c attrs[warp][2*4]); a VS declaring an
+          * input past it -- newly reachable at scale through
+          * zero-element admission, where declared inputs are
+          * unbacked -- would clip-all in the jit func. Decline
+          * accounted instead, so the variant keeps the native
+          * JIT. Widen the record only if a population prices it. */
+         xlate_fail(x, "load_input VS input slot >= 2 out of subset");
+         return;
+      }
       for (unsigned i = 0; i < ncomp; i++) {
          LLVMValueRef ptr = record_ptr(
             x, x->arg[1],

@@ -33,8 +33,12 @@
  * B-VSGLOBAL widening -- exactly one non-instanced float32
  * element (R32/R32G32/R32G32B32/R32G32B32A32_FLOAT) with no
  * vertex-color clamping and at most LP_LGPU_VS_MAX_SLOTS
- * outputs; no GS/TES, no edgeflags, no
- * user clip planes in either branch. Translation success is an
+ * outputs, or -- zero-element widening -- no vertex elements at
+ * all under the same clamping/output bounds (the fullscreen-
+ * triangle and gl_VertexIndex-sourced VS shapes; gl_Position
+ * itself is optional in every branch -- see the no-position
+ * prepare/scatter below); no GS/TES, no edgeflags, no
+ * user clip planes in any branch. Translation success is an
  * additional gate. Every other variant keeps the native JIT.
  */
 
@@ -159,32 +163,38 @@ lp_lgpu_vs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    }
 }
 
-/* Capture mode (LGPU_CAPTURE env), mirroring lp_lgpu_fs.c: the
- * block pipeline's COMP runs the ICD in this mode to extract word
- * streams; subset widenings for capture live behind it. */
-static bool
-lp_lgpu_vs_capture_mode(void)
-{
-   static int cached = -1;
-   if (cached < 0)
-      cached = getenv("LGPU_CAPTURE") != NULL ? 1 : 0;
-   return cached != 0;
-}
-
 bool
 lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
 {
-   /* M3 widening (block-validation phase): a zero-element VS
-    * sources everything from system values (gl_VertexIndex) and
-    * marshals trivially -- nr_in_slots is 0, so the fetch loop in
-    * the jit func never touches an element or a vertex buffer.
-    * Admitted under LGPU_CAPTURE only, mirroring the M2 FS
-    * widening discipline; the block GEOM/SH path is the gate. */
-   if (key->nr_vertex_elements == 0 && lp_lgpu_vs_capture_mode() &&
-       !key->has_gs_or_tes && !key->need_edgeflags && !key->clip_user)
-      return true;
    if (key->has_gs_or_tes || key->need_edgeflags || key->clip_user)
       return false;
+   /* Zero-element widening (general, ex-M3 capture-only): a
+    * zero-element VS sources everything from system values
+    * (gl_VertexIndex) and marshals trivially -- the fetch loop
+    * in the jit func never touches an element or a vertex
+    * buffer, and any input slot it nevertheless declares reads
+    * the (0,0,0,1) unbacked fill (slots past the 2-slot
+    * attribute record decline in the translator). This branch
+    * is load-bearing, not just debt retirement: shader-visible
+    * buffer device addresses are GPU-form under LGPU_SIM
+    * (defect-8: a translated shader must never see a host
+    * pointer), and the dual obligation is that a shader which
+    * dereferences such an address must not run on the native
+    * JIT, which would dereference the GPU address as a host
+    * pointer (the buffer_device_address .vert and memory_model
+    * physbuffer .vert segfaults: zero-element pipelines whose
+    * VS dereferences a BDA). Admission therefore mirrors the
+    * one-element branch's guards exactly -- no vertex-color
+    * clamp (no shim counterpart) and the distinct output-slot
+    * count inside the shim's slot table -- on top of the
+    * GS/TES/edgeflag/clip-user refusal above. A zero-element
+    * VS that then declines in translation still runs native
+    * (accounted); a BDA-dereferencing decline shape remains
+    * exposed until a native-side address-resolve floor lands,
+    * which is why declines in this population must stay 0. */
+   if (key->nr_vertex_elements == 0)
+      return !key->clamp_vertex_color &&
+             key->num_outputs <= LP_LGPU_VS_MAX_SLOTS;
    /* B-VSGLOBAL widening: a single non-instanced float32
     * element (the atomic *_reference vertex pipelines: one
     * R32G32_FLOAT GENERIC0 element feeding a vec4 shader input,
@@ -266,7 +276,15 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
       key->has_gs_or_tes || key->bypass_viewport ||
       draw->vs.vertex_shader->info.writes_viewport_index;
 
-   if (!layout->prog || layout->pos_slot < 0 ||
+   /* pos_slot < 0 is not poison by itself: a VS may write no
+    * gl_Position at all (imageStore/SSBO side effects plus
+    * gl_PointSize, the buffer_device_address .vert shape).
+    * Native draw_llvm guards its clip-store/cliptest/viewport
+    * block on pos != -1 and still stores the generic outputs;
+    * the scatter below mirrors that. Poison is reserved for a
+    * mismatch between the tgsi-info position slot and the NIR
+    * VARYING_SLOT_POS variable, checked after the pairing. */
+   if (!layout->prog ||
        draw->vs.vertex_shader->info.num_written_clipdistance != 0 ||
        draw->vs.vertex_shader->state.type != PIPE_SHADER_IR_NIR) {
       layout->poison = true;
@@ -332,7 +350,7 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
          }
       }
    }
-   if (layout->pos_xlate_slot < 0 ||
+   if ((layout->pos_slot < 0) != (layout->pos_xlate_slot < 0) ||
        n_generic_nir != n_generic_info) {
       layout->poison = true;
       return;
@@ -737,35 +755,44 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       for (unsigned i = 0; i < n; i++) {
          struct vertex_header *vh = (struct vertex_header *)
             ((uint8_t *)io + (size_t)(base + i) * stride);
-         const float *pos = &outs[i][layout->pos_xlate_slot * 4];
-         const unsigned mask = lp_lgpu_clipmask(layout, pos);
          memset(vh, 0, stride);
-         vh->clipmask = mask;
          vh->edgeflag = 1;      /* need_edgeflags is gated off */
          vh->vertex_id = 0xFFFF; /* UNDEFINED_VERTEX_ID, as the JIT writes */
-         memcpy(vh->clip_pos, pos, 4 * sizeof(float));
-         float *dpos = vh->data[layout->pos_slot];
-         if (layout->bypass_viewport) {
-            memcpy(dpos, pos, 4 * sizeof(float));
-         } else {
-            /* viewports[0], not viewports[view_id]: native
-             * generate_viewport always reads viewport 0;
-             * gl_ViewIndex selects the framebuffer layer, not
-             * the viewport (a gl_ViewportIndex-writing VS
-             * bypasses this transform entirely, above).
-             * Indexing by view_id read unset or stale viewport
-             * state for multiview draws and collapsed view 1. */
-            const struct pipe_viewport_state *vp = &context->viewports[0];
-            const float invw = 1.0f / pos[3];
-            /* Match generate_viewport in draw_llvm.c exactly: the JIT
-             * emits a fused multiply-add (lp_build_fmuladd), so the C
-             * must use fmaf — a separately rounded multiply and add
-             * differ by 1 ulp and flip edge coverage in setup. */
-            dpos[0] = fmaf(pos[0] * invw, vp->scale[0], vp->translate[0]);
-            dpos[1] = fmaf(pos[1] * invw, vp->scale[1], vp->translate[1]);
-            dpos[2] = fmaf(pos[2] * invw, vp->scale[2], vp->translate[2]);
-            dpos[3] = invw;
+         unsigned mask = 0;
+         if (layout->pos_xlate_slot >= 0) {
+            const float *pos = &outs[i][layout->pos_xlate_slot * 4];
+            mask = lp_lgpu_clipmask(layout, pos);
+            memcpy(vh->clip_pos, pos, 4 * sizeof(float));
+            float *dpos = vh->data[layout->pos_slot];
+            if (layout->bypass_viewport) {
+               memcpy(dpos, pos, 4 * sizeof(float));
+            } else {
+               /* viewports[0], not viewports[view_id]: native
+                * generate_viewport always reads viewport 0;
+                * gl_ViewIndex selects the framebuffer layer, not
+                * the viewport (a gl_ViewportIndex-writing VS
+                * bypasses this transform entirely, above).
+                * Indexing by view_id read unset or stale viewport
+                * state for multiview draws and collapsed view 1. */
+               const struct pipe_viewport_state *vp = &context->viewports[0];
+               const float invw = 1.0f / pos[3];
+               /* Match generate_viewport in draw_llvm.c exactly: the JIT
+                * emits a fused multiply-add (lp_build_fmuladd), so the C
+                * must use fmaf -- a separately rounded multiply and add
+                * differ by 1 ulp and flip edge coverage in setup. */
+               dpos[0] = fmaf(pos[0] * invw, vp->scale[0], vp->translate[0]);
+               dpos[1] = fmaf(pos[1] * invw, vp->scale[1], vp->translate[1]);
+               dpos[2] = fmaf(pos[2] * invw, vp->scale[2], vp->translate[2]);
+               dpos[3] = invw;
+            }
          }
+         /* No-position VS (pos_xlate_slot < 0): mask stays 0 and
+          * clip_pos stays zero from the memset, mirroring native
+          * draw_llvm's pos == -1 arm (clipmask = zero, no
+          * clip-store/cliptest/viewport); the generic outputs
+          * below (gl_PointSize et al.) still scatter. No position
+          * is invented. */
+         vh->clipmask = mask;
          for (unsigned s = 0; s < nr_out_slots; s++) {
             if ((int)s == layout->pos_xlate_slot)
                continue;
