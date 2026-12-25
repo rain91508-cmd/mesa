@@ -342,7 +342,13 @@ lp_jit_buffer_from_pipe_const(struct lp_jit_buffer *jit, const struct pipe_const
       current_data = (uint8_t *)buffer->user_buffer;
    }
 
-   if (current_data && current_size >= sizeof(float)) {
+   /* A sub-float constant buffer (1-3 bytes) is still a real
+    * buffer: num_elements rounds up to one element below, and
+    * the loads read the real bytes.  Substituting the fake
+    * zero buffer here destroyed the pointer (and the LGPU
+    * descriptor noting then published base 0).  Only a null
+    * or zero-size buffer takes the fake. */
+   if (current_data && current_size > 0) {
       current_data += buffer->buffer_offset;
       jit->f = (const float *)current_data;
       jit->num_elements = DIV_ROUND_UP(current_size, lp_get_constant_buffer_stride(screen));
