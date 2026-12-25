@@ -2853,6 +2853,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
    uint32_t params[LGPU_PARAM_FS_WORDS] = { 0 };
    struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
    bool publish_failed = false;
+   void *heap_copy = NULL;
    {
       /* Position slot z/w plane coefficients: the JIT coefficient
        * arrays are [attrib][chan] with attrib 0 = position, so the
@@ -2885,7 +2886,21 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
                /* Refused descriptor set: decline, never publish
                 * the raw descriptor bytes (host pointers). */
                publish_failed = true;
-            else if (!gpu)
+            else if (!gpu && i == 1)
+               /* CB1 is llvmpipe's descriptor heap, as in the CS
+                * and VS shims (descriptor_heap admission): publish
+                * the scanned copy whose registered pointer fields
+                * hold GPU addresses, never the raw heap bytes --
+                * a translated FS buffer access loads the record's
+                * base field, and the raw host pointer faults.
+                * CB2 (sampler heap) and CB3 (embedded) keep the
+                * CS/VS parity raw publish below: the shader does
+                * not normally read sampler record bytes, and the
+                * pre-existing unregistered-host-pointer scan
+                * limitation is not widened. */
+               gpu = lp_lgpu_launch_add_heap(lr, host, bytes,
+                                             &heap_copy);
+            if (!gpu && !publish_failed)
                gpu = lp_lgpu_launch_add(lr, host, bytes);
             if (!gpu)
                publish_failed = true;
@@ -2963,6 +2978,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
       publish_failed = true;
    if (publish_failed) {
       FS_REFUSE();
+      free(heap_copy);
       return;
    }
    /* Heap tables/ctx: at the whole-array entry capacities these
@@ -3031,6 +3047,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
                                      params, tex_ctx,
                                      img_table, samp_table, lr)) {
          FS_REFUSE();
+         free(heap_copy);
          return;
       }
    }
@@ -3041,6 +3058,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
    lp_lgpu_launch_add_all(lr);
    if (lr->overflow) {
       FS_REFUSE();
+      free(heap_copy);
       return;
    }
 
@@ -3121,6 +3139,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
    }
 
    if (!stamp_mask) {
+         free(heap_copy);
          return;
    }
 
@@ -3360,6 +3379,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
          else
             fprintf(stderr, "lp_lgpu: FS interpreter fault at pc=%u "
                     "word=0x%08x\n", w.fault_pc, w.fault_word);
+         free(heap_copy);
          return;
       }
       /* Commit RT 0 through the tile-local color buffer (stamp-relative
@@ -3635,6 +3655,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
          }
       }
    }
+   free(heap_copy);
 }
 
 void

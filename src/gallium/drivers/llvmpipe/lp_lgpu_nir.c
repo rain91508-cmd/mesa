@@ -266,6 +266,16 @@ struct lgpu_xlate {
    int *handle_slot_samp;  /* [LGPU_MAX_DEFS] */
    nir_def **dyn_idx_of;   /* [LGPU_MAX_DEFS] index def per dynamic
                             * handle def (gates item 4) */
+   nir_def **dyn_idx2_of;  /* second index def when the chain
+                            * carries two same-stride scaled terms
+                            * (descriptor_heap binding_mapping:
+                            * mapping index + indirect index);
+                            * the tex use sums both */
+   nir_def **dyn_byte_of;  /* unscaled byte-offset def when the
+                            * chain carries one (descriptor_heap
+                            * unaligned: scaledMappingStrides off,
+                            * the mapping value is already a byte
+                            * offset); the tex use adds byte/stride */
 
    /* S4 control flow: NIR block -> LLVM basic block map, stack
     * slots for SSA defs that cross block boundaries (and all phi
@@ -2316,12 +2326,50 @@ tex_handle_value(struct lgpu_xlate *x, int slot, nir_def *handle_def)
                ? LLVMBuildTrunc(x->bld, idx, i32, "")
                : LLVMBuildZExt(x->bld, idx, i32, "");
    }
-   /* Guard bound: the declared count when the shader linked it,
-    * else the count the builder resolved from the bound set's
-    * noted extent and published in the slot's count word. */
-   LLVMValueRef bound = ts->dyn_count
-      ? LLVMConstInt(i32, ts->dyn_count, false)
-      : param_handle(x, count_base_w(x) + slot);
+   nir_def *idx2_def = (x->dyn_idx2_of && handle_def)
+                          ? x->dyn_idx2_of[handle_def->index]
+                          : NULL;
+   if (idx2_def) {
+      LLVMValueRef idx2 = def_comp_as(x, idx2_def, 0, false);
+      if (!idx2) {
+         xlate_fail(x, "tex dynamic handle index missing");
+         return base;
+      }
+      if (LLVMTypeOf(idx2) != i32)
+         idx2 = idx2_def->bit_size > 32
+                   ? LLVMBuildTrunc(x->bld, idx2, i32, "")
+                   : LLVMBuildZExt(x->bld, idx2, i32, "");
+      idx = LLVMBuildAdd(x->bld, idx, idx2, "");
+   }
+   nir_def *byte_def = (x->dyn_byte_of && handle_def)
+                          ? x->dyn_byte_of[handle_def->index]
+                          : NULL;
+   if (byte_def) {
+      LLVMValueRef byte = def_comp_as(x, byte_def, 0, false);
+      if (!byte || !ts->dyn_stride) {
+         xlate_fail(x, "tex dynamic handle byte offset missing");
+         return base;
+      }
+      if (LLVMTypeOf(byte) != i32)
+         byte = byte_def->bit_size > 32
+                   ? LLVMBuildTrunc(x->bld, byte, i32, "")
+                   : LLVMBuildZExt(x->bld, byte, i32, "");
+      idx = LLVMBuildAdd(
+         x->bld, idx,
+         LLVMBuildUDiv(x->bld, byte,
+                       LLVMConstInt(i32, ts->dyn_stride, false), ""),
+         "");
+   }
+   /* Guard bound: the count the builder resolved at publish
+    * and wrote to the slot's count word -- the declared count
+    * for a descriptor-set array, the noted extent when the
+    * shader declared none, and the heap-extent count for a
+    * descriptor-heap slot, whose legal indices are bounded by
+    * heap capacity, not by the shader's declared array size
+    * (descriptor_heap admission).  The builder writes the
+    * count word for every dynamic slot, so the declared-count
+    * form reads the same value it used to bake in. */
+   LLVMValueRef bound = param_handle(x, count_base_w(x) + slot);
    LLVMValueRef in_range = LLVMBuildICmp(
       x->bld, LLVMIntULT, idx, bound, "");
    LLVMValueRef h = LLVMBuildAdd(
@@ -3373,6 +3421,30 @@ lgpu_instr_def_ptr(nir_instr *instr)
    }
 }
 
+/* The operand a read_first_invocation handle wraps, or the def
+ * itself (descriptor_heap admission): nir_lower_non_uniform_access
+ * wraps the whole 64-bit heap handle in an RFI + ieq loop, even
+ * for a static handle, so the handle seed's producer is the RFI
+ * intrinsic and the traceable chain is its operand.  The RFI
+ * materialises as an ordinary value (its ieq loop executes as
+ * written; the materialised handle is GPU-form, the heap copy's
+ * address plus offset, so no host pointer leaks) and the tex
+ * consumer reads the param slot plus the per-lane index the
+ * operand chain traces. */
+static nir_def *
+unwrap_rfi_handle(nir_def *def)
+{
+   for (unsigned depth = 0; def && depth < 4; depth++) {
+      nir_instr *instr = nir_def_instr(def);
+      if (!instr || instr->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(instr)->intrinsic !=
+             nir_intrinsic_read_first_invocation)
+         break;
+      def = nir_instr_as_intrinsic(instr)->src[0].ssa;
+   }
+   return def;
+}
+
 /* Trace a bindless handle def back to the descriptor it points at:
  * a chain of constant iadds bottoming out at a
  * load_const_buf_base_addr_lvp intrinsic. Yields the constant-buffer
@@ -3453,12 +3525,15 @@ unforce_handle_chain(nir_def *def, bool *plumbing)
 }
 
 /* Dynamic handle trace (gates item 4): like trace_handle_def, but
- * the chain may carry ONE non-constant term of the form idx*S (or
+ * the chain may carry non-constant terms of the form idx*S (or
  * idx<<log2(S)): the address arithmetic lavapipe's layout
  * lowering emits for a dynamically-indexed descriptor array
- * element, cbuf_base + K + idx*S.  Yields the constant-buffer
+ * element, cbuf_base + K + idx*S.  A second term at the same
+ * stride is the descriptor_heap binding_mapping form (mapping
+ * index + indirect index, each scaled); the tex use sums both
+ * index defs.  Yields the constant-buffer
  * index, the total constant offset K (element 0's offset for this
- * handle kind), the element stride S, and the index SSA def.
+ * handle kind), the element stride S, and the index SSA defs.
  * The index candidate must not be a scaled
  * subexpression (imul(imul(i,2),48) is (2i)*48, not i*96):
  * load/intrinsic/phi results and value-arithmetic ALU results
@@ -3475,6 +3550,8 @@ struct lgpu_dyn_acc {
    uint64_t konst;
    bool dyn_found;
    nir_def *idx;
+   nir_def *idx2;
+   nir_def *byte_idx;
    uint64_t stride;
 };
 
@@ -3500,8 +3577,24 @@ trace_dyn_walk(struct lgpu_dyn_acc *a, nir_def *def, unsigned depth)
    }
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
-      if (ii->intrinsic != nir_intrinsic_load_const_buf_base_addr_lvp ||
-          a->base_found || !nir_src_is_const(ii->src[0])) {
+      if (ii->intrinsic != nir_intrinsic_load_const_buf_base_addr_lvp) {
+         /* One unscaled byte-offset term (descriptor_heap
+          * unaligned): the mapping value loaded from push data,
+          * an indirect buffer, or the shader record is already
+          * a byte offset into the heap. */
+         if (!a->byte_idx &&
+             (ii->intrinsic == nir_intrinsic_load_ubo ||
+              ii->intrinsic == nir_intrinsic_load_ssbo ||
+              ii->intrinsic == nir_intrinsic_load_global ||
+              ii->intrinsic ==
+                 nir_intrinsic_load_global_constant)) {
+            a->byte_idx = def;
+            return;
+         }
+         a->failed = true;
+         return;
+      }
+      if (a->base_found || !nir_src_is_const(ii->src[0])) {
          a->failed = true;
          return;
       }
@@ -3539,7 +3632,12 @@ trace_dyn_walk(struct lgpu_dyn_acc *a, nir_def *def, unsigned depth)
       return;
    case nir_op_imul:
    case nir_op_ishl: {
-      if (a->dyn_found) {
+      /* A second scaled term is admitted only at the same
+       * stride (descriptor_heap binding_mapping: the mapping
+       * index and the indirect index each scale by the
+       * descriptor stride and sum); a third, or a different
+       * stride, is a decomposed scaling and declines. */
+      if (a->idx2) {
          a->failed = true;
          return;
       }
@@ -3574,13 +3672,19 @@ trace_dyn_walk(struct lgpu_dyn_acc *a, nir_def *def, unsigned depth)
          a->failed = true;
          return;
       }
-      a->dyn_found = true;
-      a->idx = idx;
-      a->stride = alu->op == nir_op_imul
-                     ? k
-                     : (k < 32 ? (uint64_t)1 << k : 0);
-      if (a->stride == 0)
+      const uint64_t stride = alu->op == nir_op_imul
+                                 ? k
+                                 : (k < 32 ? (uint64_t)1 << k : 0);
+      if (stride == 0 || (a->dyn_found && stride != a->stride)) {
          a->failed = true;
+         return;
+      }
+      if (a->dyn_found)
+         a->idx2 = idx;
+      else
+         a->idx = idx;
+      a->dyn_found = true;
+      a->stride = stride;
       return;
    }
    default:
@@ -3592,7 +3696,8 @@ trace_dyn_walk(struct lgpu_dyn_acc *a, nir_def *def, unsigned depth)
 static bool
 trace_handle_def_dyn(nir_def *def, unsigned *out_cbuf,
                      uint64_t *out_offset, uint64_t *out_stride,
-                     nir_def **out_idx)
+                     nir_def **out_idx, nir_def **out_idx2,
+                     nir_def **out_byte)
 {
    struct lgpu_dyn_acc a = { 0 };
    trace_dyn_walk(&a, def, 0);
@@ -3604,6 +3709,10 @@ trace_handle_def_dyn(nir_def *def, unsigned *out_cbuf,
    *out_offset = a.konst;
    *out_stride = a.stride;
    *out_idx = a.idx;
+   if (out_idx2)
+      *out_idx2 = a.idx2;
+   if (out_byte)
+      *out_byte = a.byte_idx;
    return true;
 }
 
@@ -3733,12 +3842,26 @@ count_handle_uses(struct lgpu_xlate *x, nir_function_impl *impl,
  * decomposed scaling, a planar binding (planes x size), or a
  * kind confusion, and declines rather than publishing a wrong
  * run; the launch-time extent lookup re-validates stride and
- * kind against the bound set exactly. */
+ * kind against the bound set exactly.  A descriptor-heap
+ * constant buffer (CB1 resource, CB2 sampler, CB3 embedded;
+ * descriptor_heap admission) admits the non-packed heap
+ * strides instead: any multiple of 8 at least the descriptor
+ * size (image 64, sampler 32), because the heap layout pads
+ * each descriptor to the app's stride.  The publish side
+ * re-validates: a noted descriptor set at a heap CB still
+ * resolves (or refuses) by its noted extent exactly, and only
+ * an un-noted heap resolves by heap extent, with every
+ * published position's functions field validated by registry
+ * membership before it is dereferenced. */
 static bool
-dyn_stride_kind_ok(bool is_image, uint64_t stride)
+dyn_stride_kind_ok(bool is_image, uint64_t stride, unsigned cbuf)
 {
-   return is_image ? (stride == 64 || stride == 96)
-                   : (stride == 32 || stride == 96);
+   if (is_image ? (stride == 64 || stride == 96)
+                : (stride == 32 || stride == 96))
+      return true;
+   if (cbuf < 1 || cbuf > 3 || (stride & 7))
+      return false;
+   return stride >= (is_image ? 64 : 32);
 }
 
 /* Pre-pass: compute the bindless-handle plumbing set — the SSA defs
@@ -3828,8 +3951,23 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
             continue;
          unsigned cbuf;
          uint64_t off;
-         if (trace_handle_def(def, 0, &cbuf, &off)) {
-            unforce_handle_chain(def, plumbing);
+         nir_def *chain = unwrap_rfi_handle(def);
+         uint64_t stride;
+         nir_def *idx_def;
+         if (trace_handle_def(chain, 0, &cbuf, &off)) {
+            unforce_handle_chain(chain, plumbing);
+            if (chain != def)
+               plumbing[d] = false;
+            unforced = true;
+         } else if (trace_handle_def_dyn(chain, &cbuf, &off,
+                                         &stride, &idx_def, NULL,
+                                         NULL)) {
+            /* Dynamic chain with real uses (the RFI ieq loop
+             * over a heap handle): un-force the seed and let
+             * the invariant fixed point below un-force the
+             * operand chain and index producers in turn.  The
+             * stride/kind check runs at resolution below. */
+            plumbing[d] = false;
             unforced = true;
          } else {
             xlate_fail(x, "tex handle def used outside tex");
@@ -3875,6 +4013,8 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
       x->handle_slot_img = malloc(LGPU_MAX_DEFS * sizeof(int));
       x->handle_slot_samp = malloc(LGPU_MAX_DEFS * sizeof(int));
       x->dyn_idx_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
+      x->dyn_idx2_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
+      x->dyn_byte_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
       for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
          x->handle_slot_img[d] = x->handle_slot_samp[d] = -1;
       nir_foreach_block(block, impl) {
@@ -3895,15 +4035,20 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                bool stride_bad = false;
                int slot = -1;
                if (d && d->index < LGPU_MAX_DEFS) {
-                  if (trace_handle_def(d, 0, &cbuf, &off)) {
+                  nir_def *chain = unwrap_rfi_handle(d);
+                  if (trace_handle_def(chain, 0, &cbuf, &off)) {
                      traced = true;
                      slot = tex_slot_for(x, cbuf, off, is_image);
                   } else {
                      uint64_t stride;
                      nir_def *idx_def;
-                     if (trace_handle_def_dyn(d, &cbuf, &off,
-                                              &stride, &idx_def)) {
-                        if (!dyn_stride_kind_ok(is_image, stride)) {
+                     nir_def *idx2_def;
+                     nir_def *byte_def;
+                     if (trace_handle_def_dyn(chain, &cbuf, &off,
+                                              &stride, &idx_def,
+                                              &idx2_def, &byte_def)) {
+                        if (!dyn_stride_kind_ok(is_image, stride,
+                                                cbuf)) {
                            stride_bad = true;
                         } else {
                            traced = true;
@@ -3912,6 +4057,8 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                                                    dyn_size);
                            if (slot >= 0) {
                               x->dyn_idx_of[d->index] = idx_def;
+                              x->dyn_idx2_of[d->index] = idx2_def;
+                              x->dyn_byte_of[d->index] = byte_def;
                               dyn_used = true;
                            }
                         }
@@ -3952,15 +4099,19 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
             bool stride_bad = false;
             int slot = -1;
             if (d && d->index < LGPU_MAX_DEFS) {
-               if (trace_handle_def(d, 0, &cbuf, &off)) {
+               nir_def *chain = unwrap_rfi_handle(d);
+               if (trace_handle_def(chain, 0, &cbuf, &off)) {
                   traced = true;
                   slot = tex_slot_for(x, cbuf, off, true);
                } else {
                   uint64_t stride;
                   nir_def *idx_def;
-                  if (trace_handle_def_dyn(d, &cbuf, &off,
-                                           &stride, &idx_def)) {
-                     if (!dyn_stride_kind_ok(true, stride)) {
+                  nir_def *idx2_def;
+                  nir_def *byte_def;
+                  if (trace_handle_def_dyn(chain, &cbuf, &off,
+                                           &stride, &idx_def,
+                                           &idx2_def, &byte_def)) {
+                     if (!dyn_stride_kind_ok(true, stride, cbuf)) {
                         stride_bad = true;
                      } else {
                         traced = true;
@@ -3968,6 +4119,8 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                                                 stride, dyn_size);
                         if (slot >= 0) {
                            x->dyn_idx_of[d->index] = idx_def;
+                           x->dyn_idx2_of[d->index] = idx2_def;
+                           x->dyn_byte_of[d->index] = byte_def;
                            dyn_used = true;
                         }
                      }
@@ -4007,9 +4160,14 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
     * read param-area slots, never the values, so shrinking the
     * plumbing set cannot disturb the resolutions recorded above. */
    if (dyn_used && !x->fail) {
-      for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
+      for (unsigned d = 0; d < LGPU_MAX_DEFS; d++) {
          if (x->dyn_idx_of[d])
             plumbing[x->dyn_idx_of[d]->index] = false;
+         if (x->dyn_idx2_of && x->dyn_idx2_of[d])
+            plumbing[x->dyn_idx2_of[d]->index] = false;
+         if (x->dyn_byte_of && x->dyn_byte_of[d])
+            plumbing[x->dyn_byte_of[d]->index] = false;
+      }
       for (;;) {
          count_handle_uses(x, impl, plumbing, uses_total,
                            uses_nonplumbing);
@@ -7263,7 +7421,13 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          cs_store(x, instr, addr, 0);
       break;
    }
-   case nir_intrinsic_load_global: {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant: {
+      /* load_global_constant (descriptor_heap admission): the
+       * index/address fetch from a push BDA or shader-record
+       * address; the address is GPU-form while the sim is
+       * enabled and cs_load truncates it to the GPU space,
+       * exactly the load_global form. */
       if (!cs_fs_vs_stage(x))
          break;
       LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
@@ -10741,6 +10905,8 @@ out:
       free(x->handle_slot_img);
       free(x->handle_slot_samp);
       free(x->dyn_idx_of);
+      free(x->dyn_idx2_of);
+      free(x->dyn_byte_of);
       ralloc_free(x->nir);
       free(x);
       return NULL;
@@ -10780,6 +10946,8 @@ out:
    free(x->handle_slot_img);
    free(x->handle_slot_samp);
    free(x->dyn_idx_of);
+   free(x->dyn_idx2_of);
+   free(x->dyn_byte_of);
    ralloc_free(x->nir);
       if (prog && lp_lgpu_debug_enabled()) {
          fprintf(stderr, "lp_lgpu: %s words:", stage_name(x));

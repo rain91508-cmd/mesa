@@ -576,6 +576,10 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          if (!gpu)
             publish_failed = true;
       }
+      if (getenv("LGPU_DEBUG"))
+         fprintf(stderr, "lp_lgpu: VS CB%u host %p bytes %zu gpu "
+                         "0x%x failed %d\n", i, (const void *)host,
+                 bytes, gpu, publish_failed);
       params[LGPU_PARAM_VS_CONST_BASE_W + i] = gpu;
       params[LGPU_PARAM_VS_CONST_SIZE_W + i] =
          resources->constants[i].num_elements;

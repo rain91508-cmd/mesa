@@ -40,6 +40,15 @@ lp_lgpu_sim_enabled(void)
    return cached != 0;
 }
 
+static bool
+lgpu_debug_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0)
+      cached = getenv("LGPU_DEBUG") != NULL ? 1 : 0;
+   return cached != 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* GPU address-space registry (ISA spec section 6).                  */
 /*                                                                   */
@@ -381,9 +390,55 @@ lp_lgpu_gpu_addr_of(const void *host_)
       return 0;
    uint32_t gpu = 0;
    simple_mtx_lock(&lgpu_reg_lock);
-   const struct lgpu_reg_entry *e = lgpu_reg_find(host);
-   if (e)
-      gpu = e->gpu + (uint32_t)(host - e->host);
+   /* The containing entry with the largest remaining extent,
+    * not the earliest registered (descriptor_heap chunk
+    * context): registry entries are never invalidated when a
+    * host allocation is freed and its address reused, so the
+    * earliest entry naming a reused address can be a stale
+    * small range (a prior case's heap copy or descriptor
+    * record) while the live object's own registration carries
+    * its true size.  Every candidate maps to the same current
+    * host bytes; the largest remaining extent is the one
+    * whose region backs the accesses the caller is about to
+    * publish (SBT record fields, heap descriptor bases). */
+   const struct lgpu_reg_entry *best = NULL;
+   size_t best_rem = 0;
+   if (lgpu_reg_hash_state > 0) {
+      const unsigned b = lgpu_reg_hash_bucket(
+         (uintptr_t)host >> LGPU_REG_PAGE_SHIFT);
+      for (int32_t n = lgpu_reg_hash[b]; n >= 0;
+           n = lgpu_reg_nodes[n].next) {
+         const struct lgpu_reg_entry *e =
+            &lgpu_reg[lgpu_reg_nodes[n].entry];
+         if (host >= e->host &&
+             (size_t)(host - e->host) < e->size &&
+             e->size - (size_t)(host - e->host) > best_rem) {
+            best = e;
+            best_rem = e->size - (size_t)(host - e->host);
+         }
+      }
+      for (unsigned k = 0; k < lgpu_reg_n_big; k++) {
+         const struct lgpu_reg_entry *e = &lgpu_reg[lgpu_reg_big[k]];
+         if (host >= e->host &&
+             (size_t)(host - e->host) < e->size &&
+             e->size - (size_t)(host - e->host) > best_rem) {
+            best = e;
+            best_rem = e->size - (size_t)(host - e->host);
+         }
+      }
+   } else {
+      for (unsigned i = 0; i < lgpu_reg_n; i++) {
+         const struct lgpu_reg_entry *e = &lgpu_reg[i];
+         if (host >= e->host &&
+             (size_t)(host - e->host) < e->size &&
+             e->size - (size_t)(host - e->host) > best_rem) {
+            best = e;
+            best_rem = e->size - (size_t)(host - e->host);
+         }
+      }
+   }
+   if (best)
+      gpu = best->gpu + (uint32_t)(host - best->host);
    simple_mtx_unlock(&lgpu_reg_lock);
    return gpu;
 }
@@ -784,6 +839,102 @@ lp_lgpu_desc_extent_for(const void *set_base_, uint32_t offset,
    return found;
 }
 
+bool
+lp_lgpu_desc_set_noted(const void *base_)
+{
+   const uint8_t *base = (const uint8_t *)base_;
+   if (!base)
+      return false;
+   simple_mtx_lock(&lgpu_reg_lock);
+   const bool noted = lgpu_desc_find(base) != NULL;
+   simple_mtx_unlock(&lgpu_reg_lock);
+   return noted;
+}
+
+/* Texture-functions pointer registry: open-addressing set, sized
+ * far past any sampler matrix's texture count.  A full table
+ * simply stops noting (validation then publishes the null entry
+ * for an unnoted record, a bounded wrong answer, never a deref
+ * of an unvalidated pointer). */
+#define LGPU_TEX_FUNCS_SLOTS 16384
+static const void *lgpu_tex_funcs[LGPU_TEX_FUNCS_SLOTS];
+static simple_mtx_t lgpu_tex_funcs_lock = SIMPLE_MTX_INITIALIZER;
+
+static unsigned
+lgpu_tex_funcs_hash(const void *functions)
+{
+   uintptr_t v = (uintptr_t)functions >> 4;
+   v ^= v >> 16;
+   v *= 0x9E3779B97F4A7C15ull;
+   return (unsigned)(v >> 32) & (LGPU_TEX_FUNCS_SLOTS - 1);
+}
+
+void
+lp_lgpu_note_texture_functions(const void *functions)
+{
+   if (!functions || !lp_lgpu_sim_enabled())
+      return;
+   simple_mtx_lock(&lgpu_tex_funcs_lock);
+   unsigned h = lgpu_tex_funcs_hash(functions);
+   for (unsigned i = 0; i < LGPU_TEX_FUNCS_SLOTS; i++) {
+      const void *cur = lgpu_tex_funcs[(h + i) &
+                                       (LGPU_TEX_FUNCS_SLOTS - 1)];
+      if (cur == functions)
+         break;
+      if (!cur) {
+         lgpu_tex_funcs[(h + i) & (LGPU_TEX_FUNCS_SLOTS - 1)] =
+            functions;
+         break;
+      }
+   }
+   simple_mtx_unlock(&lgpu_tex_funcs_lock);
+}
+
+void
+lp_lgpu_forget_texture_functions(const void *functions)
+{
+   if (!functions)
+      return;
+   simple_mtx_lock(&lgpu_tex_funcs_lock);
+   /* Tombstone-free deletion would break probe chains; rebuild
+    * is overkill for a screen-destroy path, so mark the slot
+    * with a sentinel no record can equal and let note/known
+    * probe past it. */
+   unsigned h = lgpu_tex_funcs_hash(functions);
+   for (unsigned i = 0; i < LGPU_TEX_FUNCS_SLOTS; i++) {
+      const unsigned slot = (h + i) & (LGPU_TEX_FUNCS_SLOTS - 1);
+      if (lgpu_tex_funcs[slot] == functions) {
+         lgpu_tex_funcs[slot] = (const void *)(uintptr_t)1;
+         break;
+      }
+      if (!lgpu_tex_funcs[slot])
+         break;
+   }
+   simple_mtx_unlock(&lgpu_tex_funcs_lock);
+}
+
+bool
+lp_lgpu_texture_functions_known(const void *functions)
+{
+   if (!functions)
+      return false;
+   bool known = false;
+   simple_mtx_lock(&lgpu_tex_funcs_lock);
+   unsigned h = lgpu_tex_funcs_hash(functions);
+   for (unsigned i = 0; i < LGPU_TEX_FUNCS_SLOTS; i++) {
+      const void *cur = lgpu_tex_funcs[(h + i) &
+                                       (LGPU_TEX_FUNCS_SLOTS - 1)];
+      if (cur == functions) {
+         known = true;
+         break;
+      }
+      if (!cur)
+         break;
+   }
+   simple_mtx_unlock(&lgpu_tex_funcs_lock);
+   return known;
+}
+
 void
 lp_lgpu_forget_desc_set(const void *base_)
 {
@@ -957,15 +1108,25 @@ lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
     * count that passed the record-alignment check and segfaulted
     * in the memcpy below; a real heap's extent is its true size,
     * bounded by the GPU space it must be published into. */
-   if (!host || size == 0 || (size % 16) != 0 ||
+   if (!host || size == 0 ||
        size > LP_LGPU_GPU_SPACE_END - LP_LGPU_GPU_SPACE_BASE ||
        lr->overflow)
       return 0;
-   uint8_t *copy = malloc(size);
+   /* Copy extent: the heap range rounded up to a record, at
+    * least 128 bytes.  An app can under-size the heap range
+    * below the descriptor records the shader reads (CTS
+    * graphics_and_compute: heapRange 8 bytes, buffer
+    * descriptors at stride 16); native reads the host bytes
+    * past the range, so the copy mirrors that bounded read
+    * instead of faulting the launch region. */
+   size_t copy_size = (size + 15) & ~(size_t)15;
+   if (copy_size < 128)
+      copy_size = 128;
+   uint8_t *copy = malloc(copy_size);
    if (!copy)
       return 0;
-   memcpy(copy, host, size);
-   for (size_t off = 0; off + 16 <= size; off += 16) {
+   memcpy(copy, host, copy_size);
+   for (size_t off = 0; off + 16 <= copy_size; off += 16) {
       uint64_t v;
       memcpy(&v, copy + off, 8);
       if (!v)
@@ -977,11 +1138,15 @@ lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
          memcpy(copy + off, &nv, 8);
       }
    }
-   const uint32_t gpu = lp_lgpu_launch_add(lr, copy, size);
+   const uint32_t gpu = lp_lgpu_launch_add(lr, copy, copy_size);
    if (!gpu) {
       free(copy);
       return 0;
    }
+   if (lgpu_debug_enabled())
+      fprintf(stderr, "lp_lgpu: add_heap host %p size %zu copy %p "
+                      "gpu 0x%x\n", (const void *)host, size,
+              (void *)copy, gpu);
    *out_copy = copy;
    return gpu;
 }
@@ -1141,6 +1306,11 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
       (void)lgpu_launch_append(lr, e->gpu, e->host, e->size);
    }
    free(notes);
+   if (lgpu_debug_enabled())
+      fprintf(stderr, "lp_lgpu: add_desc_set host %p size %zu "
+                      "set_size %u shadow %p gpu 0x%x notes %u\n",
+              (const void *)host, size, set_size,
+              (const void *)shadow_host, shadow_gpu, n_notes);
    return lr->overflow ? 0 : shadow_gpu;
 }
 

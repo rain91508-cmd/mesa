@@ -231,6 +231,27 @@ bool lp_lgpu_desc_extent_for(const void *set_base, uint32_t offset,
                              uint32_t *bias_out,
                              uint8_t *valid_out, uint32_t valid_cap);
 
+/* True when base is a noted descriptor set (descriptor_heap
+ * admission): the tex table builder must not reinterpret a noted
+ * set's bytes as a descriptor heap when no binding extent matches
+ * a dynamic slot; only an un-noted heap constant buffer resolves
+ * its dynamic count from the heap extent. */
+bool lp_lgpu_desc_set_noted(const void *base);
+
+/* Texture-functions registry (descriptor_heap admission): every
+ * lp_texture_functions record llvmpipe registers is noted here by
+ * pointer, and forgotten when its sampler matrix is destroyed.
+ * A descriptor-heap dynamic run publishes every stride position
+ * in the heap as a descriptor of the slot's kind, so a position
+ * holding another kind's bytes (or a gap) carries a functions
+ * field that is not a functions record at all; the builder
+ * validates the field by pointer membership in this registry --
+ * never by dereferencing it -- and publishes the null entry for
+ * a position that fails. */
+void lp_lgpu_note_texture_functions(const void *functions);
+void lp_lgpu_forget_texture_functions(const void *functions);
+bool lp_lgpu_texture_functions_known(const void *functions);
+
 /* Pointer-struct notes: a driver-built struct whose fields hold
  * host pointers the native path dereferences directly (the
  * trace-rays command struct lvp builds for its internal dispatch:

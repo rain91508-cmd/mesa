@@ -22,6 +22,7 @@
  */
 
 #include "lp_context.h"
+#include "lp_lgpu.h"
 #include "lp_texture_handle.h"
 #include "lp_screen.h"
 
@@ -346,6 +347,7 @@ llvmpipe_sampler_matrix_destroy(struct llvmpipe_screen *screen)
          free(texture->fetch_functions);
 
       free(texture->image_functions);
+      lp_lgpu_forget_texture_functions(texture);
       free(texture);
    }
    free(matrix->textures);
@@ -1393,6 +1395,11 @@ llvmpipe_register_texture(struct lp_sampler_matrix *matrix, struct lp_texture_ha
          if (!entry->image_functions[image_op])
             entry->image_functions[image_op] = compile_image_function(matrix, &state->static_state, image_op);
    }
+
+   /* LGPU descriptor-heap publish validation notes every
+    * functions record by pointer (lp_lgpu.h); a no-op when the
+    * sim is disabled. */
+   lp_lgpu_note_texture_functions(entry);
 }
 
 static void

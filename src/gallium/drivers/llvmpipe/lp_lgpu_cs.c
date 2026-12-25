@@ -257,6 +257,10 @@ lp_lgpu_cs_func(const void *prog_,
          if (!gpu)
             publish_failed = true;
       }
+      if (getenv("LGPU_DEBUG"))
+         fprintf(stderr, "lp_lgpu: CS CB%u host %p bytes %zu gpu "
+                         "0x%x failed %d\n", i, (const void *)host,
+                 bytes, gpu, publish_failed);
       params[LGPU_PARAM_CS_CONST_BASE_W + i] = gpu;
       /* Robust-access bound for the index address form: the
        * same num_elements (32-bit units) the descriptor form
