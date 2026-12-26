@@ -5410,8 +5410,18 @@ cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
       /* A bool element occupies one byte in memory. */
       const unsigned elem_bytes = bs == 1 ? 1 : bs / 8;
       const unsigned store_bs = bs == 1 ? 8 : bs;
-      if (bs == 1 && LLVMGetIntTypeWidth(LLVMTypeOf(v)) != 8)
-         v = LLVMBuildTrunc(x->bld, v, int_type(x, 8), "");
+      /* Store exactly the element width: a producer value
+       * wider than the element (an i32 lane carrying an i8
+       * result) stored through the element pointer writes
+       * past the element and clobbers its neighbours, and a
+       * narrower one leaves stale upper bytes.  Normalize
+       * here so no producer width mismatch can reach memory,
+       * whatever def it came from. */
+      if (LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMIntegerTypeKind &&
+          LLVMGetIntTypeWidth(LLVMTypeOf(v)) != store_bs)
+         v = LLVMGetIntTypeWidth(LLVMTypeOf(v)) > store_bs
+                ? LLVMBuildTrunc(x->bld, v, int_type(x, store_bs), "")
+                : LLVMBuildZExt(x->bld, v, int_type(x, store_bs), "");
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, addr,
          LLVMConstInt(int_type(x, 32), c * elem_bytes, false),
@@ -5611,8 +5621,12 @@ cs_store_checked(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       }
       const unsigned elem_bytes = bs == 1 ? 1 : bs / 8;
       const unsigned store_bs = bs == 1 ? 8 : bs;
-      if (bs == 1 && LLVMGetIntTypeWidth(LLVMTypeOf(v)) != 8)
-         v = LLVMBuildTrunc(x->bld, v, int_type(x, 8), "");
+      /* Element-width normalization, as in cs_store. */
+      if (LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMIntegerTypeKind &&
+          LLVMGetIntTypeWidth(LLVMTypeOf(v)) != store_bs)
+         v = LLVMGetIntTypeWidth(LLVMTypeOf(v)) > store_bs
+                ? LLVMBuildTrunc(x->bld, v, int_type(x, store_bs), "")
+                : LLVMBuildZExt(x->bld, v, int_type(x, store_bs), "");
       LLVMValueRef in_range = robust_in_range(x, off, c, bs, limit);
       LLVMValueRef a = LLVMBuildAdd(
          x->bld, LLVMBuildAdd(x->bld, base, off, ""),
@@ -9389,6 +9403,27 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildSelect(x->bld, in_range,
                              LLVMBuildFPTrunc(x->bld, t, f32_type(x), ""),
                              a, "");
+         /* The magic add loses the sign of a zero result
+          * (-0 + magic - magic = +0, and -0.4 rounds to +0);
+          * round-to-nearest-even keeps the operand's sign on a
+          * zero result, so blend copysign(r, a) back in where
+          * r == 0 (nonzero results already carry a's sign; the
+          * zero test is ordered, so NaN keeps its bits).  The
+          * f64 construction (emit_fround_even64) preserves the
+          * sign explicitly and needs no such arm.  An f16 def
+          * arrives widened to f32 here and the epilogue narrows
+          * the corrected -0 to the half pattern. */
+         LLVMValueRef r_zero = LLVMBuildFCmp(
+            x->bld, LLVMRealOEQ, r,
+            LLVMConstReal(f32_type(x), 0.0), "");
+         r = LLVMBuildBitCast(
+            x->bld,
+            emit_blend_int(
+               x, r_zero,
+               LLVMBuildBitCast(x->bld, emit_copysign32(x, r, a),
+                                int_type(x, 32), ""),
+               LLVMBuildBitCast(x->bld, r, int_type(x, 32), "")),
+            f32_type(x), "");
          break;
       }
       case nir_op_fsign: {
@@ -9515,6 +9550,13 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          break;
       }
       case nir_op_bit_count: {
+         /* ctpop returns at the source width, but the def width
+          * is independent (maint9: 32-bit result over an
+          * 8/16/64-bit base); normalize to the def width --
+          * the count is non-negative, so widening zero-extends
+          * and narrowing truncates a value that fits.  Leaving
+          * the source width in the def made consumers and
+          * cs_store read/store the wrong width verbatim. */
          LLVMTypeRef ty[1] = { LLVMTypeOf(a) };
          LLVMValueRef decl = intrinsic_decl(x, "llvm.ctpop", ty, 1);
          if (!decl) { xlate_fail(x, "ctpop unavailable"); return; }
@@ -9522,6 +9564,11 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = LLVMBuildCall2(x->bld, LLVMFunctionType(LLVMTypeOf(a), ty, 1,
                                                      false),
                             decl, args, 1, "");
+         const unsigned rw = LLVMGetIntTypeWidth(LLVMTypeOf(r));
+         if (rw < def->bit_size)
+            r = LLVMBuildZExt(x->bld, r, int_type(x, def->bit_size), "");
+         else if (rw > def->bit_size)
+            r = LLVMBuildTrunc(x->bld, r, int_type(x, def->bit_size), "");
          break;
       }
       case nir_op_ufind_msb:
@@ -9550,8 +9597,16 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          LLVMValueRef clz = LLVMBuildCall2(x->bld, fty, decl, args, 2, "");
          r = LLVMBuildSub(x->bld,
                           LLVMConstInt(LLVMTypeOf(a), w - 1, false), clz, "");
-         if (LLVMTypeOf(r) != int_type(x, 32))
-            r = LLVMBuildTrunc(x->bld, r, int_type(x, 32), "");
+         /* Normalize to the def width (32 by the opcode type,
+          * over an 8/16/64-bit source): the result can be -1,
+          * so widening sign-extends -- a trunc to 32 of an
+          * i8/i16 value was invalid IR, and of an i64 value
+          * only accidentally the def width. */
+         const unsigned rw = LLVMGetIntTypeWidth(LLVMTypeOf(r));
+         if (rw < def->bit_size)
+            r = LLVMBuildSExt(x->bld, r, int_type(x, def->bit_size), "");
+         else if (rw > def->bit_size)
+            r = LLVMBuildTrunc(x->bld, r, int_type(x, def->bit_size), "");
          break;
       }
       case nir_op_bitfield_reverse: {
@@ -9602,42 +9657,120 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
          r = emit_blend_int(
             x, is_zero,
             LLVMConstInt(LLVMTypeOf(a), ~0ull, false), tz);
-         if (LLVMTypeOf(r) != int_type(x, 32))
-            r = LLVMBuildTrunc(x->bld, r, int_type(x, 32), "");
+         /* Normalize to the def width as in find_msb above:
+          * -1 on the zero input, so widening sign-extends. */
+         const unsigned rw = LLVMGetIntTypeWidth(LLVMTypeOf(r));
+         if (rw < def->bit_size)
+            r = LLVMBuildSExt(x->bld, r, int_type(x, def->bit_size), "");
+         else if (rw > def->bit_size)
+            r = LLVMBuildTrunc(x->bld, r, int_type(x, def->bit_size), "");
          break;
       }
       case nir_op_umul_high:
       case nir_op_imul_high: {
          /* The high half of the widening multiply, computed at
           * twice the operand width and shifted down -- gallivm's
-          * construction.  Only the 32-bit form is carried: at 64
-          * bits the widening multiply is an i128 libcall
-          * (__multi3) on this target. */
-         if (LLVMGetIntTypeWidth(LLVMTypeOf(a)) != 32) {
-            xlate_fail(x, "mul_high outside 32-bit subset");
+          * construction.  8/16-bit operands extend to 32 bits,
+          * where the full product fits exactly, and the high
+          * half is the product shifted down by the operand
+          * width.  At 64 bits the widening multiply would be an
+          * i128 libcall (__multi3) on this target, so the high
+          * half is decomposed over 32-bit halves (each partial
+          * product is an i64 multiply of zero-extended halves,
+          * which the backend expands without a libcall), with
+          * the standard sign correction for the signed form:
+          * hi_s = hi_u - (a < 0 ? b : 0) - (b < 0 ? a : 0). */
+         const unsigned w = alu->src[0].src.ssa->bit_size;
+         const bool sign = op == nir_op_imul_high;
+         /* Operands at exactly the operand width, whatever
+          * lane form the producer left them in. */
+         if (LLVMGetIntTypeWidth(LLVMTypeOf(a)) != w)
+            a = LLVMGetIntTypeWidth(LLVMTypeOf(a)) > w
+                   ? LLVMBuildTrunc(x->bld, a, int_type(x, w), "")
+                   : LLVMBuildZExt(x->bld, a, int_type(x, w), "");
+         if (LLVMGetIntTypeWidth(LLVMTypeOf(b)) != w)
+            b = LLVMGetIntTypeWidth(LLVMTypeOf(b)) > w
+                   ? LLVMBuildTrunc(x->bld, b, int_type(x, w), "")
+                   : LLVMBuildZExt(x->bld, b, int_type(x, w), "");
+         if (w == 64) {
+            LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
+            LLVMTypeRef i32 = int_type(x, 32);
+            LLVMValueRef a0 = LLVMBuildZExt(
+               x->bld, LLVMBuildTrunc(x->bld, a, i32, ""), i64, "");
+            LLVMValueRef b0 = LLVMBuildZExt(
+               x->bld, LLVMBuildTrunc(x->bld, b, i32, ""), i64, "");
+            LLVMValueRef a1 = LLVMBuildLShr(
+               x->bld, a, LLVMConstInt(i64, 32, false), "");
+            LLVMValueRef b1 = LLVMBuildLShr(
+               x->bld, b, LLVMConstInt(i64, 32, false), "");
+            LLVMValueRef p0 = LLVMBuildMul(x->bld, a0, b0, "");
+            LLVMValueRef p1 = LLVMBuildMul(x->bld, a0, b1, "");
+            LLVMValueRef p2 = LLVMBuildMul(x->bld, a1, b0, "");
+            LLVMValueRef p3 = LLVMBuildMul(x->bld, a1, b1, "");
+            LLVMValueRef mask = LLVMConstInt(i64, 0xFFFFFFFFull, false);
+            LLVMValueRef carry = LLVMBuildLShr(
+               x->bld,
+               LLVMBuildAdd(
+                  x->bld,
+                  LLVMBuildAdd(
+                     x->bld,
+                     LLVMBuildLShr(x->bld, p0,
+                                   LLVMConstInt(i64, 32, false), ""),
+                     LLVMBuildAnd(x->bld, p1, mask, ""), ""),
+                  LLVMBuildAnd(x->bld, p2, mask, ""), ""),
+               LLVMConstInt(i64, 32, false), "");
+            r = LLVMBuildAdd(
+               x->bld,
+               LLVMBuildAdd(
+                  x->bld,
+                  LLVMBuildAdd(x->bld, p3,
+                               LLVMBuildLShr(x->bld, p1,
+                                             LLVMConstInt(i64, 32, false),
+                                             ""), ""),
+                  LLVMBuildLShr(x->bld, p2,
+                                LLVMConstInt(i64, 32, false), ""), ""),
+               carry, "");
+            if (sign) {
+               LLVMValueRef na = LLVMBuildAShr(
+                  x->bld, a, LLVMConstInt(i64, 63, false), "");
+               LLVMValueRef nb = LLVMBuildAShr(
+                  x->bld, b, LLVMConstInt(i64, 63, false), "");
+               r = LLVMBuildSub(
+                  x->bld,
+                  LLVMBuildSub(x->bld, r,
+                               LLVMBuildAnd(x->bld, b, na, ""), ""),
+                  LLVMBuildAnd(x->bld, a, nb, ""), "");
+            }
+            break;
+         }
+         if (w != 8 && w != 16 && w != 32) {
+            xlate_fail(x, "mul_high outside carried widths");
             return;
          }
-         LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
-         const bool sign = op == nir_op_imul_high;
-         LLVMValueRef ea = sign ? LLVMBuildSExt(x->bld, a, i64, "")
-                                : LLVMBuildZExt(x->bld, a, i64, "");
-         LLVMValueRef eb = sign ? LLVMBuildSExt(x->bld, b, i64, "")
-                                : LLVMBuildZExt(x->bld, b, i64, "");
+         const unsigned pw = w == 32 ? 64 : 32;
+         LLVMTypeRef pty = int_type(x, pw);
+         LLVMValueRef ea = sign ? LLVMBuildSExt(x->bld, a, pty, "")
+                                : LLVMBuildZExt(x->bld, a, pty, "");
+         LLVMValueRef eb = sign ? LLVMBuildSExt(x->bld, b, pty, "")
+                                : LLVMBuildZExt(x->bld, b, pty, "");
          LLVMValueRef prod = LLVMBuildMul(x->bld, ea, eb, "");
          LLVMValueRef hi = sign
             ? LLVMBuildAShr(x->bld, prod,
-                            LLVMConstInt(i64, 32, false), "")
+                            LLVMConstInt(pty, w, false), "")
             : LLVMBuildLShr(x->bld, prod,
-                            LLVMConstInt(i64, 32, false), "");
-         r = LLVMBuildTrunc(x->bld, hi, int_type(x, 32), "");
+                            LLVMConstInt(pty, w, false), "");
+         r = LLVMBuildTrunc(x->bld, hi, int_type(x, w), "");
          break;
       }
       case nir_op_isign: {
-         /* Compute at the def's width where it exceeds the i32
-          * lane: an i32 -1 zero-extended into a 64-bit slot is
-          * 0x00000000FFFFFFFF, not -1.  At and below 32 bits the
-          * i32 result truncates back exactly on reload/store. */
-         LLVMTypeRef rty = int_type(x, def->bit_size == 64 ? 64 : 32);
+         /* Compute at the def's own width: an i32 -1 in a
+          * 64-bit slot zero-extends to 0x00000000FFFFFFFF, and
+          * in an 8/16-bit def it is read verbatim by widening
+          * consumers (u2u32 zero-extending an already-i32 -1 is
+          * the identity, not 0x0000FFFF) and stored at the
+          * wrong width by cs_store.  The def width is the
+          * source width for this op. */
+         LLVMTypeRef rty = int_type(x, def->bit_size);
          LLVMValueRef zero = LLVMConstInt(LLVMTypeOf(a), 0, false);
          LLVMValueRef gt = LLVMBuildZExt(
             x->bld, LLVMBuildICmp(x->bld, LLVMIntSGT, a, zero, ""),
@@ -9705,6 +9838,22 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
                           LLVMConstInt(LLVMTypeOf(a), 0, false), ""),
             int_type(x, 32), "");
          break;
+      case nir_op_b2b32:
+         /* The 32-bit bool form: native gallivm sign-extends
+          * the i1, so true is 0xFFFFFFFF, not 1 -- bitwise
+          * consumers (the RT traversal and memory-model shared
+          * bool stores) depend on the all-ones pattern.  With
+          * lane bools carried as clean 0/1 that is
+          * sub(0, zext(a != 0)), not the identity. */
+         r = LLVMBuildSub(
+            x->bld, LLVMConstInt(int_type(x, 32), 0, false),
+            LLVMBuildZExt(
+               x->bld,
+               LLVMBuildICmp(x->bld, LLVMIntNE, a,
+                             LLVMConstInt(LLVMTypeOf(a), 0, false), ""),
+               int_type(x, 32), ""),
+            "");
+         break;
       default:
          xlate_fail(x, "alu op outside S2 subset");
          return;
@@ -9712,6 +9861,31 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       if (!r) {
          xlate_fail(x, "alu lowering failed");
          return;
+      }
+      if (!out_float && def->bit_size != 1 &&
+          LLVMGetTypeKind(LLVMTypeOf(r)) == LLVMIntegerTypeKind &&
+          LLVMGetIntTypeWidth(LLVMTypeOf(r)) != def->bit_size) {
+         /* Width-normalization class guard: a def's components
+          * are consumed verbatim (def_comp_as returns the
+          * producer value; only the slotted reload truncates),
+          * so an integer result must leave this switch at
+          * exactly the def width -- producers that compute at
+          * the source or lane width instead (bit_count over a
+          * narrower/wider base, isign/find_msb/find_lsb at i32,
+          * ineg/inot masked in an i32 lane) otherwise corrupt
+          * widening consumers and cs_store's element width.
+          * Those cases normalize in place where the extension
+          * kind is op-specific (sign for find_msb/find_lsb);
+          * this guard keeps the class dead for any producer
+          * that forgets: trunc when wider, zext when narrower.
+          * 1-bit defs are excluded (i32 0/1 lanes by design),
+          * as are float results (f16 narrows just below). */
+         const unsigned rw = LLVMGetIntTypeWidth(LLVMTypeOf(r));
+         r = rw > def->bit_size
+                ? LLVMBuildTrunc(x->bld, r, int_type(x, def->bit_size),
+                                 "")
+                : LLVMBuildZExt(x->bld, r, int_type(x, def->bit_size),
+                                "");
       }
       if (def->bit_size == 16 && out_float &&
           LLVMTypeOf(r) == f32_type(x)) {
