@@ -51,6 +51,18 @@ extern int lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
                                 float *tess_outer, float *tess_inner,
                                 uint32_t patch_vertices_in,
                                 unsigned view_id);
+extern bool lp_lgpu_tcs_variant_supported(const void *nir,
+                                          const void *info,
+                                          unsigned vertices_out);
+extern void lp_lgpu_tcs_set_install_facts(void *prog,
+                                          const void *nir,
+                                          const void *info,
+                                          unsigned vertices_out);
+extern int lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
+                                float inputs[32][NUM_TCS_INPUTS][TGSI_NUM_CHANNELS],
+                                float outputs[32][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS],
+                                uint32_t prim_id, uint32_t patch_vertices_in,
+                                unsigned view_id);
 extern bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                                 const struct lp_jit_resources *resources,
                                 struct vertex_header *io,
@@ -3318,6 +3330,7 @@ draw_tcs_llvm_create_variant(struct draw_llvm *llvm,
       return NULL;
 
    variant->shader = shader;
+   variant->lgpu_prog = NULL; /* variant is not zero-initialized */
 
    snprintf(module_name, sizeof(module_name), "draw_llvm_tcs_variant%u",
             variant->shader->variants_created);
@@ -3354,6 +3367,37 @@ draw_tcs_llvm_create_variant(struct draw_llvm *llvm,
    variant->jit_func = (draw_tcs_jit_func)
       gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
 
+   if (lp_lgpu_sim_enabled() &&
+       llvm->draw->tcs.tess_ctrl_shader->state.type == PIPE_SHADER_IR_NIR &&
+       lp_lgpu_tcs_variant_supported(
+          llvm->draw->tcs.tess_ctrl_shader->state.ir.nir,
+          &llvm->draw->tcs.tess_ctrl_shader->info,
+          shader->base.vertices_out)) {
+      /* Stage execution landing 2: install the TCS sim shim
+       * only when the gate admits the variant (it mirrors the
+       * translator subset; refusals are censused LGPU-GATE and
+       * keep the native JIT) and the real shader's NIR
+       * translated; otherwise keep the native JIT. The native
+       * function is retained in the program for publish-refusal
+       * fallback, gated on defect-8 safety in the shim. The VS
+       * feeding this TCS may still run native (its gate refuses
+       * has_gs_or_tes); that widening is a separate item, and
+       * the tessellator stays host fixed-function. */
+      void *prog = lp_lgpu_translate_nir(
+         llvm->draw->tcs.tess_ctrl_shader->state.ir.nir,
+         1 /* MESA_SHADER_TESS_CTRL */);
+      if (prog) {
+         lp_lgpu_vs_set_native_jit(prog, (void *)variant->jit_func);
+         lp_lgpu_tcs_set_install_facts(
+            prog,
+            llvm->draw->tcs.tess_ctrl_shader->state.ir.nir,
+            &llvm->draw->tcs.tess_ctrl_shader->info,
+            shader->base.vertices_out);
+         variant->lgpu_prog = prog;
+         variant->jit_func = lp_lgpu_tcs_jit_func;
+      }
+   }
+
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
                                            &cached,
@@ -3373,6 +3417,10 @@ draw_tcs_llvm_destroy_variant(struct draw_tcs_llvm_variant *variant)
       debug_printf("Deleting TCS variant\n");
 
    gallivm_destroy(variant->gallivm);
+   if (variant->lgpu_prog) {
+      extern void lp_lgpu_program_destroy(void *prog);
+      lp_lgpu_program_destroy(variant->lgpu_prog);
+   }
    FREE(variant->function_name);
    FREE(variant);
 }

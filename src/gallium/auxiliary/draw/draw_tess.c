@@ -147,6 +147,10 @@ llvm_store_tcs_output(struct draw_context *draw,
 static void
 llvm_tcs_run(struct draw_context *draw, uint32_t prim_id)
 {
+   if (draw->tcs.current_variant->lgpu_prog) {
+      extern void lp_lgpu_tcs_prepare(const void *prog);
+      lp_lgpu_tcs_prepare(draw->tcs.current_variant->lgpu_prog);
+   }
    draw->tcs.current_variant->jit_func(&draw->llvm->jit_resources[MESA_SHADER_TESS_CTRL],
                                        draw->tcs.tcs_input->data, draw->tcs.tcs_output->data, prim_id,
                                        draw->pt.vertices_per_patch, draw->pt.user.viewid);

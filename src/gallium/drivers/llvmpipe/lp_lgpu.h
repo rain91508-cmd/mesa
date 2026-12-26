@@ -20,6 +20,7 @@
 struct draw_context;
 struct draw_llvm_variant_key;
 struct draw_tes_llvm_variant_key;
+struct draw_tcs_llvm_variant_key;
 struct nir_shader;
 struct tgsi_shader_info;
 struct draw_vs_jit_context;
@@ -107,7 +108,7 @@ bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                          unsigned draw_id, unsigned view_id);
 
 /* ------------------------------------------------------------------ */
-/* Stage execution common + TES side (lp_lgpu_stages.c, stage        */
+/* Stage execution common + TES/TCS side (lp_lgpu_stages.c, stage        */
 /* execution landing 1, diag-stages.md sections 1-2). The common     */
 /* pieces are the draw-stage shim machinery TES shares with VS:     */
 /* param publication from lp_jit_resources, the per-lane stack       */
@@ -219,6 +220,32 @@ int lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
                          const float *tess_coord_y,
                          const float *tess_outer,
                          const float *tess_inner,
+                         unsigned patch_vertices_in,
+                         unsigned view_id);
+
+/* TCS side (stage execution landing 2): install gate + facts
+ * + jit func, mirroring the TES side. The gate mirrors the
+ * translator subset (slot caps against the native input array
+ * width, IO forms, subgroup / derivative / ray-query / demote
+ * shapes, unserved system values); compact IO and dynamic IO
+ * offsets are admitted (channel-linear patch addressing).
+ * vertices_out is the shader's patch output vertex count
+ * (draw_tess_ctrl_shader.vertices_out). */
+bool lp_lgpu_tcs_variant_supported(const struct nir_shader *nir,
+                                   const struct tgsi_shader_info *info,
+                                   unsigned vertices_out);
+void lp_lgpu_tcs_set_install_facts(void *prog,
+                                   const struct nir_shader *nir,
+                                   const struct tgsi_shader_info *info,
+                                   unsigned vertices_out);
+/* Call-site hook (draw_tess.c): stash the variant's translated
+ * program (thread-local) immediately before jit_func runs, the
+ * TES prepare pattern. */
+void lp_lgpu_tcs_prepare(const void *prog);
+int lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
+                         float inputs[32][48][4],
+                         float outputs[32][80][4],
+                         unsigned prim_id,
                          unsigned patch_vertices_in,
                          unsigned view_id);
 

@@ -192,7 +192,7 @@ struct lp_lgpu_as_slot {
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
-   unsigned stage;           /**< MESA_SHADER_* (VS/FS/CS/TES admitted) */
+   unsigned stage;           /**< MESA_SHADER_* (VS/FS/CS/TES/TCS admitted) */
    /** Entry frame size in bytes: the total sp adjustment of the
     * compiled entry prologue, measured at codegen (see
     * lp_lgpu_nir.c). Bounded by LP_LGPU_CS_FRAME_MAX for CS,
@@ -261,7 +261,7 @@ struct lp_lgpu_program {
     * launches already make -- instead of dropping the tile.
     * Stored untyped: this header does not include lp_jit.h. */
    void *fs_native_jit[2];
-   /* Draw-stage (VS/TES): the variant's native JIT function,
+   /* Draw-stage (VS/TES/TCS): the variant's native JIT function,
     * retained by the install site (draw_llvm.c) before it
     * overwrites jit_func with the shim. A publish refusal (or
     * another pre-execution shim refusal) falls back to the
@@ -290,6 +290,18 @@ struct lp_lgpu_program {
    bool tes_clamp_color;
    uint64_t tes_color_mask;
    bool tes_prim_triangles;
+   /* TCS install facts (stage execution landing 2), captured
+    * by lp_lgpu_tcs_set_install_facts() in lp_lgpu_stages.c:
+    * translator-slot -> draw-slot maps (identity, as TES;
+    * -1 = unclaimed), the patch output vertex count (the warp
+    * lane count), and the declared shared-memory size from
+    * the NIR info (the shim zeroes its SLM buffer when
+    * nonzero). nr_input_slots / nr_output_slots carry the
+    * declared TCS slot counts. */
+   int tcs_in_map[64];
+   int tcs_out_map[64];
+   unsigned tcs_vertices_out;
+   unsigned tcs_shared_size;
    /* The program dereferences a global address whose value is
     * not derived from a driver-published constant-buffer base
     * (load/store/global_atomic address chain with no
