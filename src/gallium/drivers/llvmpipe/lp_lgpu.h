@@ -288,14 +288,35 @@ int lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
                         unsigned invocation_id,
                         unsigned view_id);
 
-/* Compute side (lp_lgpu_cs.c, S4). Called from cs_exec_fn instead
+/* Mesh side (stage execution landing 4): install gate + facts
+ * in lp_lgpu_stages.c, mirroring the GS side; execution reuses
+ * the compute shim below (lp_lgpu_cs_func runs a mesh program
+ * as a workgroup and converts its output array into the native
+ * io layout). The gate mirrors the translator subset (slot
+ * cap, IO forms, output-count/payload caps, derivative /
+ * ray-query / demote shapes, unserved system values); compact
+ * IO, dynamic IO offsets, per-vertex/per-primitive outputs,
+ * primitive indices/cull, clip/cull-distance / layer /
+ * viewport-index slots, shared/barrier/subgroup (workgroup
+ * stage, as CS) and task-payload reads are admitted. The task
+ * stage itself still runs native and writes the payload record
+ * the mesh shim registers. */
+bool lp_lgpu_mesh_variant_supported(const struct nir_shader *nir);
+void lp_lgpu_mesh_set_install_facts(void *prog,
+                                    const struct nir_shader *nir);
+
+/* Compute side (lp_lgpu_cs.c, S4; mesh workgroups since stage
+ * execution landing 4). Called from cs_exec_fn instead
  * of the variant's JIT function when the variant carries a
  * translated program; the argument list mirrors lp_jit_cs_func
  * with the program prepended. Returns false when the launch is
  * refused (the program's tex tables cannot be published for these
  * resources, or the shim could not allocate its state): the
  * caller then runs the workgroup through the native JIT
- * function. */
+ * function. For a mesh program the refusal is defect-8-gated
+ * inside the shim: native only when the program does not
+ * dereference app GPU-form addresses, else zero output counts
+ * and true (the accounted refusal), never native. */
 /* ------------------------------------------------------------------ */
 /* GPU address-space registry (ISA spec section 6; Landing 1).       */
 /*                                                                   */

@@ -1407,13 +1407,30 @@ generate_variant(struct llvmpipe_context *lp,
 
    /* LGPU sim (S4): translate compute shaders to Xlgpu; on success
     * cs_exec_fn runs the program in the interpreter instead of the
-    * JIT function. Mesh/task variants share this generation path
-    * and are not translated. */
+    * JIT function. Mesh variants share this generation path and
+    * translate behind the install gate (stage execution landing
+    * 4): gate refusals keep the native JIT with an LGPU-GATE
+    * census line, never a counted decline. Task variants still
+    * run native -- task execution is sequenced after mesh, and
+    * the native task stage writes the payload record the mesh
+    * shim registers. */
    if (lp_lgpu_sim_enabled() && sh_type == MESA_SHADER_COMPUTE) {
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(nir, MESA_SHADER_COMPUTE);
       if (prog)
          variant->lgpu_prog = prog;
+   } else if (lp_lgpu_sim_enabled() && sh_type == MESA_SHADER_MESH &&
+              lp_lgpu_mesh_variant_supported(nir)) {
+      struct lp_lgpu_program *prog =
+         lp_lgpu_translate_nir(nir, MESA_SHADER_MESH);
+      if (prog) {
+         lp_lgpu_mesh_set_install_facts(prog, nir);
+         /* Retain the native JIT for the shim's defect-8-gated
+          * publish-refusal fallback. */
+         lp_lgpu_program_set_native_jit(prog,
+                                        variant->jit_function);
+         variant->lgpu_prog = prog;
+      }
    }
 
    if (needs_caching) {
@@ -1748,7 +1765,10 @@ cs_exec_fn(void *init_data, int iter_idx, struct lp_cs_local_mem *lmem)
          return;
       /* The LGPU shim refused this launch (its tex tables cannot
        * be published for these resources): fall through to the
-       * native JIT function for this workgroup. */
+       * native JIT function for this workgroup. A mesh program
+       * reaches here only when the shim judged native fallback
+       * defect-8-safe; otherwise it zero-counts and returns
+       * true instead. */
    }
    variant->jit_function(&job_info->current->jit_context,
                          &job_info->current->jit_resources,

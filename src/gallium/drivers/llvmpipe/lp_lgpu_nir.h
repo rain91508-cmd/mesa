@@ -192,7 +192,7 @@ struct lp_lgpu_as_slot {
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
-   unsigned stage;           /**< MESA_SHADER_* (VS/FS/CS/TES/TCS/GS admitted) */
+   unsigned stage;           /**< MESA_SHADER_* (VS/FS/CS/TES/TCS/GS/MESH admitted) */
    /** Entry frame size in bytes: the total sp adjustment of the
     * compiled entry prologue, measured at codegen (see
     * lp_lgpu_nir.c). Bounded by LP_LGPU_CS_FRAME_MAX for CS,
@@ -326,6 +326,28 @@ struct lp_lgpu_program {
    unsigned gs_num_vertex_streams;
    bool gs_clamp_color;
    uint64_t gs_color_mask;
+   /* Mesh install facts (stage execution landing 4), captured by
+    * lp_lgpu_mesh_set_install_facts() in lp_lgpu_stages.c from
+    * the NIR info at install: translator-slot -> draw-slot map
+    * (identity, as TES/TCS/GS; -1 = unclaimed), which claimed
+    * slots are per-primitive (bit per slot), the lowest
+    * per-primitive slot (the native mesh_convert_to_aos
+    * subtraction; -1 = none), the per-vertex/per-primitive
+    * output counts in the native outputs_written arithmetic
+    * (the io record geometry llvmpipe_draw_mesh_tasks sizes),
+    * the declared max vertices/primitives out, and the task
+    * payload size the mesh shader declares (the payload record
+    * the shim registers is 12 + this many bytes; the task stage
+    * itself still runs native and writes that record).
+    * nr_output_slots carries the declared mesh slot extent. */
+   int mesh_out_map[64];
+   uint64_t mesh_per_prim_mask;
+   int mesh_first_per_prim;
+   unsigned mesh_per_vert_count;
+   unsigned mesh_per_prim_count;
+   unsigned mesh_max_vertices_out;
+   unsigned mesh_max_primitives_out;
+   unsigned mesh_payload_size;
    /* The program dereferences a global address whose value is
     * not derived from a driver-published constant-buffer base
     * (load/store/global_atomic address chain with no
@@ -370,10 +392,29 @@ bool lp_lgpu_debug_enabled(void);
 #define LP_LGPU_GS_STATE_PRIMS_W 13   /* + stream: emitted prims */
 #define LP_LGPU_GS_STATE_PRIM_LENGTHS_W 17
 
+/* Mesh state record (stage execution landing 4): the a3 record
+ * the translator's set_vertex_and_primitive_count and task
+ * payload carriage and the CS-family shim share. All words u32.
+ * The shim initializes payload addr/size and the maxima per
+ * workgroup (counts zero); the translator stores the counts in
+ * program order; the shim reads them back after the workgroup
+ * to convert the a2 output array into the native io layout.
+ * The payload address is the GPU address of the payload record
+ * (grid xyz in words 0..2, payload data at +12, the native
+ * llvmpipe_draw_mesh_tasks layout); no host pointer is ever
+ * published to the shader. */
+#define LP_LGPU_MESH_STATE_VERT_COUNT_W 0
+#define LP_LGPU_MESH_STATE_PRIM_COUNT_W 1
+#define LP_LGPU_MESH_STATE_PAYLOAD_W 2
+#define LP_LGPU_MESH_STATE_PAYLOAD_SIZE_W 3
+#define LP_LGPU_MESH_STATE_MAX_VERT_W 4
+#define LP_LGPU_MESH_STATE_MAX_PRIM_W 5
+#define LP_LGPU_MESH_STATE_WORDS 6
+
 /* Translate NIR for stage (MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT,
- * MESA_SHADER_COMPUTE, MESA_SHADER_TESS_EVAL, MESA_SHADER_TESS_CTRL
- * or MESA_SHADER_GEOMETRY; other stages decline by name -- mesh/task
- * execution is sequenced after GS).
+ * MESA_SHADER_COMPUTE, MESA_SHADER_TESS_EVAL, MESA_SHADER_TESS_CTRL,
+ * MESA_SHADER_GEOMETRY or MESA_SHADER_MESH; other stages decline
+ * by name -- task execution is sequenced after mesh).
  * Returns NULL when the shader uses anything outside the implemented
  * subset;
  * the NIR passed in is never modified (translation works on a clone). */

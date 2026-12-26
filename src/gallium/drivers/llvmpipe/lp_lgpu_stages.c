@@ -4,7 +4,9 @@
  * 2026-12-26; design diag-stages.md sections 1-2) + TCS
  * (tessellation control) shim (landing 2, diag-stages.md
  * section 3) + GS (geometry) shim (landing 3, diag-stages.md
- * section 4).
+ * section 4) + mesh install gate/facts (landing 4,
+ * diag-stages.md section 5; mesh execution reuses the compute
+ * shim in lp_lgpu_cs.c).
  *
  * The common pieces are what the draw-stage shims share: param
  * publication from lp_jit_resources (extracted from the VS shim,
@@ -2149,4 +2151,292 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
    free(pub.heap_copy);
    free(pub.rt_copy);
    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mesh install gate + facts (stage execution landing 4).             */
+/* ------------------------------------------------------------------ */
+
+/* Mesh execution reuses the compute shim (lp_lgpu_cs.c): the
+ * workgroup runs on the CS scheduler/SLM/barrier machinery, the
+ * translator stores per-vertex/per-primitive outputs into the
+ * a2 output array and the set counts into the a3 state record,
+ * and the shim converts the array into the native io layout
+ * (mesh_convert_to_aos mirror). This file owns only the install
+ * gate and facts, mirroring the GS side. The task stage still
+ * runs native: it writes the payload record the mesh shim
+ * registers for the mesh program's payload reads. */
+
+#define LP_LGPU_MESH_MAX_SLOTS 64
+#define LP_LGPU_MESH_MAX_OUTPUT 1024
+#define LP_LGPU_MESH_MAX_PAYLOAD 16384
+#define LP_LGPU_MESH_MAX_SHARED (64 * 1024)
+
+static bool
+mesh_gate_refuse(const char *reason)
+{
+   lp_lgpu_gate_refused("MESH", reason);
+   return false;
+}
+
+/* IO leaf width check: the translator record form admits
+ * 32/64-bit IO; bool leaves lower to 32-bit stores in
+ * nir_lower_io (the cull-primitive output is the common case)
+ * and ride the same word. 16/8-bit leaves decline in the
+ * translator, so the gate refuses them first -- the FS side
+ * declines 16-bit inputs today as well, so admitting mesh
+ * 16-bit outputs alone would not retire those cases. */
+static bool
+mesh_io_type_ok(const struct glsl_type *type)
+{
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++)
+         if (!mesh_io_type_ok(glsl_get_struct_field(type, i)))
+            return false;
+      return true;
+   }
+   if (glsl_type_is_array(type))
+      return mesh_io_type_ok(glsl_get_array_element(type));
+   switch (glsl_get_base_type(type)) {
+   case GLSL_TYPE_FLOAT:
+   case GLSL_TYPE_DOUBLE:
+   case GLSL_TYPE_INT:
+   case GLSL_TYPE_UINT:
+   case GLSL_TYPE_INT64:
+   case GLSL_TYPE_UINT64:
+   case GLSL_TYPE_BOOL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool
+lp_lgpu_mesh_variant_supported(const struct nir_shader *nir)
+{
+   if (!nir)
+      return mesh_gate_refuse("no-nir");
+   if (nir->info.mesh.nv)
+      return mesh_gate_refuse("nv-mesh");
+   if (nir->info.mesh.max_vertices_out == 0 ||
+       nir->info.mesh.max_vertices_out > LP_LGPU_MESH_MAX_OUTPUT ||
+       nir->info.mesh.max_primitives_out == 0 ||
+       nir->info.mesh.max_primitives_out > LP_LGPU_MESH_MAX_OUTPUT)
+      return mesh_gate_refuse("max-output");
+   if (nir->info.task_payload_size > LP_LGPU_MESH_MAX_PAYLOAD)
+      return mesh_gate_refuse("payload-size");
+   if (nir->info.shared_size > LP_LGPU_MESH_MAX_SHARED)
+      return mesh_gate_refuse("shared-size");
+   nir_foreach_shader_in_variable(var, nir) {
+      (void)var;
+      /* Mesh has no shader inputs; task data is the payload. */
+      return mesh_gate_refuse("shader-input");
+   }
+   /* The io record geometry the shim conversion writes into,
+    * in the native llvmpipe_draw_mesh_tasks arithmetic. The
+    * conversion replicates mesh_convert_to_aos exactly
+    * (per-vertex data[driver_slot], per-primitive
+    * data[slot - first_per_prim]); refuse a layout whose
+    * furthest write would leave the caller's io allocation,
+    * which native would also overrun. */
+   const int per_prim_count =
+      util_bitcount64(nir->info.per_primitive_outputs);
+   const int out_count =
+      util_bitcount64(nir->info.outputs_written);
+   const int per_vert_count = out_count - per_prim_count;
+   if (per_vert_count < 0)
+      return mesh_gate_refuse("io-layout");
+   const size_t vsize =
+      (sizeof(struct vertex_header) +
+       (size_t)per_vert_count * 4 * sizeof(float)) * 8;
+   const size_t psize =
+      ((size_t)per_prim_count * 4 * sizeof(float)) * 8;
+   const size_t prim_offset =
+      vsize * (nir->info.mesh.max_vertices_out + 8);
+   const size_t task_out_size =
+      prim_offset + psize * (nir->info.mesh.max_primitives_out + 8);
+   int first_per_prim = -1;
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.per_primitive &&
+          (first_per_prim < 0 ||
+           (int)var->data.driver_location < first_per_prim))
+         first_per_prim = var->data.driver_location;
+   }
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.per_view)
+         return mesh_gate_refuse("per-view-output");
+      if (!nir_is_arrayed_io(var, nir->info.stage))
+         /* A non-arrayed mesh output: the NV primitive-indices
+          * flat array form, whose index axis is not the
+          * per-primitive row the record form addresses. */
+         return mesh_gate_refuse("non-arrayed-output");
+      const struct glsl_type *type =
+         glsl_get_array_element(var->type);
+      const unsigned slots = nir_variable_count_slots(var, type);
+      if (var->data.driver_location + slots >
+          LP_LGPU_MESH_MAX_SLOTS)
+         return mesh_gate_refuse("io-slot-cap");
+      if (!mesh_io_type_ok(type))
+         return mesh_gate_refuse("io-width");
+      for (unsigned k = 0; k < slots; k++) {
+         const unsigned slot = var->data.driver_location + k;
+         size_t end;
+         if (var->data.per_primitive) {
+            const int aos = (int)slot - first_per_prim;
+            if (aos < 0)
+               return mesh_gate_refuse("io-layout");
+            end = prim_offset +
+                  (size_t)(nir->info.mesh.max_primitives_out - 1) *
+                     psize +
+                  (size_t)aos * 4 * sizeof(float) +
+                  4 * sizeof(float);
+         } else {
+            end = (size_t)(nir->info.mesh.max_vertices_out - 1) *
+                     vsize +
+                  sizeof(struct vertex_header) +
+                  (size_t)slot * 4 * sizeof(float) +
+                  4 * sizeof(float);
+         }
+         if (end > task_out_size)
+            return mesh_gate_refuse("io-layout");
+      }
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return mesh_gate_refuse("no-entrypoint");
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            nir_variable *var =
+               nir_deref_instr_get_variable(deref);
+            if (var && var->data.mode == nir_var_shader_out &&
+                deref->deref_type == nir_deref_type_cast)
+               return mesh_gate_refuse("io-deref-cast");
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+         switch (ii->intrinsic) {
+         /* Shapes the translator declines at mesh. Derivatives
+          * are a fragment/quad concept in this model (the
+          * derivative-group lane permutation is admitted for
+          * tex rho, the derivative intrinsics are not). Ray
+          * query, demote and interlock are FS-only in the
+          * translator subset. Tessellation/fragment/vertex
+          * system values are not served by the mesh shim;
+          * plain load/store_output have no mesh carriage
+          * (outputs are per-vertex/per-primitive array stores);
+          * emit/end-primitive and launch belong to GS/task.
+          * Subgroup, shared, barrier, payload, set-count,
+          * workgroup/draw/view system values are admitted
+          * (workgroup stage, as CS). Refusing these at the
+          * gate keeps them native with a census line instead
+          * of a counted decline in a strict group. */
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddy_coarse:
+         case nir_intrinsic_ddy_fine:
+            return mesh_gate_refuse("derivative");
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_load:
+            return mesh_gate_refuse("ray-query");
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_begin_invocation_interlock:
+         case nir_intrinsic_end_invocation_interlock:
+            return mesh_gate_refuse("demote-interlock");
+         case nir_intrinsic_interp_deref_at_centroid:
+         case nir_intrinsic_interp_deref_at_sample:
+         case nir_intrinsic_interp_deref_at_offset:
+            return mesh_gate_refuse("interp");
+         case nir_intrinsic_load_tess_coord:
+         case nir_intrinsic_load_tess_coord_xy:
+         case nir_intrinsic_load_tess_level_outer:
+         case nir_intrinsic_load_tess_level_inner:
+         case nir_intrinsic_load_tess_level_outer_default:
+         case nir_intrinsic_load_tess_level_inner_default:
+         case nir_intrinsic_load_patch_vertices_in:
+            return mesh_gate_refuse("tess-sysval");
+         case nir_intrinsic_load_invocation_id:
+         case nir_intrinsic_load_primitive_id:
+         case nir_intrinsic_load_instance_id:
+         case nir_intrinsic_load_base_instance:
+         case nir_intrinsic_load_first_vertex:
+         case nir_intrinsic_load_vertex_id:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_helper_invocation:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_mask_in:
+         case nir_intrinsic_load_sample_pos:
+            return mesh_gate_refuse("sysval");
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_load_per_primitive_input:
+         case nir_intrinsic_store_output:
+         case nir_intrinsic_load_output:
+         case nir_intrinsic_store_per_view_output:
+         case nir_intrinsic_load_per_view_output:
+         case nir_intrinsic_emit_vertex:
+         case nir_intrinsic_end_primitive:
+         case nir_intrinsic_launch_mesh_workgroups:
+            return mesh_gate_refuse("stage-intrinsic");
+         default:
+            break;
+         }
+      }
+   }
+   return true;
+}
+
+void
+lp_lgpu_mesh_set_install_facts(void *prog_ptr,
+                               const struct nir_shader *nir)
+{
+   struct lp_lgpu_program *prog = prog_ptr;
+   /* Translator slot -> draw slot map, identity as at
+    * TES/TCS/GS: native mesh_convert_to_aos indexes the output
+    * array by NIR driver_location. The map records exactly the
+    * claimed slots and which of them are per-primitive;
+    * unclaimed slots convert as zero (the io buffer is
+    * caller-zeroed and the shim writes claimed slots only). */
+   prog->mesh_per_prim_mask = 0;
+   prog->mesh_first_per_prim = -1;
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.per_primitive &&
+          (prog->mesh_first_per_prim < 0 ||
+           (int)var->data.driver_location <
+              prog->mesh_first_per_prim))
+         prog->mesh_first_per_prim = var->data.driver_location;
+   }
+   nir_foreach_shader_out_variable(var, nir) {
+      const struct glsl_type *type =
+         nir_is_arrayed_io(var, nir->info.stage)
+            ? glsl_get_array_element(var->type) : var->type;
+      const unsigned slots = nir_variable_count_slots(var, type);
+      for (unsigned k = 0; k < slots; k++) {
+         const unsigned s = var->data.driver_location + k;
+         if (s < LP_LGPU_MESH_MAX_SLOTS) {
+            prog->mesh_out_map[s] = (int)s;
+            if (var->data.per_primitive)
+               prog->mesh_per_prim_mask |= 1ull << s;
+         }
+      }
+   }
+   const int per_prim_count =
+      util_bitcount64(nir->info.per_primitive_outputs);
+   const int out_count =
+      util_bitcount64(nir->info.outputs_written);
+   prog->mesh_per_prim_count = per_prim_count;
+   prog->mesh_per_vert_count =
+      out_count > per_prim_count ? out_count - per_prim_count : 0;
+   prog->mesh_max_vertices_out = nir->info.mesh.max_vertices_out;
+   prog->mesh_max_primitives_out =
+      nir->info.mesh.max_primitives_out;
+   prog->mesh_payload_size = nir->info.task_payload_size;
 }
