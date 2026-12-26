@@ -240,24 +240,48 @@ lgpu_reg_find(const uint8_t *host)
    return lgpu_reg_find_range(host, 0);
 }
 
-/* Assign-or-return the GPU address of a host range. With out_e,
- * also returns the registry entry the address belongs to (the full
- * registered extent, which may extend beyond the requested range).
- * Returns 0 when no address can be assigned. */
+/* Assign-or-return the GPU address of a host range. With
+ * out_host/out_size, also returns the registered region the
+ * address belongs to (the full registered extent, which may
+ * extend beyond the requested range), copied out under the lock:
+ * the entry array reallocs as it grows, so an entry pointer
+ * escaping the lock is a use-after-free under concurrent
+ * launches (L5 poison hole).  Returns 0 when no address can be
+ * assigned.
+ *
+ * Earliest-containing wins (audit, L5): entries are never
+ * invalidated, so under host-address reuse an assign can return
+ * a GPU address first handed out for a freed range now naming
+ * the reused bytes.  That is byte-correct for the live range
+ * (the region maps to the current host bytes at the same
+ * offset) and it is what keeps one host object at one GPU
+ * address for descriptor/BDA equality; switching to
+ * latest-containing would move a live object's address as
+ * overlapping registrations arrive.  The residual hazard is a
+ * stale embedded GPU address (shadow word, SBT, AS instance)
+ * aliasing whatever reused its host range -- no registry-local
+ * fix exists without invalidation hooks on free, which the
+ * allocator paths do not offer; the shadow generation tag
+ * below removes the stale-shadow source, and the debug log at
+ * the overlap-new-entry path marks reuse onsets. */
 static uint32_t
 lgpu_reg_assign(const uint8_t *host, size_t size,
-                const struct lgpu_reg_entry **out_e)
+                const uint8_t **out_host, uint32_t *out_size)
 {
-   if (out_e)
-      *out_e = NULL;
+   if (out_host)
+      *out_host = NULL;
+   if (out_size)
+      *out_size = 0;
    if (!host)
       return 0;
    simple_mtx_lock(&lgpu_reg_lock);
    {
       struct lgpu_reg_entry *e = lgpu_reg_find_range(host, size);
       if (e) {
-         if (out_e)
-            *out_e = e;
+         if (out_host)
+            *out_host = e->host;
+         if (out_size)
+            *out_size = e->size;
          const uint32_t gpu = e->gpu + (uint32_t)(host - e->host);
          simple_mtx_unlock(&lgpu_reg_lock);
          return gpu;
@@ -283,8 +307,10 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
             if (new_last > old_last)
                lgpu_reg_index_pages((uint32_t)(e - lgpu_reg),
                                     old_last + 1, new_last);
-            if (out_e)
-               *out_e = e;
+            if (out_host)
+               *out_host = e->host;
+            if (out_size)
+               *out_size = e->size;
             const uint32_t gpu = e->gpu + off;
             simple_mtx_unlock(&lgpu_reg_lock);
             return gpu;
@@ -295,6 +321,18 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
       simple_mtx_unlock(&lgpu_reg_lock);
       return 0;
    }
+   if (e && lgpu_debug_enabled())
+      /* A containing entry exists but cannot cover the range and
+       * is not the growable tail: a new overlapping entry is
+       * about to be registered.  Under host reuse this is the
+       * onset shape (a stale small range inside a live larger
+       * object); earliest-containing keeps naming the stale
+       * entry for subranges it covers. */
+      fprintf(stderr, "lp_lgpu: registry overlap: host %p size "
+                      "%zu inside entry host %p size %u gpu "
+                      "0x%x, registering new entry\n",
+              (const void *)host, size, (const void *)e->host,
+              e->size, e->gpu);
    const uint32_t gpu = lgpu_reg_next;
    const uint32_t span = lgpu_align_up((uint32_t)size, LP_LGPU_GPU_ALIGN);
    if (gpu + span >= LP_LGPU_GPU_SPACE_END) {
@@ -321,8 +359,10 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
    e->gpu = gpu;
    lgpu_reg_next = gpu + span;
    lgpu_reg_index_entry((uint32_t)(e - lgpu_reg));
-   if (out_e)
-      *out_e = e;
+   if (out_host)
+      *out_host = e->host;
+   if (out_size)
+      *out_size = e->size;
    simple_mtx_unlock(&lgpu_reg_lock);
    return gpu;
 }
@@ -330,7 +370,7 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
 uint32_t
 lp_lgpu_gpu_addr_for(const void *host_, size_t size)
 {
-   return lgpu_reg_assign((const uint8_t *)host_, size, NULL);
+   return lgpu_reg_assign((const uint8_t *)host_, size, NULL, NULL);
 }
 
 void *
@@ -498,6 +538,14 @@ struct lgpu_desc_set {
    uint8_t *shadow;
    uint32_t shadow_gpu;
    bool shadow_current;
+   /* Generation of the noted state (L5 poison hole): bumped
+    * from a process-wide counter on every mutation (re-note,
+    * buffer/extent note, refusal, size growth), so a shadow
+    * built unlocked from a snapshot installs only if the state
+    * it was built from is still the noted state -- and a set
+    * forgotten and re-noted at the same base never collides
+    * with the previous incarnation's generation. */
+   uint64_t gen;
    bool refused; /**< publish refusal, not a miss (see lp_lgpu.h) */
    void **copies;  /**< retired shadows, freed at forget */
    unsigned n_copies;
@@ -507,6 +555,14 @@ struct lgpu_desc_set {
 static struct lgpu_desc_set *lgpu_desc_sets;
 static unsigned lgpu_desc_n;
 static unsigned lgpu_desc_cap;
+static uint64_t lgpu_desc_gen_next;
+
+/* Caller holds lgpu_reg_lock. */
+static void
+lgpu_desc_bump(struct lgpu_desc_set *s)
+{
+   s->gen = ++lgpu_desc_gen_next;
+}
 
 /* The noted set with this base, or NULL. Caller holds
  * lgpu_reg_lock. */
@@ -548,6 +604,7 @@ lp_lgpu_note_desc_set(const void *base_, size_t size)
    s->n_extents = 0;
    s->shadow_current = false;
    s->refused = false;
+   lgpu_desc_bump(s);
    simple_mtx_unlock(&lgpu_reg_lock);
 }
 
@@ -565,8 +622,10 @@ lp_lgpu_refuse_desc_set(const void *base_, size_t size)
    lp_lgpu_note_desc_set(base, size);
    simple_mtx_lock(&lgpu_reg_lock);
    struct lgpu_desc_set *s = lgpu_desc_find(base);
-   if (s)
+   if (s) {
       s->refused = true;
+      lgpu_desc_bump(s);
+   }
    simple_mtx_unlock(&lgpu_reg_lock);
 }
 
@@ -594,6 +653,7 @@ lp_lgpu_note_desc_buffer(const void *set_base_, size_t byte_off,
       s->notes[pos].data = data;
       s->notes[pos].size = (uint32_t)size;
       s->shadow_current = false;
+      lgpu_desc_bump(s);
       simple_mtx_unlock(&lgpu_reg_lock);
       return;
    }
@@ -615,6 +675,7 @@ lp_lgpu_note_desc_buffer(const void *set_base_, size_t byte_off,
    s->notes[pos].size = (uint32_t)size;
    s->n_notes++;
    s->shadow_current = false;
+   lgpu_desc_bump(s);
    simple_mtx_unlock(&lgpu_reg_lock);
 }
 
@@ -698,6 +759,7 @@ lp_lgpu_note_desc_buffers(const void *set_base_,
    s->n_notes = k;
    s->notes_cap = cap;
    s->shadow_current = false;
+   lgpu_desc_bump(s);
    simple_mtx_unlock(&lgpu_reg_lock);
    free(in);
 }
@@ -729,7 +791,21 @@ lp_lgpu_note_desc_extents(const void *set_base_,
    if (n_in)
       memcpy(s->extents, extents_in, n_in * sizeof(*s->extents));
    s->n_extents = n_in;
+   lgpu_desc_bump(s);
    simple_mtx_unlock(&lgpu_reg_lock);
+}
+
+struct lgpu_extent_cand {
+   int64_t base, end;      /* valid (same-kind) range */
+   int64_t bind_end;       /* whole-binding end, guard bound */
+   uint32_t binding;
+};
+
+static int
+lgpu_extent_cand_cmp(const void *a_, const void *b_)
+{
+   const struct lgpu_extent_cand *a = a_, *b = b_;
+   return a->base < b->base ? -1 : a->base > b->base;
 }
 
 bool
@@ -748,10 +824,15 @@ lp_lgpu_desc_extent_for(const void *set_base_, uint32_t offset,
    struct lgpu_desc_set *s = lgpu_desc_find(set_base);
    if (s && s->n_extents) {
       /* Compatible extents as [base, end) ranges, sorted by base
-       * (note order is binding order, but do not rely on it). */
-      struct { int64_t base, end; } cand[256];
+       * (note order is binding order, but do not rely on it).
+       * Heap-allocated: same-kind run extents of mutable bindings
+       * (L5) can carry a set past the old fixed 256 candidates,
+       * and silently ignoring every extent past that bound would
+       * refuse the whole set. */
+      struct lgpu_extent_cand *cand =
+         malloc(s->n_extents * sizeof(*cand));
       unsigned n_cand = 0;
-      if (s->n_extents <= 256) {
+      if (cand) {
          for (unsigned i = 0; i < s->n_extents; i++) {
             const struct lp_lgpu_desc_extent *e = &s->extents[i];
             if (e->stride != stride || e->planes != 1 ||
@@ -789,33 +870,44 @@ lp_lgpu_desc_extent_for(const void *set_base_, uint32_t offset,
             if ((base - k) % (int64_t)stride != 0)
                continue;
             const int64_t end = base + (int64_t)e->count * stride;
-            if (end <= k)
+            if (end <= k && (int64_t)e->bind_end <= k)
                continue;
-            unsigned j = n_cand++;
-            while (j > 0 && cand[j - 1].base > base) {
-               cand[j] = cand[j - 1];
-               j--;
-            }
-            cand[j].base = base;
-            cand[j].end = end;
+            cand[n_cand].base = base;
+            cand[n_cand].end = end;
+            cand[n_cand].bind_end = (int64_t)e->bind_end +
+               (e->kind == LP_LGPU_EXTENT_COMBINED && !is_image
+                   ? 64 : 0);
+            cand[n_cand].binding = e->binding;
+            n_cand++;
          }
+         qsort(cand, n_cand, sizeof(*cand), lgpu_extent_cand_cmp);
       }
       if (n_cand) {
          /* Cluster from the first reachable extent, extending
           * while the next extent starts within one position of
-          * the cluster end.  A first extent more than 1024
-          * positions past K is not this chain's binding. */
+          * the cluster end or continues the same binding (a
+          * mutable binding's same-kind runs separated by
+          * other-kind elements: the gap positions are inside
+          * the guard bound and publish the null entry).  A
+          * first extent more than 1024 positions past K is not
+          * this chain's binding. */
          const int64_t first = cand[0].base;
          const int64_t bias = first > k
             ? (first - k) / (int64_t)stride : 0;
          if (bias <= 1024) {
-            int64_t cluster_end = cand[0].end;
+            int64_t cluster_end = cand[0].end > cand[0].bind_end
+               ? cand[0].end : cand[0].bind_end;
+            uint32_t last_binding = cand[0].binding;
             unsigned last = 0;
             for (unsigned i = 1; i < n_cand; i++) {
-               if (cand[i].base > cluster_end + (int64_t)stride)
+               if (cand[i].base > cluster_end + (int64_t)stride &&
+                   cand[i].binding != last_binding)
                   break;
                if (cand[i].end > cluster_end)
                   cluster_end = cand[i].end;
+               if (cand[i].bind_end > cluster_end)
+                  cluster_end = cand[i].bind_end;
+               last_binding = cand[i].binding;
                last = i;
             }
             const int64_t guard = (cluster_end - k) / stride;
@@ -834,6 +926,7 @@ lp_lgpu_desc_extent_for(const void *set_base_, uint32_t offset,
             }
          }
       }
+      free(cand);
    }
    simple_mtx_unlock(&lgpu_reg_lock);
    return found;
@@ -935,6 +1028,34 @@ lp_lgpu_texture_functions_known(const void *functions)
    return known;
 }
 
+/* Retired-shadow graveyard (L5 poison audit): forget runs on
+ * the emission/submit thread (heap bind, renote at every
+ * emission, set destroy) while an earlier launch may still be
+ * reading the shadow on a llvmpipe stamp/workgroup thread --
+ * freeing it there is a use-after-free whose reused bytes then
+ * serve as descriptor contents.  Shadows and their retired
+ * copies therefore retire into a bounded FIFO graveyard
+ * instead of being freed; only eviction past the bound frees,
+ * by which point any launch that named the shadow has long
+ * completed (the bound is in forget events, each at least an
+ * emission apart).  Notes/extents are read only under
+ * lgpu_reg_lock or from snapshots, so they still free here. */
+#define LGPU_SHADOW_GRAVEYARD 512
+static void *lgpu_shadow_graveyard[LGPU_SHADOW_GRAVEYARD];
+static unsigned lgpu_shadow_graveyard_next;
+
+/* Caller holds lgpu_reg_lock. */
+static void
+lgpu_shadow_retire(void *shadow)
+{
+   if (!shadow)
+      return;
+   free(lgpu_shadow_graveyard[lgpu_shadow_graveyard_next]);
+   lgpu_shadow_graveyard[lgpu_shadow_graveyard_next] = shadow;
+   lgpu_shadow_graveyard_next =
+      (lgpu_shadow_graveyard_next + 1) % LGPU_SHADOW_GRAVEYARD;
+}
+
 void
 lp_lgpu_forget_desc_set(const void *base_)
 {
@@ -948,9 +1069,9 @@ lp_lgpu_forget_desc_set(const void *base_)
          continue;
       free(s->notes);
       free(s->extents);
-      free(s->shadow);
+      lgpu_shadow_retire(s->shadow);
       for (unsigned j = 0; j < s->n_copies; j++)
-         free(s->copies[j]);
+         lgpu_shadow_retire(s->copies[j]);
       free(s->copies);
       *s = lgpu_desc_sets[--lgpu_desc_n];
       break;
@@ -1083,14 +1204,19 @@ lp_lgpu_launch_add(struct lp_lgpu_launch_regions *lr,
    const uint8_t *host = (const uint8_t *)host_;
    if (!host || lr->overflow)
       return 0;
-   const struct lgpu_reg_entry *e = NULL;
-   const uint32_t gpu = lgpu_reg_assign(host, size, &e);
-   if (!gpu || !e)
+   const uint8_t *reg_host = NULL;
+   uint32_t reg_size = 0;
+   const uint32_t gpu =
+      lgpu_reg_assign(host, size, &reg_host, &reg_size);
+   if (!gpu || !reg_host)
       return 0;
    /* Append the registry region the assignment used, not just
     * the requested subrange: the shader may address any byte of
-    * the object the range belongs to. */
-   if (!lgpu_launch_append(lr, e->gpu, e->host, e->size))
+    * the object the range belongs to.  The region base GPU
+    * address is the returned address less the host offset. */
+   if (!lgpu_launch_append(lr,
+                           gpu - (uint32_t)(host - reg_host),
+                           reg_host, reg_size))
       return 0;
    return gpu;
 }
@@ -1185,8 +1311,17 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
 
    /* Snapshot the set's state under the lock; the shadow build
     * itself (which registers target ranges, taking the lock again
-    * per target) runs unlocked, and the finished shadow is
-    * installed under the lock only if the set is still stale. */
+    * per target) runs unlocked, and the finished shadow installs
+    * only if the snapshot generation is still the noted
+    * generation (L5 poison hole: install previously checked only
+    * shadow_current, so a re-note landing during the unlocked
+    * build set shadow_current=false and the stale builder then
+    * installed over it and set it true, pinning stale buffer/AS
+    * GPU addresses until the next re-note).  A generation change
+    * during the build discards the shadow and rebuilds from a
+    * fresh snapshot; bounded retries, then an accounted refusal
+    * rather than a stale publish. */
+   for (unsigned attempt = 0; attempt < 16; attempt++) {
    simple_mtx_lock(&lgpu_reg_lock);
    struct lgpu_desc_set *s = lgpu_desc_find(host);
    if (!s) {
@@ -1211,8 +1346,10 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
        * reads). */
       s->size = (uint32_t)size;
       s->shadow_current = false;
+      lgpu_desc_bump(s);
    }
    const uint32_t set_size = s->size;
+   const uint64_t snap_gen = s->gen;
    struct lgpu_desc_note *notes = NULL;
    unsigned n_notes = 0;
    if (s->n_notes) {
@@ -1251,19 +1388,27 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
          free(notes);
          return 0;
       }
+      bool rebuild = false;
       simple_mtx_lock(&lgpu_reg_lock);
       s = lgpu_desc_find(host);
-      if (!s) {
+      if (!s || s->gen != snap_gen) {
+         /* Re-noted (or forgotten/recreated) during the build:
+          * this shadow names a superseded state.  Discard and
+          * rebuild from the fresh snapshot. */
+         if (lgpu_debug_enabled())
+            fprintf(stderr, "lp_lgpu: shadow generation changed "
+                            "during build host %p snap %llu now "
+                            "%llu attempt %u, rebuilding\n",
+                    (const void *)host,
+                    (unsigned long long)snap_gen,
+                    s ? (unsigned long long)s->gen : 0, attempt);
          free(shadow);
-         shadow_gpu = 0;
+         rebuild = true;
       } else if (s->shadow_current) {
          /* Another launch rebuilt the shadow first; keep theirs. */
          free(shadow);
-         shadow_gpu = 0;
-         if (s->shadow_current) {
-            shadow_gpu = s->shadow_gpu;
-            shadow_host = s->shadow;
-         }
+         shadow_gpu = s->shadow_gpu;
+         shadow_host = s->shadow;
       } else {
          if (s->shadow) {
             /* Retire the old shadow: an earlier launch may still
@@ -1286,6 +1431,10 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
          shadow_host = shadow;
       }
       simple_mtx_unlock(&lgpu_reg_lock);
+      if (rebuild) {
+         free(notes);
+         continue;
+      }
       if (!shadow_gpu) {
          free(notes);
          return 0;
@@ -1298,12 +1447,16 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
    for (unsigned i = 0; i < n_notes; i++) {
       if (!notes[i].data || lr->overflow)
          continue;
-      const struct lgpu_reg_entry *e = NULL;
-      const uint32_t gpu =
-         lgpu_reg_assign(notes[i].data, notes[i].size, &e);
-      if (!gpu || !e)
+      const uint8_t *reg_host = NULL;
+      uint32_t reg_size = 0;
+      const uint32_t gpu = lgpu_reg_assign(notes[i].data,
+                                           notes[i].size,
+                                           &reg_host, &reg_size);
+      if (!gpu || !reg_host)
          continue;
-      (void)lgpu_launch_append(lr, e->gpu, e->host, e->size);
+      (void)lgpu_launch_append(
+         lr, gpu - (uint32_t)(notes[i].data - reg_host),
+         reg_host, reg_size);
    }
    free(notes);
    if (lgpu_debug_enabled())
@@ -1312,6 +1465,14 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
               (const void *)host, size, set_size,
               (const void *)shadow_host, shadow_gpu, n_notes);
    return lr->overflow ? 0 : shadow_gpu;
+   }
+   if (lgpu_debug_enabled())
+      fprintf(stderr, "lp_lgpu: shadow rebuild retries exhausted "
+                      "host %p, refusing publish\n",
+              (const void *)host);
+   if (refused)
+      *refused = true;
+   return 0;
 }
 
 /* ------------------------------------------------------------------ */

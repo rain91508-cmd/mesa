@@ -601,44 +601,63 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
    lp_lgpu_note_desc_set(base, size);
 
    /* Image/sampler binding extents for dynamic-slot count
-    * resolution, noted in this same authoritative pass. A
-    * mutable binding notes an extent only when every element's
-    * effective type maps to one kind; a mixed or unwritten
-    * mutable binding notes none, so a dynamic slot naming it
-    * refuses publication instead of publishing across kinds. */
+    * resolution, noted in this same authoritative pass.  A
+    * binding notes one extent per maximal same-kind run of its
+    * elements (L5; previously a mutable binding noted an extent
+    * only when every element mapped to one kind, so a mixed or
+    * partly-unwritten mutable array refused publication):
+    * lp_lgpu_desc_extent_for clusters a binding's runs across
+    * the other-kind gaps and the tex builder publishes the
+    * null entry at gap/bias positions, so an element written
+    * as another kind reads as the null descriptor through this
+    * slot kind instead of being reinterpreted.  A binding
+    * alternating kinds past the run cap notes no extent (the
+    * previous bounded refusal for that shape). */
    {
+      unsigned cap = 0;
+      for (uint32_t i = 0; i < layout->binding_count; i++)
+         if (layout->binding[i].valid)
+            cap += layout->binding[i].array_size;
       struct lp_lgpu_desc_extent *extents = NULL;
       unsigned n_extents = 0;
-      if (layout->binding_count)
-         extents = malloc(layout->binding_count *
-                          sizeof(*extents));
+      if (cap)
+         extents = malloc(cap * sizeof(*extents));
       if (extents) {
          for (uint32_t i = 0; i < layout->binding_count; i++) {
             const struct lvp_descriptor_set_binding_layout *bind =
                &layout->binding[i];
             if (!bind->valid || bind->array_size == 0)
                continue;
-            int kind = -1;
-            for (uint32_t j = 0; j < bind->array_size; j++) {
-               const int k = lvp_lgpu_extent_kind(
+            const unsigned bind_start = n_extents;
+            uint32_t j = 0;
+            while (j < bind->array_size) {
+               const int kind = lvp_lgpu_extent_kind(
                   set ? lvp_effective_descriptor_type(set, i, j)
                       : bind->type);
-               if (j == 0)
-                  kind = k;
-               else if (k != kind) {
-                  kind = -1;
-                  break;
+               uint32_t run = 1;
+               while (j + run < bind->array_size &&
+                      lvp_lgpu_extent_kind(
+                         set ? lvp_effective_descriptor_type(
+                                  set, i, j + run)
+                             : bind->type) == kind)
+                  run++;
+               if (kind >= 0) {
+                  extents[n_extents].offset =
+                     bind->offset + j * bind->stride;
+                  extents[n_extents].count = run;
+                  extents[n_extents].stride = bind->stride;
+                  extents[n_extents].bind_end =
+                     bind->offset + bind->array_size * bind->stride;
+                  extents[n_extents].binding = i;
+                  extents[n_extents].kind = (uint8_t)kind;
+                  extents[n_extents].planes =
+                     (uint8_t)bind->max_plane_count;
+                  n_extents++;
                }
+               j += run;
             }
-            if (kind < 0)
-               continue;
-            extents[n_extents].offset = bind->offset;
-            extents[n_extents].count = bind->array_size;
-            extents[n_extents].stride = bind->stride;
-            extents[n_extents].kind = (uint8_t)kind;
-            extents[n_extents].planes =
-               (uint8_t)bind->max_plane_count;
-            n_extents++;
+            if (n_extents - bind_start > 128)
+               n_extents = bind_start;
          }
          lp_lgpu_note_desc_extents(base, extents, n_extents);
          free(extents);

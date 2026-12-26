@@ -211,6 +211,14 @@ struct lp_lgpu_desc_extent {
    uint32_t offset;   /**< binding byte offset in the set */
    uint32_t count;    /**< array elements */
    uint32_t stride;   /**< per-element byte stride */
+   uint32_t bind_end; /**< binding end byte offset: the guard
+                       * bound spans the whole binding, including
+                       * trailing other-kind elements past the
+                       * last same-kind run (L5) */
+   uint32_t binding;  /**< layout binding index: same-kind run
+                       * extents of one (mutable) binding cluster
+                       * across other-kind gaps, whose positions
+                       * publish the null entry (L5) */
    uint8_t kind;      /**< enum lp_lgpu_desc_extent_kind */
    uint8_t planes;    /**< max plane count; >1 never resolves */
 };

@@ -2508,7 +2508,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
        * null entry.  Thread-local; the builder is not reentrant
        * per thread.  All-ones when no extent was consulted
        * (declared count, no noted set: the pre-existing form). */
-      static __thread uint8_t dyn_valid[9216];
+      static __thread uint8_t dyn_valid[32768];
       memset(dyn_valid, 1, sizeof(dyn_valid));
       /* Descriptor-heap dynamic run (descriptor_heap admission):
        * an un-noted heap constant buffer (CB1 resource, CB2
@@ -2605,12 +2605,27 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             return false;
          }
          if (found && extent_count < slot->dyn_count) {
+            /* Declared count past the noted extent (L5): the
+             * chain constant can sit inside the binding (an
+             * index shift), so declared size + shift exceeds
+             * the binding while every executed access lands
+             * inside it (mutable single_and_array: array[7] at
+             * element 1, declared 7, guard 6).  Publish the
+             * declared run with null entries past the extent:
+             * descriptor bytes are dereferenced only at
+             * valid-map positions, which stay inside the
+             * same-kind runs, so this cannot reinterpret
+             * another kind's bytes; an access past the extent
+             * reads the null descriptor. */
             if (lp_lgpu_debug_enabled())
                fprintf(stderr, "lp_lgpu: tex slot %u: declared "
                                "dynamic count %u exceeds noted "
-                               "extent %u\n",
+                               "extent %u, null tail\n",
                        s, slot->dyn_count, extent_count);
-            return false;
+            if (slot->dyn_count > sizeof(dyn_valid))
+               return false;
+            memset(dyn_valid + extent_count, 0,
+                   slot->dyn_count - extent_count);
          }
          if (!slot->dyn_count && !heap_run)
             dyn_resolved = extent_count;
@@ -2640,6 +2655,10 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             return false;
          }
          params[cw] = dyn_resolved;
+         if (dyn_bias && lp_lgpu_debug_enabled())
+            fprintf(stderr, "lp_lgpu: tex slot %u: dynamic bias "
+                            "%u of %u (bias positions publish "
+                            "null)\n", s, dyn_bias, dyn_resolved);
       }
       if (slot->is_image) {
          if (!cbuf_base) {
@@ -2721,10 +2740,17 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
              * is the count-1 case. */
             const unsigned run_first = ctx->nr_img_entries;
             const uint32_t storage_count =
-               slot->is_dynamic ? dyn_resolved - dyn_bias : 1;
-            ctx->nr_img_entries += slot->is_dynamic ? dyn_bias : 0;
+               slot->is_dynamic ? dyn_resolved : 1;
+            /* Bias positions publish the null entry like gap
+             * positions (L5 poison hole): reserving them by count
+             * bump alone left the table bytes zero but the
+             * thread-local ctx per-entry fields (funcs/dyn/
+             * samples/target) stale from a previous launch on
+             * this thread, so a lane indexing a bias position
+             * sampled through freed state. */
             for (unsigned j = 0; j < storage_count; j++) {
-            if (slot->is_dynamic && !dyn_valid[j + dyn_bias]) {
+            if (slot->is_dynamic &&
+                (j < dyn_bias || !dyn_valid[j])) {
                if (!lp_lgpu_publish_null_img_entry(
                       ctx, slot, s, img_table, lr))
                   return false;
@@ -2733,7 +2759,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             const struct lp_image_descriptor *desc =
                (const struct lp_image_descriptor *)
                   (cbuf_base + (int32_t)slot->offset +
-                   (int64_t)(j + dyn_bias) * slot->dyn_stride);
+                   (int64_t)j * slot->dyn_stride);
             if (!desc->functions ||
                 (heap_run &&
                  !lp_lgpu_texture_functions_known(
@@ -2943,9 +2969,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
              * each is validated exactly as a static slot's
              * descriptor is; any failure refuses the launch. */
             const unsigned run_first = ctx->nr_img_entries;
-            ctx->nr_img_entries += dyn_bias;
-            for (unsigned j = 0; j < dyn_resolved - dyn_bias; j++) {
-               if (!dyn_valid[j + dyn_bias]) {
+            for (unsigned j = 0; j < dyn_resolved; j++) {
+               if (j < dyn_bias || !dyn_valid[j]) {
                   if (!lp_lgpu_publish_null_img_entry(
                          ctx, slot, s, img_table, lr))
                      return false;
@@ -2954,7 +2979,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                const struct lp_image_descriptor *edesc =
                   (const struct lp_image_descriptor *)
                      (cbuf_base + (int32_t)slot->offset +
-                      (int64_t)(j + dyn_bias) * slot->dyn_stride);
+                      (int64_t)j * slot->dyn_stride);
                if (!edesc->functions ||
                    (heap_run &&
                     !lp_lgpu_texture_functions_known(
@@ -3229,13 +3254,12 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             return false;
          }
          const unsigned run_first = ctx->nr_samp_entries;
-         ctx->nr_samp_entries += dyn_bias;
-         for (unsigned j = 0; j < dyn_resolved - dyn_bias; j++) {
+         for (unsigned j = 0; j < dyn_resolved; j++) {
             const struct lp_sampler_descriptor *esdesc =
                (const struct lp_sampler_descriptor *)
                   (cbuf_base + (int32_t)slot->offset +
-                   (int64_t)(j + dyn_bias) * slot->dyn_stride);
-            const bool gap = !dyn_valid[j + dyn_bias] ||
+                   (int64_t)j * slot->dyn_stride);
+            const bool gap = j < dyn_bias || !dyn_valid[j] ||
                (heap_run &&
                 esdesc->sampler_index >= samp_matrix->sampler_count);
             if (!gap &&

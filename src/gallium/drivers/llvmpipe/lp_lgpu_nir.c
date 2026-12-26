@@ -11338,6 +11338,7 @@ codegen(struct lgpu_xlate *x)
          }
       }
       bool ok = nr_recon_addrs == nr_labels;
+      int64_t fail_off = 0;
       for (unsigned wi = 0; ok && wi < prog->n_words; wi++) {
          const uint32_t w = prog->words[wi];
          const uint32_t f7 = (w >> 25) & 0x7F;
@@ -11357,6 +11358,7 @@ codegen(struct lgpu_xlate *x)
              !((off >= -4096 && off <= 4094) ||
                (off >= -131072 && off <= 131068))) {
             ok = false;
+            fail_off = off;
             break;
          }
          if (off >= -4096 && off <= 4094) {
@@ -11390,8 +11392,12 @@ codegen(struct lgpu_xlate *x)
       if (!ok || found != nr_placeholders) {
          if (lp_lgpu_debug_enabled())
             fprintf(stderr, "lp_lgpu: setrecon fixup failed "
-                    "(sites %u, labels %u, setrecons %u)\n",
-                    x->nr_recon_sites, nr_recon_addrs, found);
+                    "(sites %u, labels %u, setrecons %u, "
+                    "placeholders %u, text_words %u, "
+                    "fail_off %lld)\n",
+                    x->nr_recon_sites, nr_recon_addrs, found,
+                    nr_placeholders, prog->n_words,
+                    (long long)fail_off);
          free(prog->words);
          free(prog);
          prog = NULL;

@@ -89,10 +89,16 @@ unsigned lp_lgpu_tex_vector_length(void);
  * dynamic slot publishes its descriptor array's whole run, and
  * descriptor-indexing arrays are frame-sized (4096 elements at
  * the CTS frame resolution, prime-indexed across the array), so
- * the resident tables hold two such runs.  The tex ctx and the
+ * the resident tables hold two such runs.  Image entries are
+ * 32768 (L5): descriptorset_random storageimghigh/nosampledimg
+ * programs carry ~100-166 dynamic storage slots whose runs
+ * total past 8192 entries (refused at slot 74 of the call
+ * representative) and past 16384 in the vert shape (slot 143,
+ * run 92); sampler entries stay 8192 (no measured
+ * population reaches it).  The tex ctx and the
  * tables are heap-allocated by the shims at these sizes; a run
  * past capacity still refuses publication (bounded fallback). */
-#define LP_LGPU_MAX_IMG_ENTRIES 8192
+#define LP_LGPU_MAX_IMG_ENTRIES 32768
 #define LP_LGPU_MAX_SAMP_ENTRIES 8192
 
 #define LP_LGPU_TEX_IMG_TABLE_BYTES \
