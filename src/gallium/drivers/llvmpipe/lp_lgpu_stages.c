@@ -4,9 +4,9 @@
  * 2026-12-26; design diag-stages.md sections 1-2) + TCS
  * (tessellation control) shim (landing 2, diag-stages.md
  * section 3) + GS (geometry) shim (landing 3, diag-stages.md
- * section 4) + mesh install gate/facts (landing 4,
- * diag-stages.md section 5; mesh execution reuses the compute
- * shim in lp_lgpu_cs.c).
+ * section 4) + mesh/task install gates/facts (landings 4-5,
+ * diag-stages.md section 5; mesh/task execution reuses the
+ * compute shim in lp_lgpu_cs.c).
  *
  * The common pieces are what the draw-stage shims share: param
  * publication from lp_jit_resources (extracted from the VS shim,
@@ -2163,9 +2163,7 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
  * a2 output array and the set counts into the a3 state record,
  * and the shim converts the array into the native io layout
  * (mesh_convert_to_aos mirror). This file owns only the install
- * gate and facts, mirroring the GS side. The task stage still
- * runs native: it writes the payload record the mesh shim
- * registers for the mesh program's payload reads. */
+ * gate and facts, mirroring the GS side. */
 
 #define LP_LGPU_MESH_MAX_SLOTS 64
 #define LP_LGPU_MESH_MAX_OUTPUT 1024
@@ -2439,4 +2437,146 @@ lp_lgpu_mesh_set_install_facts(void *prog_ptr,
    prog->mesh_max_primitives_out =
       nir->info.mesh.max_primitives_out;
    prog->mesh_payload_size = nir->info.task_payload_size;
+}
+
+/* ------------------------------------------------------------------ */
+/* Task install gate + facts (stage execution landing 5).             */
+/* ------------------------------------------------------------------ */
+
+/* Task execution reuses the compute shim (lp_lgpu_cs.c) as mesh
+ * does: the workgroup runs on the CS scheduler/SLM/barrier
+ * machinery over the payload record llvmpipe_draw_mesh_tasks
+ * allocated for it (grid xyz + payload data at +12, calloc-
+ * zeroed, so a workgroup that never launches launches no mesh
+ * workgroups). The translator's payload accesses ride the a3
+ * state record's payload address and launch_mesh_workgroups
+ * stores the grid into the record's first three words
+ * predicated to local invocation 0, as native gallivm does;
+ * the host reads the grid back after the workgroup and sizes
+ * the mesh grid from it, handing the same record to the mesh
+ * workgroups. This file owns only the install gate and facts,
+ * mirroring the mesh side. */
+
+#define LP_LGPU_TASK_MAX_PAYLOAD 16384
+#define LP_LGPU_TASK_MAX_SHARED (64 * 1024)
+
+static bool
+task_gate_refuse(const char *reason)
+{
+   lp_lgpu_gate_refused("TASK", reason);
+   return false;
+}
+
+bool
+lp_lgpu_task_variant_supported(const struct nir_shader *nir)
+{
+   if (!nir)
+      return task_gate_refuse("no-nir");
+   if (nir->info.mesh.nv)
+      return task_gate_refuse("nv-task");
+   if (nir->info.task_payload_size > LP_LGPU_TASK_MAX_PAYLOAD)
+      return task_gate_refuse("payload-size");
+   if (nir->info.shared_size > LP_LGPU_TASK_MAX_SHARED)
+      return task_gate_refuse("shared-size");
+   nir_foreach_shader_in_variable(var, nir) {
+      (void)var;
+      /* Task has no shader inputs; its input is the draw grid
+       * and its output channel is the payload. */
+      return task_gate_refuse("shader-input");
+   }
+   nir_foreach_shader_out_variable(var, nir) {
+      (void)var;
+      return task_gate_refuse("shader-output");
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return task_gate_refuse("no-entrypoint");
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+         switch (ii->intrinsic) {
+         /* Shapes the translator declines at task, as at mesh:
+          * derivatives, ray query, demote/interlock and interp
+          * are fragment/quad concepts in this model;
+          * tessellation/fragment/vertex system values are not
+          * served by the task shim; plain and per-vertex/
+          * per-primitive IO, emit/end-primitive and set-count
+          * belong to other stages. Subgroup, shared, barrier,
+          * payload, launch and workgroup/draw/view system
+          * values are admitted (workgroup stage, as CS).
+          * Refusing these at the gate keeps them native with a
+          * census line instead of a counted decline in a
+          * strict group. */
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddy_coarse:
+         case nir_intrinsic_ddy_fine:
+            return task_gate_refuse("derivative");
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_load:
+            return task_gate_refuse("ray-query");
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_begin_invocation_interlock:
+         case nir_intrinsic_end_invocation_interlock:
+            return task_gate_refuse("demote-interlock");
+         case nir_intrinsic_interp_deref_at_centroid:
+         case nir_intrinsic_interp_deref_at_sample:
+         case nir_intrinsic_interp_deref_at_offset:
+            return task_gate_refuse("interp");
+         case nir_intrinsic_load_tess_coord:
+         case nir_intrinsic_load_tess_coord_xy:
+         case nir_intrinsic_load_tess_level_outer:
+         case nir_intrinsic_load_tess_level_inner:
+         case nir_intrinsic_load_tess_level_outer_default:
+         case nir_intrinsic_load_tess_level_inner_default:
+         case nir_intrinsic_load_patch_vertices_in:
+            return task_gate_refuse("tess-sysval");
+         case nir_intrinsic_load_invocation_id:
+         case nir_intrinsic_load_primitive_id:
+         case nir_intrinsic_load_instance_id:
+         case nir_intrinsic_load_base_instance:
+         case nir_intrinsic_load_first_vertex:
+         case nir_intrinsic_load_vertex_id:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_helper_invocation:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_mask_in:
+         case nir_intrinsic_load_sample_pos:
+            return task_gate_refuse("sysval");
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_load_per_primitive_input:
+         case nir_intrinsic_store_output:
+         case nir_intrinsic_load_output:
+         case nir_intrinsic_store_per_vertex_output:
+         case nir_intrinsic_load_per_vertex_output:
+         case nir_intrinsic_store_per_primitive_output:
+         case nir_intrinsic_load_per_primitive_output:
+         case nir_intrinsic_store_per_view_output:
+         case nir_intrinsic_load_per_view_output:
+         case nir_intrinsic_emit_vertex:
+         case nir_intrinsic_end_primitive:
+         case nir_intrinsic_set_vertex_and_primitive_count:
+            return task_gate_refuse("stage-intrinsic");
+         default:
+            break;
+         }
+      }
+   }
+   return true;
+}
+
+void
+lp_lgpu_task_set_install_facts(void *prog_ptr,
+                               const struct nir_shader *nir)
+{
+   struct lp_lgpu_program *prog = prog_ptr;
+   prog->task_payload_size = nir->info.task_payload_size;
 }

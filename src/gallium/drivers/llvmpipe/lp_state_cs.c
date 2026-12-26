@@ -1407,13 +1407,10 @@ generate_variant(struct llvmpipe_context *lp,
 
    /* LGPU sim (S4): translate compute shaders to Xlgpu; on success
     * cs_exec_fn runs the program in the interpreter instead of the
-    * JIT function. Mesh variants share this generation path and
-    * translate behind the install gate (stage execution landing
-    * 4): gate refusals keep the native JIT with an LGPU-GATE
-    * census line, never a counted decline. Task variants still
-    * run native -- task execution is sequenced after mesh, and
-    * the native task stage writes the payload record the mesh
-    * shim registers. */
+    * JIT function. Mesh/task variants share this generation path
+    * and translate behind their install gates (stage execution
+    * landings 4-5): gate refusals keep the native JIT with an
+    * LGPU-GATE census line, never a counted decline. */
    if (lp_lgpu_sim_enabled() && sh_type == MESA_SHADER_COMPUTE) {
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(nir, MESA_SHADER_COMPUTE);
@@ -1425,6 +1422,18 @@ generate_variant(struct llvmpipe_context *lp,
          lp_lgpu_translate_nir(nir, MESA_SHADER_MESH);
       if (prog) {
          lp_lgpu_mesh_set_install_facts(prog, nir);
+         /* Retain the native JIT for the shim's defect-8-gated
+          * publish-refusal fallback. */
+         lp_lgpu_program_set_native_jit(prog,
+                                        variant->jit_function);
+         variant->lgpu_prog = prog;
+      }
+   } else if (lp_lgpu_sim_enabled() && sh_type == MESA_SHADER_TASK &&
+              lp_lgpu_task_variant_supported(nir)) {
+      struct lp_lgpu_program *prog =
+         lp_lgpu_translate_nir(nir, MESA_SHADER_TASK);
+      if (prog) {
+         lp_lgpu_task_set_install_facts(prog, nir);
          /* Retain the native JIT for the shim's defect-8-gated
           * publish-refusal fallback. */
          lp_lgpu_program_set_native_jit(prog,
@@ -1765,10 +1774,10 @@ cs_exec_fn(void *init_data, int iter_idx, struct lp_cs_local_mem *lmem)
          return;
       /* The LGPU shim refused this launch (its tex tables cannot
        * be published for these resources): fall through to the
-       * native JIT function for this workgroup. A mesh program
-       * reaches here only when the shim judged native fallback
-       * defect-8-safe; otherwise it zero-counts and returns
-       * true instead. */
+       * native JIT function for this workgroup. A mesh/task
+       * program reaches here only when the shim judged native
+       * fallback defect-8-safe; otherwise it zero-counts /
+       * zero-grids and returns true instead. */
    }
    variant->jit_function(&job_info->current->jit_context,
                          &job_info->current->jit_resources,
@@ -2235,6 +2244,19 @@ llvmpipe_draw_mesh_tasks(struct pipe_context *pipe,
          payload_stride = tsk_shader->info.task_payload_size + 3 * sizeof(uint32_t);
 
          payload = calloc(num_tasks, payload_stride);
+         if (payload && lp_lgpu_sim_enabled())
+            /* Register the whole payload array once (stage
+             * execution landing 5): the task/mesh shims register
+             * each workgroup's record at its exact extent, and a
+             * many-task-workgroups draw would otherwise mint one
+             * permanent registry entry per record -- past the
+             * launch region table's cap every later launch in
+             * the process refuses to publish. With the array
+             * registered, each record resolves inside this one
+             * entry. A failed assignment leaves the per-record
+             * path to decline accounted, as before. */
+            (void)lp_lgpu_gpu_addr_for(
+               payload, (size_t)num_tasks * payload_stride);
 
          job_info.use_iters = false;
          job_info.payload = payload;

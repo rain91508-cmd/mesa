@@ -42,11 +42,29 @@
  * io[2] clamped to the declared maxima, vertex headers
  * clipmask 0 / edgeflag 1 / vertex_id 0xffff, per-vertex slots
  * at data[slot], per-primitive slots at data[slot -
- * first_per_prim] in the primitive region. A publish refusal
- * falls back to native only when defect-8-safe (the draw-stage
- * rule); otherwise, and on a warp fault, the workgroup
- * produces zero counts. The task stage itself still runs
- * native inside PASS-ON-LGPU.
+ * first_per_prim] in the primitive region.
+ *
+ * Task workgroups (stage execution landing 5) run through the
+ * same machinery with the task launch ABI (ISA spec section
+ * 9): a0 = param block (the 484-word TASK alias block,
+ * layout-equal to CS), a1 = workgroup linear ID, a2 = payload
+ * record GPU address, a3 = state record (payload record GPU
+ * address/size; count/maxima words unused), sp per lane, stage
+ * CSR = TASK, draw id through DRAWID. The payload record is
+ * the one llvmpipe_draw_mesh_tasks allocated for this task
+ * workgroup (calloc-zeroed grid xyz + payload data at +12);
+ * payload load/store/atomic
+ * ride record +12 and launch_mesh_workgroups stores the mesh
+ * grid into words 0..2 predicated to local invocation 0, as
+ * native. The host reads the grid back after the workgroup
+ * and hands the same record to the mesh workgroups, so a
+ * mesh+task pipeline executes end to end on the sim when both
+ * stages translate.
+ *
+ * A publish refusal at mesh/task falls back to native only
+ * when defect-8-safe (the draw-stage rule); otherwise the
+ * workgroup produces zero counts (mesh) / a zero launch grid
+ * (task), and a warp fault does the same.
  *
  * SLM: the workgroup's shared memory is llvmpipe's own
  * per-workgroup buffer (thread_data->shared, context->shared_size
@@ -125,8 +143,8 @@ struct lp_lgpu_cs_csr {
    uint32_t gridsize[3];
    uint32_t warpid;
    uint32_t slmsize;
-   uint32_t stage;   /* LGPU_STAGE_CS or LGPU_STAGE_MESH */
-   uint32_t draw_id; /* mesh: the draw's index (DRAWID CSR) */
+   uint32_t stage;   /* LGPU_STAGE_CS / MESH / TASK */
+   uint32_t draw_id; /* mesh/task: the draw's index (DRAWID CSR) */
 };
 
 static bool
@@ -156,7 +174,7 @@ lp_lgpu_cs_csr_read(void *opaque, unsigned lane, uint32_t csr,
    case LGPU_CSR_SLMSIZE:    *value = c->slmsize; break;
    case LGPU_CSR_DRAWID:     *value = c->draw_id; break;
    /* Native generate_compute leaves view/instance at zero (no
-    * such system values at CS/mesh); serve the same zero. */
+    * such system values at CS/mesh/task); serve the same zero. */
    case LGPU_CSR_VIEWINDEX:  *value = 0; break;
    case LGPU_CSR_INSTANCEID: *value = 0; break;
    case LGPU_CSR_BASEINSTANCE: *value = 0; break;
@@ -175,22 +193,36 @@ lp_lgpu_prog_is_mesh(const struct lp_lgpu_program *prog)
    return prog->stage == MESA_SHADER_MESH;
 }
 
-/* Mesh pre-execution refusal: accounted once; native fallback
- * only when defect-8-safe, else zero output counts (the
- * draw-stage rule -- a native run would dereference app
- * GPU-form addresses as host pointers). Returns the value
- * lp_lgpu_cs_func returns: false = run native, true = handled. */
 static bool
-lp_lgpu_mesh_refuse(struct lp_lgpu_program *prog,
-                    struct vertex_header *io)
+lp_lgpu_prog_is_task(const struct lp_lgpu_program *prog)
 {
-   lp_lgpu_stage_publish_declined(prog, "MESH");
+   return prog->stage == MESA_SHADER_TASK;
+}
+
+/* Mesh/task pre-execution refusal: accounted once; native
+ * fallback only when defect-8-safe, else zero output counts
+ * (mesh) / zero launch grid (task) (the draw-stage rule -- a
+ * native run would dereference app GPU-form addresses as host
+ * pointers). Returns the value lp_lgpu_cs_func returns: false
+ * = run native, true = handled. */
+static bool
+lp_lgpu_stage_refuse(struct lp_lgpu_program *prog,
+                     const char *stage_name,
+                     struct vertex_header *io, void *payload)
+{
+   lp_lgpu_stage_publish_declined(prog, stage_name);
    if (lp_lgpu_stage_native_fallback_safe(prog))
       return false;
-   if (io) {
+   if (lp_lgpu_prog_is_mesh(prog) && io) {
       uint32_t *words = (uint32_t *)io;
       words[1] = 0;
       words[2] = 0;
+   }
+   if (lp_lgpu_prog_is_task(prog) && payload) {
+      uint32_t *grid = payload;
+      grid[0] = 0;
+      grid[1] = 0;
+      grid[2] = 0;
    }
    return true;
 }
@@ -279,11 +311,14 @@ lp_lgpu_cs_func(const void *prog_,
 {
    const struct lp_lgpu_program *prog = prog_;
    const bool is_mesh = lp_lgpu_prog_is_mesh(prog);
-   const char *stage_name = is_mesh ? "MESH" : "CS";
+   const bool is_task = lp_lgpu_prog_is_task(prog);
+   const char *stage_name = is_mesh ? "MESH"
+                            : is_task ? "TASK" : "CS";
    (void)work_dim;
-   if (is_mesh && !io)
-      return lp_lgpu_mesh_refuse(
-         (struct lp_lgpu_program *)prog, io);
+   if ((is_mesh && !io) || (is_task && !thread_data->payload))
+      return lp_lgpu_stage_refuse(
+         (struct lp_lgpu_program *)prog, stage_name, io,
+         thread_data->payload);
 
    /* Param block: buffer bases from the JIT resources, as GPU
     * addresses; the launch's region table is built alongside and
@@ -410,9 +445,10 @@ lp_lgpu_cs_func(const void *prog_,
          lp_lgpu_acct_declined(stage_name, "publish");
       }
       free(heap_copy); free(rt_copy);
-      if (is_mesh)
-         return lp_lgpu_mesh_refuse(
-            (struct lp_lgpu_program *)prog, io);
+      if (is_mesh || is_task)
+         return lp_lgpu_stage_refuse(
+            (struct lp_lgpu_program *)prog, stage_name, io,
+            thread_data->payload);
       return false;
    }
 
@@ -457,9 +493,10 @@ lp_lgpu_cs_func(const void *prog_,
             lp_lgpu_acct_declined(stage_name, "publish");
          }
          free(heap_copy); free(rt_copy);
-         if (is_mesh)
-            return lp_lgpu_mesh_refuse(
-               (struct lp_lgpu_program *)prog, io);
+         if (is_mesh || is_task)
+            return lp_lgpu_stage_refuse(
+               (struct lp_lgpu_program *)prog, stage_name, io,
+               thread_data->payload);
          return false;
       }
    }
@@ -476,18 +513,20 @@ lp_lgpu_cs_func(const void *prog_,
       fprintf(stderr, "lp_lgpu: %s shim SLM alloc failed\n",
               stage_name);
       free(heap_copy); free(rt_copy);
-      if (is_mesh)
-         return lp_lgpu_mesh_refuse(
-            (struct lp_lgpu_program *)prog, io);
+      if (is_mesh || is_task)
+         return lp_lgpu_stage_refuse(
+            (struct lp_lgpu_program *)prog, stage_name, io,
+            thread_data->payload);
       return false;
    }
 
-   /* Mesh output array + state record (landing 4): rows cover
-    * both maxima at the native align-8 row count, slots are the
-    * declared extent the translator emitted. Zero-initialized:
-    * a claimed slot no invocation wrote converts as 0 where
-    * native exposes its uninitialized alloca -- undefined in
-    * the shader either way, zero the safer defined choice. */
+   /* Mesh output array + mesh/task state record (landings
+    * 4-5): rows cover both maxima at the native align-8 row
+    * count, slots are the declared extent the translator
+    * emitted. Zero-initialized: a claimed slot no invocation
+    * wrote converts as 0 where native exposes its
+    * uninitialized alloca -- undefined in the shader either
+    * way, zero the safer defined choice. */
    const unsigned mesh_out_slots =
       prog->nr_output_slots ? prog->nr_output_slots : 1;
    const unsigned mesh_rows = is_mesh
@@ -500,7 +539,7 @@ lp_lgpu_cs_func(const void *prog_,
       ? calloc((size_t)mesh_rows * mesh_out_slots * 4,
                sizeof(float))
       : NULL;
-   uint32_t *mesh_state = is_mesh
+   uint32_t *mesh_state = (is_mesh || is_task)
       ? calloc(LP_LGPU_MESH_STATE_WORDS, sizeof(uint32_t))
       : NULL;
 
@@ -516,7 +555,8 @@ lp_lgpu_cs_func(const void *prog_,
    uint8_t *stacks = malloc((size_t)n_warps * LP_LGPU_WARP_WIDTH *
                             stack_per_lane);
    if (!warps || !csrs || !arrivals || !stacks ||
-       (is_mesh && (!mesh_out || !mesh_state))) {
+       (is_mesh && !mesh_out) ||
+       ((is_mesh || is_task) && !mesh_state)) {
       fprintf(stderr, "lp_lgpu: %s shim out of memory\n",
               stage_name);
       free(warps);
@@ -527,9 +567,10 @@ lp_lgpu_cs_func(const void *prog_,
       free(mesh_out);
       free(mesh_state);
       free(heap_copy); free(rt_copy);
-      if (is_mesh)
-         return lp_lgpu_mesh_refuse(
-            (struct lp_lgpu_program *)prog, io);
+      if (is_mesh || is_task)
+         return lp_lgpu_stage_refuse(
+            (struct lp_lgpu_program *)prog, stage_name, io,
+            thread_data->payload);
       return false;
    }
    /* The stack arena and the param block join the region table. */
@@ -540,37 +581,53 @@ lp_lgpu_cs_func(const void *prog_,
    const uint32_t params_gpu =
       lp_lgpu_launch_add(lr, params, sizeof(params));
    uint32_t mesh_out_gpu = 0, mesh_state_gpu = 0, payload_gpu = 0;
-   if (is_mesh) {
-      mesh_out_gpu = lp_lgpu_launch_add(
-         lr, mesh_out,
-         (size_t)mesh_rows * mesh_out_slots * 4 * sizeof(float));
+   if (is_mesh || is_task) {
+      if (is_mesh)
+         mesh_out_gpu = lp_lgpu_launch_add(
+            lr, mesh_out,
+            (size_t)mesh_rows * mesh_out_slots * 4 *
+               sizeof(float));
       mesh_state_gpu = lp_lgpu_launch_add(
          lr, mesh_state,
          LP_LGPU_MESH_STATE_WORDS * sizeof(uint32_t));
-      /* The payload record at its exact extent: grid words plus
-       * the declared payload. thread_data->payload is the
-       * record the native task stage wrote for this mesh
-       * workgroup, or the screen's empty payload when no task
-       * stage is bound. */
+      /* The payload record: grid words plus the declared
+       * payload. At mesh, thread_data->payload is the record
+       * the task stage wrote for this mesh workgroup, or the
+       * screen's empty payload when no task stage is bound; at
+       * task it is the record this workgroup writes, whose
+       * grid words the host reads back to size the mesh grid.
+       * llvmpipe_draw_mesh_tasks registers the whole payload
+       * array once, so the record resolves inside that one
+       * registry entry (a per-record entry per task workgroup
+       * would exhaust the launch region table on
+       * many-task-workgroups draws and poison every later
+       * launch in the process); the empty payload registers
+       * at its exact extent here. Either way the shader sees
+       * only the GPU address. */
+      const unsigned payload_size = is_task
+         ? prog->task_payload_size : prog->mesh_payload_size;
       if (thread_data->payload)
          payload_gpu = lp_lgpu_launch_add(
             lr, thread_data->payload,
-            12 + (size_t)prog->mesh_payload_size);
+            12 + (size_t)payload_size);
       mesh_state[LP_LGPU_MESH_STATE_PAYLOAD_W] = payload_gpu;
       mesh_state[LP_LGPU_MESH_STATE_PAYLOAD_SIZE_W] =
-         prog->mesh_payload_size;
-      mesh_state[LP_LGPU_MESH_STATE_MAX_VERT_W] =
-         prog->mesh_max_vertices_out;
-      mesh_state[LP_LGPU_MESH_STATE_MAX_PRIM_W] =
-         prog->mesh_max_primitives_out;
+         payload_size;
+      if (is_mesh) {
+         mesh_state[LP_LGPU_MESH_STATE_MAX_VERT_W] =
+            prog->mesh_max_vertices_out;
+         mesh_state[LP_LGPU_MESH_STATE_MAX_PRIM_W] =
+            prog->mesh_max_primitives_out;
+      }
    }
    /* The warp table is the whole registered address space, not
     * only this launch's publishes: build kernels dereference
     * addresses handed to them as values inside args buffers. */
    lp_lgpu_launch_add_all(lr);
    if (!stacks_gpu || !params_gpu || lr->overflow ||
-       (is_mesh && (!mesh_out_gpu || !mesh_state_gpu ||
-                    !payload_gpu))) {
+       (is_mesh && !mesh_out_gpu) ||
+       ((is_mesh || is_task) &&
+        (!mesh_state_gpu || !payload_gpu))) {
       if (!prog->publish_declined_reported) {
          ((struct lp_lgpu_program *)prog)->publish_declined_reported =
             true;
@@ -584,9 +641,10 @@ lp_lgpu_cs_func(const void *prog_,
       free(mesh_out);
       free(mesh_state);
       free(heap_copy); free(rt_copy);
-      if (is_mesh)
-         return lp_lgpu_mesh_refuse(
-            (struct lp_lgpu_program *)prog, io);
+      if (is_mesh || is_task)
+         return lp_lgpu_stage_refuse(
+            (struct lp_lgpu_program *)prog, stage_name, io,
+            thread_data->payload);
       return false;
    }
 
@@ -609,7 +667,8 @@ lp_lgpu_cs_func(const void *prog_,
       c->gridsize[2] = grid_size_z;
       c->warpid = wi;
       c->slmsize = context->shared_size;
-      c->stage = is_mesh ? LGPU_STAGE_MESH : LGPU_STAGE_CS;
+      c->stage = is_mesh ? LGPU_STAGE_MESH
+                 : is_task ? LGPU_STAGE_TASK : LGPU_STAGE_CS;
       c->draw_id = draw_id;
 
       w->initial_mask = lanes == LP_LGPU_WARP_WIDTH
@@ -674,6 +733,9 @@ lp_lgpu_cs_func(const void *prog_,
          w->x[l][11] = (uint32_t)wg_linear; /* a1 */
          if (is_mesh) {
             w->x[l][12] = mesh_out_gpu;   /* a2 */
+            w->x[l][13] = mesh_state_gpu; /* a3 */
+         } else if (is_task) {
+            w->x[l][12] = payload_gpu;    /* a2 */
             w->x[l][13] = mesh_state_gpu; /* a3 */
          }
          w->x[l][2] = w->stack_gpu_base +
@@ -749,6 +811,14 @@ lp_lgpu_cs_func(const void *prog_,
          lp_lgpu_mesh_convert(prog, mesh_out, mesh_out_slots,
                               mesh_state, io);
       }
+   } else if (is_task && faulted && thread_data->payload) {
+      /* A faulted task workgroup launches no mesh workgroups:
+       * zero the grid rather than sizing the mesh grid from a
+       * partially written record. */
+      uint32_t *grid = thread_data->payload;
+      grid[0] = 0;
+      grid[1] = 0;
+      grid[2] = 0;
    }
    free(warps);
    free(csrs);

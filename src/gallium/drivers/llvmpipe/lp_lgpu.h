@@ -298,25 +298,39 @@ int lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
  * IO, dynamic IO offsets, per-vertex/per-primitive outputs,
  * primitive indices/cull, clip/cull-distance / layer /
  * viewport-index slots, shared/barrier/subgroup (workgroup
- * stage, as CS) and task-payload reads are admitted. The task
- * stage itself still runs native and writes the payload record
- * the mesh shim registers. */
+ * stage, as CS) and task-payload reads are admitted. */
 bool lp_lgpu_mesh_variant_supported(const struct nir_shader *nir);
 void lp_lgpu_mesh_set_install_facts(void *prog,
                                     const struct nir_shader *nir);
 
+/* Task side (stage execution landing 5): install gate + facts
+ * in lp_lgpu_stages.c, mirroring the mesh side; execution
+ * reuses the compute shim below (lp_lgpu_cs_func runs a task
+ * program as a workgroup over the payload record: payload
+ * load/store/atomic at record +12, launch_mesh_workgroups as
+ * lane-0-predicated grid stores to record words 0..2, which
+ * the host reads back to size the mesh grid). The gate mirrors
+ * the translator subset (payload/shared caps, no shader IO,
+ * derivative / ray-query / demote shapes, unserved system
+ * values, mesh/GS stage intrinsics); shared/barrier/subgroup
+ * (workgroup stage, as CS) and payload/launch are admitted. */
+bool lp_lgpu_task_variant_supported(const struct nir_shader *nir);
+void lp_lgpu_task_set_install_facts(void *prog,
+                                    const struct nir_shader *nir);
+
 /* Compute side (lp_lgpu_cs.c, S4; mesh workgroups since stage
- * execution landing 4). Called from cs_exec_fn instead
- * of the variant's JIT function when the variant carries a
+ * execution landing 4, task since landing 5). Called from
+ * cs_exec_fn instead of the variant's JIT function when the variant carries a
  * translated program; the argument list mirrors lp_jit_cs_func
  * with the program prepended. Returns false when the launch is
  * refused (the program's tex tables cannot be published for these
  * resources, or the shim could not allocate its state): the
  * caller then runs the workgroup through the native JIT
- * function. For a mesh program the refusal is defect-8-gated
- * inside the shim: native only when the program does not
- * dereference app GPU-form addresses, else zero output counts
- * and true (the accounted refusal), never native. */
+ * function. For a mesh/task program the refusal is
+ * defect-8-gated inside the shim: native only when the
+ * program does not dereference app GPU-form addresses, else
+ * zero output counts (mesh) / zero launch grid (task) and
+ * true (the accounted refusal), never native. */
 /* ------------------------------------------------------------------ */
 /* GPU address-space registry (ISA spec section 6; Landing 1).       */
 /*                                                                   */

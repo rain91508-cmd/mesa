@@ -124,8 +124,8 @@ lp_lgpu_debug_enabled(void)
  * LGPU_ACCT env var is set, every lp_lgpu_translate_nir() attempt
  * emits exactly one line to stderr:
  *
- *    LGPU-ACCT translated stage=<FS|CS|VS|TES|TCS|GS|MESH> words=<n>
- *    LGPU-ACCT declined stage=<FS|CS|VS|TES|TCS|GS|MESH> kind=<xlate|codegen|internal>
+ *    LGPU-ACCT translated stage=<FS|CS|VS|TES|TCS|GS|MESH|TASK> words=<n>
+ *    LGPU-ACCT declined stage=<FS|CS|VS|TES|TCS|GS|MESH|TASK> kind=<xlate|codegen|internal>
  *
  * (kind=xlate: the NIR translator rejected the shader and set a fail
  * reason; kind=codegen: translation succeeded but RISC-V code
@@ -160,9 +160,12 @@ lp_lgpu_acct_enabled(void)
  * ternaries did, which is a silent-mistranslation risk the moment
  * a new stage is attempted). Admission is separate from
  * classification: lp_lgpu_translate_nir() admits
- * VS/FS/CS/TES/TCS/GS/MESH and declines every other stage by
- * name, so the classes may already name task membership for
- * its sequenced landing without admitting it. Mesh (landing 4)
+ * VS/FS/CS/TES/TCS/GS/MESH/TASK and declines every other stage
+ * by name. Task (landing 5) is a workgroup stage like mesh: it
+ * executes on the CS launch machinery, writes the task payload
+ * through the a3 state record's payload address, and launches
+ * the mesh grid by lane-0-predicated stores to the payload
+ * record's grid words. Mesh (landing 4)
  * is a workgroup stage: it executes on the CS launch machinery
  * with per-vertex/per-primitive output stores into the a2
  * output array and set-count/task-payload carriage on the a3
@@ -186,7 +189,8 @@ lgpu_stage_admitted(unsigned stage)
           stage == MESA_SHADER_TESS_EVAL ||
           stage == MESA_SHADER_TESS_CTRL ||
           stage == MESA_SHADER_GEOMETRY ||
-          stage == MESA_SHADER_MESH;
+          stage == MESA_SHADER_MESH ||
+          stage == MESA_SHADER_TASK;
 }
 
 /* Workgroup stages: shared memory, barrier arrival, subgroup id
@@ -2426,6 +2430,7 @@ handle_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_FIRST_HANDLE_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_FIRST_HANDLE_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_FIRST_HANDLE_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_FIRST_HANDLE_W;
    default:
       xlate_fail(x, "tex handle area for unadmitted stage");
       return LGPU_PARAM_FIRST_HANDLE_W;
@@ -2447,6 +2452,7 @@ ext_handle_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_EXT_HANDLE_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_EXT_HANDLE_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_EXT_HANDLE_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_EXT_HANDLE_W;
    default:
       xlate_fail(x, "tex ext handle area for unadmitted stage");
       return LGPU_PARAM_FS_EXT_HANDLE_W;
@@ -2478,6 +2484,7 @@ count_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_FIRST_COUNT_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_FIRST_COUNT_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_FIRST_COUNT_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_FIRST_COUNT_W;
    default:
       xlate_fail(x, "tex count area for unadmitted stage");
       return LGPU_PARAM_FS_FIRST_COUNT_W;
@@ -2495,6 +2502,7 @@ ext_count_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_EXT_COUNT_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_EXT_COUNT_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_EXT_COUNT_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_EXT_COUNT_W;
    default:
       xlate_fail(x, "tex ext count area for unadmitted stage");
       return LGPU_PARAM_FS_EXT_COUNT_W;
@@ -2503,7 +2511,7 @@ ext_count_base_w(struct lgpu_xlate *x)
 
 /* Param-block buffer-area words by stage (FS has its own map;
  * CS/VS/TES/TCS share the 484-word layout under per-stage constants,
- * isa PARAM_<stage>_*; mesh likewise). Unadmitted stages fail by name. */
+ * isa PARAM_<stage>_*; mesh/task likewise). Unadmitted stages fail by name. */
 static unsigned
 param_const_base_w(struct lgpu_xlate *x)
 {
@@ -2515,6 +2523,7 @@ param_const_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_CONST_BASE_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_CONST_BASE_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_CONST_BASE_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_CONST_BASE_W;
    default:
       xlate_fail(x, "const area for unadmitted stage");
       return LGPU_PARAM_FS_CONST_BASE_W;
@@ -2532,6 +2541,7 @@ param_const_size_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_CONST_SIZE_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_CONST_SIZE_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_CONST_SIZE_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_CONST_SIZE_W;
    default:
       xlate_fail(x, "const size area for unadmitted stage");
       return LGPU_PARAM_FS_CONST_SIZE_W;
@@ -2549,6 +2559,7 @@ param_ssbo_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_SSBO_BASE_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_SSBO_BASE_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_SSBO_BASE_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_SSBO_BASE_W;
    default:
       xlate_fail(x, "ssbo area for unadmitted stage");
       return LGPU_PARAM_FS_SSBO_BASE_W;
@@ -2566,6 +2577,7 @@ param_ssbo_size_w(struct lgpu_xlate *x)
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_SSBO_SIZE_W;
    case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_SSBO_SIZE_W;
    case MESA_SHADER_MESH:      return LGPU_PARAM_MESH_SSBO_SIZE_W;
+   case MESA_SHADER_TASK:      return LGPU_PARAM_TASK_SSBO_SIZE_W;
    default:
       xlate_fail(x, "ssbo size area for unadmitted stage");
       return LGPU_PARAM_FS_SSBO_SIZE_W;
@@ -4736,10 +4748,11 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_fail(x, "load_input in GS subset");
       return;
    }
-   if (x->stage == MESA_SHADER_MESH) {
-      /* Mesh has no shader inputs; task data arrives through
-       * the payload intrinsics. Decline by name. */
-      xlate_fail(x, "load_input in mesh subset");
+   if (x->stage == MESA_SHADER_MESH ||
+       x->stage == MESA_SHADER_TASK) {
+      /* Mesh/task have no shader inputs; task data arrives
+       * through the payload intrinsics. Decline by name. */
+      xlate_fail(x, "load_input in mesh/task subset");
       return;
    }
    /* The io offset selects the array/matrix element in channel
@@ -5350,6 +5363,13 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * dynamic io offsets, so it runs before the constant-
        * offset refusal below. */
       xlate_record_store_output(x, instr, NULL);
+      return;
+   }
+   if (x->stage == MESA_SHADER_TASK) {
+      /* Task has no shader outputs; its results are the payload
+       * writes and the launch grid. Decline by name rather than
+       * falling into the FS collection model. */
+      xlate_fail(x, "store_output in task subset");
       return;
    }
    if (x->stage == MESA_SHADER_MESH) {
@@ -6725,6 +6745,14 @@ tex_slot_for_fb_output(struct lgpu_xlate *x, unsigned rt)
 static void
 xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
+   if (x->stage == MESA_SHADER_MESH ||
+       x->stage == MESA_SHADER_TASK) {
+      /* Mesh outputs read back through the per-vertex/
+       * per-primitive load forms; task has no outputs. A plain
+       * load_output has no carriage at either stage. */
+      xlate_fail(x, "load_output in mesh/task subset");
+      return;
+   }
    if (x->stage == MESA_SHADER_TESS_CTRL) {
       /* Patch output readback: row 0 of the shared a2 array
        * (another invocation's patch store is visible here in
@@ -8527,13 +8555,23 @@ xlate_gs_end_primitive(struct lgpu_xlate *x,
  * ignored, as native ignores it.
  *
  * Task payload: the a3 record carries the GPU address of the
- * payload record the native task stage wrote (grid xyz in
- * words 0..2, payload data at +12 -- llvmpipe_draw_mesh_tasks);
- * payload accesses are ordinary memory accesses at +12+offset,
- * atomics through the atomic provider. The shader sees only
- * the GPU address; values the native task wrote are shader
+ * payload record (grid xyz in words 0..2, payload data at +12
+ * -- llvmpipe_draw_mesh_tasks); payload accesses are ordinary
+ * memory accesses at +12+offset, atomics through the atomic
+ * provider. At mesh (landing 4) the record is the one the task
+ * stage wrote; at task (landing 5) it is the record this
+ * workgroup writes for its mesh grid, and
+ * launch_mesh_workgroups stores the grid into words 0..2
+ * predicated to local invocation 0, as native gallivm does
+ * (emit_launch_mesh_workgroups: local_invocation_index == 0
+ * and the exec mask's lane 0 active; a per-lane branch on the
+ * local index is the same predicate in this model, since an
+ * inactive lane 0 does not execute the branch body). The
+ * shader sees only the GPU address; payload values are shader
  * values (a buffer address among them is GPU-form under the
- * sim, exactly what the mesh program must dereference). */
+ * sim, exactly what the mesh program must dereference), and
+ * the host reads the grid words back after the workgroup --
+ * no host pointer is ever published (defect-8). */
 static LLVMValueRef
 mesh_state_load(struct lgpu_xlate *x, unsigned word)
 {
@@ -8580,6 +8618,29 @@ mesh_payload_addr(struct lgpu_xlate *x, nir_src *off_src)
       off, "");
 }
 
+/* i1: this lane is local invocation 0 of its workgroup, from
+ * the TID/WGSIZE CSRs. The mesh set-count and task launch
+ * carriages predicate their stores on it, mirroring the native
+ * scalar (lane-0) stores. */
+static LLVMValueRef
+local_invocation_zero(struct lgpu_xlate *x)
+{
+   LLVMValueRef tx = emit_csrr(x, LGPU_CSR_TID_X);
+   LLVMValueRef ty = emit_csrr(x, LGPU_CSR_TID_Y);
+   LLVMValueRef tz = emit_csrr(x, LGPU_CSR_TID_Z);
+   LLVMValueRef sx = emit_csrr(x, LGPU_CSR_WGSIZE_X);
+   LLVMValueRef sy = emit_csrr(x, LGPU_CSR_WGSIZE_Y);
+   LLVMValueRef idx = LLVMBuildAdd(
+      x->bld, tx,
+      LLVMBuildMul(x->bld, sx,
+                   LLVMBuildAdd(x->bld, ty,
+                                LLVMBuildMul(x->bld, sy, tz, ""), ""),
+                   ""), "");
+   return LLVMBuildICmp(x->bld, LLVMIntEQ, idx,
+                        LLVMConstInt(int_type(x, 32), 0, false),
+                        "");
+}
+
 static void
 xlate_mesh_set_count(struct lgpu_xlate *x,
                      nir_intrinsic_instr *instr)
@@ -8603,20 +8664,7 @@ xlate_mesh_set_count(struct lgpu_xlate *x,
     * SetMeshOutputsEXT). Predicate the stores the same way;
     * lane-0-predicated per-lane stores would let a later lane zero the
     * counts. */
-   LLVMValueRef tx = emit_csrr(x, LGPU_CSR_TID_X);
-   LLVMValueRef ty = emit_csrr(x, LGPU_CSR_TID_Y);
-   LLVMValueRef tz = emit_csrr(x, LGPU_CSR_TID_Z);
-   LLVMValueRef sx = emit_csrr(x, LGPU_CSR_WGSIZE_X);
-   LLVMValueRef sy = emit_csrr(x, LGPU_CSR_WGSIZE_Y);
-   LLVMValueRef idx = LLVMBuildAdd(
-      x->bld, tx,
-      LLVMBuildMul(x->bld, sx,
-                   LLVMBuildAdd(x->bld, ty,
-                                LLVMBuildMul(x->bld, sy, tz, ""), ""),
-                   ""), "");
-   LLVMValueRef is_lane0 = LLVMBuildICmp(
-      x->bld, LLVMIntEQ, idx,
-      LLVMConstInt(int_type(x, 32), 0, false), "");
+   LLVMValueRef is_lane0 = local_invocation_zero(x);
    LLVMBasicBlockRef then_bb = LLVMAppendBasicBlockInContext(
       x->ctx, x->func, "lgpu_mesh_count_then");
    LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(
@@ -8625,6 +8673,57 @@ xlate_mesh_set_count(struct lgpu_xlate *x,
    LLVMPositionBuilderAtEnd(x->bld, then_bb);
    mesh_state_store(x, LP_LGPU_MESH_STATE_VERT_COUNT_W, verts);
    mesh_state_store(x, LP_LGPU_MESH_STATE_PRIM_COUNT_W, prims);
+   LLVMBuildBr(x->bld, cont_bb);
+   LLVMPositionBuilderAtEnd(x->bld, cont_bb);
+}
+
+static void
+xlate_task_launch(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
+{
+   if (x->stage != MESA_SHADER_TASK) {
+      xlate_fail(x, "launch_mesh_workgroups outside task subset");
+      return;
+   }
+   LLVMValueRef grid[3];
+   for (unsigned c = 0; c < 3; c++) {
+      grid[c] = def_comp_as(x, instr->src[0].ssa, c, false);
+      if (!grid[c]) {
+         xlate_fail(x, "launch_mesh_workgroups operand missing");
+         return;
+      }
+      if (LLVMGetIntTypeWidth(LLVMTypeOf(grid[c])) != 32)
+         grid[c] = LLVMBuildTrunc(x->bld, grid[c],
+                                  int_type(x, 32), "");
+   }
+   /* Native stores the grid from local invocation 0 only
+    * (emit_launch_mesh_workgroups), predicated on that
+    * invocation being active; an unpredicated per-lane store
+    * would let the last lane win. The host reads the words
+    * after the workgroup finishes and sizes the mesh grid
+    * from them, so terminating semantics need no enforcement
+    * here. A workgroup that never launches leaves the
+    * calloc-zeroed grid, launching no mesh workgroups, as
+    * native. */
+   LLVMValueRef is_lane0 = local_invocation_zero(x);
+   LLVMValueRef base = mesh_state_load(
+      x, LP_LGPU_MESH_STATE_PAYLOAD_W);
+   LLVMBasicBlockRef then_bb = LLVMAppendBasicBlockInContext(
+      x->ctx, x->func, "lgpu_task_launch_then");
+   LLVMBasicBlockRef cont_bb = LLVMAppendBasicBlockInContext(
+      x->ctx, x->func, "lgpu_task_launch_cont");
+   LLVMBuildCondBr(x->bld, is_lane0, then_bb, cont_bb);
+   LLVMPositionBuilderAtEnd(x->bld, then_bb);
+   for (unsigned c = 0; c < 3; c++) {
+      LLVMValueRef addr = LLVMBuildAdd(
+         x->bld, base,
+         LLVMConstInt(int_type(x, 32), c * 4, false), "");
+      LLVMValueRef store = LLVMBuildStore(
+         x->bld, grid[c],
+         LLVMBuildIntToPtr(x->bld, addr,
+                           LLVMPointerType(int_type(x, 32), 0),
+                           ""));
+      LLVMSetAlignment(store, 4);
+   }
    LLVMBuildBr(x->bld, cont_bb);
    LLVMPositionBuilderAtEnd(x->bld, cont_bb);
 }
@@ -8704,8 +8803,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_mesh_set_count(x, instr);
       break;
    case nir_intrinsic_load_task_payload: {
-      if (x->stage != MESA_SHADER_MESH) {
-         xlate_fail(x, "load_task_payload outside mesh subset");
+      if (x->stage != MESA_SHADER_MESH &&
+          x->stage != MESA_SHADER_TASK) {
+         xlate_fail(x, "load_task_payload outside mesh/task subset");
          break;
       }
       LLVMValueRef addr = mesh_payload_addr(x, &instr->src[0]);
@@ -8714,8 +8814,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_store_task_payload: {
-      if (x->stage != MESA_SHADER_MESH) {
-         xlate_fail(x, "store_task_payload outside mesh subset");
+      if (x->stage != MESA_SHADER_MESH &&
+          x->stage != MESA_SHADER_TASK) {
+         xlate_fail(x, "store_task_payload outside mesh/task subset");
          break;
       }
       LLVMValueRef addr = mesh_payload_addr(x, &instr->src[1]);
@@ -8725,8 +8826,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    }
    case nir_intrinsic_task_payload_atomic:
    case nir_intrinsic_task_payload_atomic_swap: {
-      if (x->stage != MESA_SHADER_MESH) {
-         xlate_fail(x, "task_payload_atomic outside mesh subset");
+      if (x->stage != MESA_SHADER_MESH &&
+          x->stage != MESA_SHADER_TASK) {
+         xlate_fail(x, "task_payload_atomic outside mesh/task subset");
          break;
       }
       const bool is_swap =
@@ -8752,10 +8854,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_launch_mesh_workgroups:
-      /* The task stage's launch intrinsic: task execution is
-       * sequenced after mesh, so this declines by name (the
-       * mesh gate refuses the shape first). */
-      xlate_fail(x, "launch_mesh_workgroups outside task subset");
+      xlate_task_launch(x, instr);
       break;
    case nir_intrinsic_load_output:
       xlate_load_output(x, instr);
@@ -9353,8 +9452,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * (lp_state_cs.c); derive it from the workgroup-size CSRs
        * at the ISA subgroup size 8.  Other stages have no such
        * count in this model: decline by name. */
-      if (!x_stage_workgroup(x) ||
-          x->stage == MESA_SHADER_TASK) {
+      if (!x_stage_workgroup(x)) {
          xlate_fail(x, "load_num_subgroups in non-workgroup stage");
          break;
       }
@@ -9501,11 +9599,13 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * system_values.draw_id).  Mesh (landing 4) joins: the
        * CS-family shim receives the mesh draw's index the same
        * way (llvmpipe_draw_mesh_tasks job_info.draw_id) and
-       * serves the same CSR. Other stages keep declining by
-       * name rather than reading an unserved CSR. */
+       * serves the same CSR; task (landing 5) joins on the
+       * same job_info. Other stages keep declining by name
+       * rather than reading an unserved CSR. */
       if (x->stage != MESA_SHADER_VERTEX &&
-          x->stage != MESA_SHADER_MESH) {
-         xlate_fail(x, "load_draw_id in non-VS/mesh stage");
+          x->stage != MESA_SHADER_MESH &&
+          x->stage != MESA_SHADER_TASK) {
+         xlate_fail(x, "load_draw_id in non-VS/mesh/task stage");
          break;
       }
       LLVMValueRef v = emit_csrr(x, LGPU_CSR_DRAWID);
@@ -12853,8 +12953,7 @@ struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 {
    if (!lgpu_stage_admitted(stage)) {
-      /* Task execution is sequenced after mesh
-       * (diag-stages.md); an unadmitted stage declines by name
+      /* An unadmitted stage declines by name
        * here and never defaults into another stage's subset.
        * Callers gate first (LGPU-GATE census), so this counted
        * decline is the backstop, not the policy surface. */
@@ -13065,7 +13164,8 @@ out:
 
    struct lp_lgpu_program *prog = codegen(x);
    if (prog && (stage == MESA_SHADER_COMPUTE ||
-                stage == MESA_SHADER_MESH))
+                stage == MESA_SHADER_MESH ||
+                stage == MESA_SHADER_TASK))
       prog->cs_derivative_group_quads =
          nir->info.derivative_group == DERIVATIVE_GROUP_QUADS;
    if (prog && stage == MESA_SHADER_FRAGMENT) {
