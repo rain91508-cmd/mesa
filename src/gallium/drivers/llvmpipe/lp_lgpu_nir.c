@@ -124,8 +124,8 @@ lp_lgpu_debug_enabled(void)
  * LGPU_ACCT env var is set, every lp_lgpu_translate_nir() attempt
  * emits exactly one line to stderr:
  *
- *    LGPU-ACCT translated stage=<FS|CS|VS|TES|TCS> words=<n>
- *    LGPU-ACCT declined stage=<FS|CS|VS|TES|TCS> kind=<xlate|codegen|internal>
+ *    LGPU-ACCT translated stage=<FS|CS|VS|TES|TCS|GS> words=<n>
+ *    LGPU-ACCT declined stage=<FS|CS|VS|TES|TCS|GS> kind=<xlate|codegen|internal>
  *
  * (kind=xlate: the NIR translator rejected the shader and set a fail
  * reason; kind=codegen: translation succeeded but RISC-V code
@@ -159,10 +159,14 @@ lp_lgpu_acct_enabled(void)
  * unknown or unadmitted stage to VS or FS (the pre-landing
  * ternaries did, which is a silent-mistranslation risk the moment
  * a new stage is attempted). Admission is separate from
- * classification: lp_lgpu_translate_nir() admits VS/FS/CS/TES/TCS
+ * classification: lp_lgpu_translate_nir() admits VS/FS/CS/TES/TCS/GS
  * and declines every other stage by name, so the classes may
- * already name GS/mesh/task membership for their sequenced
- * landings without admitting them. TCS (landing 2) is a patch
+ * already name mesh/task membership for their sequenced
+ * landings without admitting them. GS (landing 3) is a
+ * record-graphics stage (per-lane current-vertex record) whose
+ * per-vertex inputs ride the patch channel-linear addressing
+ * form and whose emit/end-primitive are memory carriage on the
+ * a3 state record. TCS (landing 2) is a patch
  * stage with workgroup-like shared/barrier surface: it joins
  * neither the workgroup class (its system values are invocation/
  * patch values, not workgroup values) nor the record-graphics
@@ -176,7 +180,8 @@ lgpu_stage_admitted(unsigned stage)
           stage == MESA_SHADER_FRAGMENT ||
           stage == MESA_SHADER_COMPUTE ||
           stage == MESA_SHADER_TESS_EVAL ||
-          stage == MESA_SHADER_TESS_CTRL;
+          stage == MESA_SHADER_TESS_CTRL ||
+          stage == MESA_SHADER_GEOMETRY;
 }
 
 /* Workgroup stages: shared memory, barrier arrival, subgroup id
@@ -2414,6 +2419,7 @@ handle_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_FIRST_HANDLE_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_FIRST_HANDLE_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_FIRST_HANDLE_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_FIRST_HANDLE_W;
    default:
       xlate_fail(x, "tex handle area for unadmitted stage");
       return LGPU_PARAM_FIRST_HANDLE_W;
@@ -2433,6 +2439,7 @@ ext_handle_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_EXT_HANDLE_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_EXT_HANDLE_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_EXT_HANDLE_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_EXT_HANDLE_W;
    default:
       xlate_fail(x, "tex ext handle area for unadmitted stage");
       return LGPU_PARAM_FS_EXT_HANDLE_W;
@@ -2462,6 +2469,7 @@ count_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_FIRST_COUNT_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_FIRST_COUNT_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_FIRST_COUNT_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_FIRST_COUNT_W;
    default:
       xlate_fail(x, "tex count area for unadmitted stage");
       return LGPU_PARAM_FS_FIRST_COUNT_W;
@@ -2477,6 +2485,7 @@ ext_count_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_EXT_COUNT_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_EXT_COUNT_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_EXT_COUNT_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_EXT_COUNT_W;
    default:
       xlate_fail(x, "tex ext count area for unadmitted stage");
       return LGPU_PARAM_FS_EXT_COUNT_W;
@@ -2495,6 +2504,7 @@ param_const_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_CONST_BASE_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_CONST_BASE_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_CONST_BASE_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_CONST_BASE_W;
    default:
       xlate_fail(x, "const area for unadmitted stage");
       return LGPU_PARAM_FS_CONST_BASE_W;
@@ -2510,6 +2520,7 @@ param_const_size_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_CONST_SIZE_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_CONST_SIZE_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_CONST_SIZE_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_CONST_SIZE_W;
    default:
       xlate_fail(x, "const size area for unadmitted stage");
       return LGPU_PARAM_FS_CONST_SIZE_W;
@@ -2525,6 +2536,7 @@ param_ssbo_base_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_SSBO_BASE_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_SSBO_BASE_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_SSBO_BASE_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_SSBO_BASE_W;
    default:
       xlate_fail(x, "ssbo area for unadmitted stage");
       return LGPU_PARAM_FS_SSBO_BASE_W;
@@ -2540,6 +2552,7 @@ param_ssbo_size_w(struct lgpu_xlate *x)
    case MESA_SHADER_VERTEX:    return LGPU_PARAM_VS_SSBO_SIZE_W;
    case MESA_SHADER_TESS_EVAL: return LGPU_PARAM_TES_SSBO_SIZE_W;
    case MESA_SHADER_TESS_CTRL: return LGPU_PARAM_TCS_SSBO_SIZE_W;
+   case MESA_SHADER_GEOMETRY:  return LGPU_PARAM_GS_SSBO_SIZE_W;
    default:
       xlate_fail(x, "ssbo size area for unadmitted stage");
       return LGPU_PARAM_FS_SSBO_SIZE_W;
@@ -4669,8 +4682,9 @@ static void
 xlate_load_per_vertex_input(struct lgpu_xlate *x,
                             nir_intrinsic_instr *instr)
 {
-   if (!lgpu_stage_patch(x->stage)) {
-      xlate_fail(x, "load_per_vertex_input outside patch subset");
+   if (!lgpu_stage_patch(x->stage) &&
+       x->stage != MESA_SHADER_GEOMETRY) {
+      xlate_fail(x, "load_per_vertex_input outside patch/GS subset");
       return;
    }
    LLVMValueRef vertex = def_comp_as(x, instr->src[0].ssa, 0, false);
@@ -4700,6 +4714,13 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * (see patch_io_chan), so it runs before the constant-
        * offset refusal below. */
       xlate_patch_load_input(x, instr, NULL);
+      return;
+   }
+   if (x->stage == MESA_SHADER_GEOMETRY) {
+      /* GS inputs are per-vertex (load_per_vertex_input); a
+       * plain load_input has no GS carriage and declines by
+       * name rather than falling into the FS interp path. */
+      xlate_fail(x, "load_input in GS subset");
       return;
    }
    /* The io offset selects the array/matrix element in channel
@@ -5086,7 +5107,7 @@ xlate_interp_deref_at_offset(struct lgpu_xlate *x,
  * expose the previous patch's stale value -- undefined in the
  * shader either way, and zero is the safer defined choice. */
 static bool
-tcs_output_chan(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+record_output_chan(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
                 unsigned base, unsigned comp0, unsigned chan_span,
                 unsigned *chan_const, LLVMValueRef *dyn_chan)
 {
@@ -5094,21 +5115,21 @@ tcs_output_chan(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
        x->declared_output_slots == 0 ||
        x->declared_output_slots > LGPU_MAX_SLOTS ||
        base >= x->declared_output_slots) {
-      xlate_fail(x, "TCS output slot beyond declared outputs");
+      xlate_fail(x, "record output slot beyond declared outputs");
       return false;
    }
    if (!patch_io_chan(x, instr, base, comp0, chan_const, dyn_chan))
       return false;
    if (!*dyn_chan &&
        *chan_const + chan_span > x->declared_output_slots * 4) {
-      xlate_fail(x, "TCS output channel beyond declared outputs");
+      xlate_fail(x, "record output channel beyond declared outputs");
       return false;
    }
    return true;
 }
 
 static void
-xlate_tcs_store_output(struct lgpu_xlate *x,
+xlate_record_store_output(struct lgpu_xlate *x,
                        nir_intrinsic_instr *instr,
                        LLVMValueRef vertex)
 {
@@ -5117,7 +5138,7 @@ xlate_tcs_store_output(struct lgpu_xlate *x,
    const unsigned mask = nir_intrinsic_write_mask(instr);
    const unsigned bit_size = nir_src_bit_size(instr->src[0]);
    if (bit_size != 32 && bit_size != 64) {
-      xlate_fail(x, "TCS store_output bit_size out of subset");
+      xlate_fail(x, "record store_output bit_size out of subset");
       return;
    }
    /* Channel span of the masked components, for the constant
@@ -5128,7 +5149,7 @@ xlate_tcs_store_output(struct lgpu_xlate *x,
          span = (bit_size == 64 ? 2 * i + 2 : i + 1);
    unsigned chan_const;
    LLVMValueRef dyn_chan;
-   if (!tcs_output_chan(x, instr, base, comp0, span,
+   if (!record_output_chan(x, instr, base, comp0, span,
                         &chan_const, &dyn_chan))
       return;
    if (bit_size == 64) {
@@ -5139,7 +5160,7 @@ xlate_tcs_store_output(struct lgpu_xlate *x,
          LLVMValueRef bits = def_comp_as(x, instr->src[0].ssa, i,
                                          false);
          if (!bits) {
-            xlate_fail(x, "TCS store_output source missing");
+            xlate_fail(x, "record store_output source missing");
             return;
          }
          LLVMValueRef halves[2];
@@ -5167,7 +5188,7 @@ xlate_tcs_store_output(struct lgpu_xlate *x,
          LLVMValueRef v = def_comp_as(x, instr->src[0].ssa, i,
                                       out_float);
          if (!v) {
-            xlate_fail(x, "TCS store_output source missing");
+            xlate_fail(x, "record store_output source missing");
             return;
          }
          LLVMValueRef ptr = patch_array_ptr(
@@ -5188,7 +5209,7 @@ xlate_tcs_store_output(struct lgpu_xlate *x,
 }
 
 static void
-xlate_tcs_load_output(struct lgpu_xlate *x,
+xlate_record_load_output(struct lgpu_xlate *x,
                       nir_intrinsic_instr *instr,
                       LLVMValueRef vertex)
 {
@@ -5196,13 +5217,13 @@ xlate_tcs_load_output(struct lgpu_xlate *x,
    const unsigned comp0 = nir_intrinsic_component(instr);
    const unsigned ncomp = instr->def.num_components;
    if (instr->def.bit_size != 32 && instr->def.bit_size != 64) {
-      xlate_fail(x, "TCS load_output bit_size out of subset");
+      xlate_fail(x, "record load_output bit_size out of subset");
       return;
    }
    const unsigned chan_step = instr->def.bit_size == 64 ? 2 : 1;
    unsigned chan_const;
    LLVMValueRef dyn_chan;
-   if (!tcs_output_chan(x, instr, base, comp0, chan_step * ncomp,
+   if (!record_output_chan(x, instr, base, comp0, chan_step * ncomp,
                         &chan_const, &dyn_chan))
       return;
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
@@ -5309,7 +5330,17 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * patch addressing form carries compact (tess levels) and
        * dynamic io offsets, so it runs before the constant-
        * offset refusal below. */
-      xlate_tcs_store_output(x, instr, NULL);
+      xlate_record_store_output(x, instr, NULL);
+      return;
+   }
+   if (x->stage == MESA_SHADER_GEOMETRY) {
+      /* GS current-vertex record store: the same channel-linear
+       * form on the per-lane a2 record (vertex row absent), so
+       * compact outputs and dynamic io offsets are address
+       * arithmetic exactly as at TCS. emit_vertex copies the
+       * record to the emit log; the record itself persists
+       * across emits, as the native output registers do. */
+      xlate_record_store_output(x, instr, NULL);
       return;
    }
    /* The io offset selects the array element in channel units
@@ -5650,12 +5681,13 @@ shared_stage(struct lgpu_xlate *x)
 static bool
 cs_fs_vs_stage(struct lgpu_xlate *x)
 {
-   /* Every admitted stage (VS/FS/CS/TES/TCS) carries the buffer
+   /* Every admitted stage (VS/FS/CS/TES/TCS/GS) carries the buffer
     * surface and the fence half of barrier; only workgroup
     * stages carry shared/barrier-arrival/subgroup-id (cs_stage;
     * TCS carries shared/barrier through shared_stage).
-    * At TES/TCS there are no helper lanes either: every launched
-    * lane is a real domain point / patch invocation, so atomics
+    * At TES/TCS/GS there are no helper lanes either: every launched
+    * lane is a real domain point / patch invocation / input
+    * primitive, so atomics
     * execute once per invocation, matching native. */
    if (!lgpu_stage_admitted(x->stage)) {
       xlate_fail(x, "compute intrinsic in unadmitted stage");
@@ -6668,7 +6700,13 @@ xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       /* Patch output readback: row 0 of the shared a2 array
        * (another invocation's patch store is visible here in
        * program order, exactly as in the native array). */
-      xlate_tcs_load_output(x, instr, NULL);
+      xlate_record_load_output(x, instr, NULL);
+      return;
+   }
+   if (x->stage == MESA_SHADER_GEOMETRY) {
+      /* GS own-output readback: the per-lane a2 current-vertex
+       * record store_output writes and emit_vertex copies. */
+      xlate_record_load_output(x, instr, NULL);
       return;
    }
    if (x->stage == MESA_SHADER_TESS_EVAL) {
@@ -6733,7 +6771,7 @@ xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    if (x->stage != MESA_SHADER_FRAGMENT) {
-      xlate_fail(x, "load_output outside FS/TES/TCS subset");
+      xlate_fail(x, "load_output outside FS/TES/TCS/GS subset");
       return;
    }
    const nir_io_semantics sem = nir_intrinsic_io_semantics(instr);
@@ -8218,23 +8256,222 @@ xlate_deriv(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool is_y)
    def_set(x, &instr->def, comps, instr->def.num_components, true);
 }
 
-/* Patch-stage subgroup collectives decline by name (TES
- * landing 1, TCS landing 2): TES lanes are domain points in
- * batches of 32 and native TCS runs SoA chunks of
- * vector_length=4 invocations, so neither native subgroup
- * grouping is the ISA's 8-consecutive-lane subgroup, and
- * admitting them would silently change ballot/shuffle/reduce
- * semantics against the native arm. The TES/TCS install gates
- * refuse the shape first (LGPU-GATE census); this is the
- * translator backstop. VS/FS/CS subgroup behavior is
- * unchanged. */
+/* Patch/GS-stage subgroup collectives decline by name (TES
+ * landing 1, TCS landing 2, GS landing 3): TES lanes are domain
+ * points in batches of 32 and native TCS/GS run SoA chunks of
+ * vector_length=4 invocations/primitives, so neither native
+ * subgroup grouping is the ISA's 8-consecutive-lane subgroup,
+ * and admitting them would silently change ballot/shuffle/
+ * reduce semantics against the native arm. The TES/TCS/GS
+ * install gates refuse the shape first (LGPU-GATE census);
+ * this is the translator backstop. VS/FS/CS subgroup behavior
+ * is unchanged. */
 static bool
 patch_subgroup_decline(struct lgpu_xlate *x)
 {
-   if (!lgpu_stage_patch(x->stage))
+   if (!lgpu_stage_patch(x->stage) &&
+       x->stage != MESA_SHADER_GEOMETRY)
       return false;
-   xlate_fail(x, "subgroup op in patch-stage subset");
+   xlate_fail(x, "subgroup op in patch/GS-stage subset");
    return true;
+}
+
+/* GS emit/end-primitive carriage (stage execution landing 3,
+ * diag-stages.md section 4): memory carriage through the a3
+ * per-lane state record (lp_lgpu_nir.h layout), no new ISA op.
+ * The semantics are the native gallivm ones exactly
+ * (lp_bld_nir_soa.c emit_vertex/end_primitive_masked +
+ * draw_llvm.c draw_gs_llvm_emit_vertex/end_primitive):
+ *   - a stream at or past the shader's vertex-stream count is
+ *     a no-op (counters untouched);
+ *   - emit past max_output_vertices (per stream total) is
+ *     masked off: the copy lands in the sink slot
+ *     (primitive_boundary - 1 == max_output_vertices) and the
+ *     counters do not advance;
+ *   - end_primitive with no vertices in the current primitive
+ *     records nothing and does not advance the primitive count;
+ *   - otherwise emit copies the current-vertex record into the
+ *     emit log at the stream's total and advances total/current,
+ *     and end_primitive records the current vertex count in the
+ *     primitive-length log, advances the primitive count and
+ *     clears the current count.
+ * The shim scatters the emit log into the native per-stream
+ * vertex_header regions and fills the native emitted-count /
+ * primitive-length arrays from the counters, so transform
+ * feedback and post-GS clipping read exactly the native layout.
+ * Predication is branchless (selects on the counter updates and
+ * a sink word for the length store): the CF walker owns basic
+ * blocks, and a hand-built branch here would break its mask
+ * discipline, the demote_if lesson. */
+static LLVMValueRef
+gs_state_ptr(struct lgpu_xlate *x, LLVMValueRef word_off)
+{
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef addr = LLVMBuildAdd(
+      x->bld, x->arg[3],
+      LLVMBuildMul(x->bld, word_off, LLVMConstInt(i32, 4, false),
+                   ""),
+      "");
+   return LLVMBuildIntToPtr(x->bld, addr,
+                            LLVMPointerType(i32, 0), "");
+}
+
+static LLVMValueRef
+gs_state_load(struct lgpu_xlate *x, unsigned word)
+{
+   LLVMValueRef v = LLVMBuildLoad2(
+      x->bld, int_type(x, 32),
+      gs_state_ptr(x, LLVMConstInt(int_type(x, 32), word, false)),
+      "");
+   LLVMSetAlignment(v, 4);
+   return v;
+}
+
+static void
+gs_state_store(struct lgpu_xlate *x, unsigned word, LLVMValueRef v)
+{
+   LLVMValueRef store = LLVMBuildStore(
+      x->bld, v,
+      gs_state_ptr(x, LLVMConstInt(int_type(x, 32), word, false)));
+   LLVMSetAlignment(store, 4);
+}
+
+static bool
+gs_stream_ok(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
+             unsigned *stream)
+{
+   if (x->stage != MESA_SHADER_GEOMETRY) {
+      xlate_fail(x, "emit/end-primitive outside GS subset");
+      return false;
+   }
+   *stream = nir_intrinsic_stream_id(instr);
+   if (*stream >= LP_LGPU_GS_MAX_STREAMS) {
+      xlate_fail(x, "emit/end-primitive stream beyond 4");
+      return false;
+   }
+   if (x->declared_output_slots > LGPU_MAX_SLOTS) {
+      xlate_fail(x, "emit with declared outputs beyond slot space");
+      return false;
+   }
+   return true;
+}
+
+static void
+xlate_gs_emit_vertex(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
+{
+   unsigned stream;
+   if (!gs_stream_ok(x, instr, &stream))
+      return;
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef one = LLVMConstInt(i32, 1, false);
+   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
+   LLVMValueRef max_out = gs_state_load(x, LP_LGPU_GS_STATE_MAX_OUT_W);
+   LLVMValueRef num_streams =
+      gs_state_load(x, LP_LGPU_GS_STATE_NUM_STREAMS_W);
+   LLVMValueRef total =
+      gs_state_load(x, LP_LGPU_GS_STATE_TOTAL_W + stream);
+   LLVMValueRef cur =
+      gs_state_load(x, LP_LGPU_GS_STATE_CUR_W + stream);
+   /* live = stream < num_streams && total < max_out */
+   LLVMValueRef live = LLVMBuildAnd(
+      x->bld,
+      LLVMBuildICmp(x->bld, LLVMIntULT,
+                    LLVMConstInt(i32, stream, false), num_streams, ""),
+      LLVMBuildICmp(x->bld, LLVMIntULT, total, max_out, ""), "");
+   LLVMValueRef inc = LLVMBuildSelect(x->bld, live, one, zero, "");
+   /* Copy destination: log[stream][min(total, max_out)] -- the
+    * sink slot is index max_out (boundary - 1), so a masked-off
+    * emit overwrites the sink exactly as native does. */
+   LLVMValueRef idx = LLVMBuildSelect(
+      x->bld,
+      LLVMBuildICmp(x->bld, LLVMIntULT, total, max_out, ""),
+      total, max_out, "");
+   const unsigned out_slots =
+      x->declared_output_slots ? x->declared_output_slots : 1;
+   LLVMValueRef boundary = LLVMBuildAdd(x->bld, max_out, one, "");
+   LLVMValueRef slot_off = LLVMBuildMul(
+      x->bld,
+      LLVMBuildAdd(
+         x->bld,
+         LLVMBuildMul(x->bld, LLVMConstInt(i32, stream, false),
+                      boundary, ""),
+         idx, ""),
+      LLVMConstInt(i32, out_slots * 16, false), "");
+   LLVMValueRef log_base =
+      gs_state_load(x, LP_LGPU_GS_STATE_EMIT_LOG_W);
+   LLVMValueRef dst = LLVMBuildAdd(x->bld, log_base, slot_off, "");
+   for (unsigned w = 0; w < x->declared_output_slots * 4; w++) {
+      LLVMValueRef src_ptr = LLVMBuildIntToPtr(
+         x->bld,
+         LLVMBuildAdd(x->bld, x->arg[2],
+                      LLVMConstInt(i32, w * 4, false), ""),
+         LLVMPointerType(i32, 0), "");
+      LLVMValueRef v = LLVMBuildLoad2(x->bld, i32, src_ptr, "");
+      LLVMSetAlignment(v, 4);
+      LLVMValueRef dst_ptr = LLVMBuildIntToPtr(
+         x->bld,
+         LLVMBuildAdd(x->bld, dst, LLVMConstInt(i32, w * 4, false),
+                      ""),
+         LLVMPointerType(i32, 0), "");
+      LLVMValueRef store = LLVMBuildStore(x->bld, v, dst_ptr);
+      LLVMSetAlignment(store, 4);
+   }
+   gs_state_store(x, LP_LGPU_GS_STATE_TOTAL_W + stream,
+                  LLVMBuildAdd(x->bld, total, inc, ""));
+   gs_state_store(x, LP_LGPU_GS_STATE_CUR_W + stream,
+                  LLVMBuildAdd(x->bld, cur, inc, ""));
+}
+
+static void
+xlate_gs_end_primitive(struct lgpu_xlate *x,
+                       nir_intrinsic_instr *instr)
+{
+   unsigned stream;
+   if (!gs_stream_ok(x, instr, &stream))
+      return;
+   LLVMTypeRef i32 = int_type(x, 32);
+   LLVMValueRef one = LLVMConstInt(i32, 1, false);
+   LLVMValueRef zero = LLVMConstInt(i32, 0, false);
+   LLVMValueRef max_out = gs_state_load(x, LP_LGPU_GS_STATE_MAX_OUT_W);
+   LLVMValueRef num_streams =
+      gs_state_load(x, LP_LGPU_GS_STATE_NUM_STREAMS_W);
+   LLVMValueRef cur =
+      gs_state_load(x, LP_LGPU_GS_STATE_CUR_W + stream);
+   LLVMValueRef prims =
+      gs_state_load(x, LP_LGPU_GS_STATE_PRIMS_W + stream);
+   /* live = stream < num_streams && cur != 0 */
+   LLVMValueRef live = LLVMBuildAnd(
+      x->bld,
+      LLVMBuildICmp(x->bld, LLVMIntULT,
+                    LLVMConstInt(i32, stream, false), num_streams, ""),
+      LLVMBuildICmp(x->bld, LLVMIntNE, cur, zero, ""), "");
+   /* Length store: prim_lengths[stream][prims] when live, the
+    * sink word otherwise. prims <= total <= max_out, and live
+    * implies prims < max_out (each recorded primitive held at
+    * least one vertex), so the live index is in the log. */
+   LLVMValueRef len_word = LLVMBuildAdd(
+      x->bld,
+      LLVMConstInt(i32,
+                   LP_LGPU_GS_STATE_PRIM_LENGTHS_W, false),
+      LLVMBuildAdd(
+         x->bld,
+         LLVMBuildMul(x->bld, LLVMConstInt(i32, stream, false),
+                      max_out, ""),
+         prims, ""),
+      "");
+   LLVMValueRef dst_word = LLVMBuildSelect(
+      x->bld, live, len_word,
+      LLVMConstInt(i32, LP_LGPU_GS_STATE_SINK_W, false), "");
+   LLVMValueRef store = LLVMBuildStore(
+      x->bld, cur, gs_state_ptr(x, dst_word));
+   LLVMSetAlignment(store, 4);
+   gs_state_store(x, LP_LGPU_GS_STATE_PRIMS_W + stream,
+                  LLVMBuildAdd(
+                     x->bld, prims,
+                     LLVMBuildSelect(x->bld, live, one, zero, ""),
+                     ""));
+   gs_state_store(x, LP_LGPU_GS_STATE_CUR_W + stream,
+                  LLVMBuildSelect(x->bld, live, zero, cur, ""));
 }
 
 static void
@@ -8276,7 +8513,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       LLVMValueRef vertex = tcs_vertex_index(x, instr, 1);
       if (vertex)
-         xlate_tcs_store_output(x, instr, vertex);
+         xlate_record_store_output(x, instr, vertex);
       break;
    }
    case nir_intrinsic_load_per_vertex_output: {
@@ -8286,7 +8523,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       }
       LLVMValueRef vertex = tcs_vertex_index(x, instr, 0);
       if (vertex)
-         xlate_tcs_load_output(x, instr, vertex);
+         xlate_record_load_output(x, instr, vertex);
       break;
    }
    case nir_intrinsic_load_output:
@@ -8295,16 +8532,32 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_invocation_id: {
       /* gl_InvocationID in TCS: the lane is the invocation
        * (one warp per patch, lanes = output vertices), served
-       * by the laneid CSR. Other stages have no invocation id
-       * in this model and decline by name. */
+       * by the laneid CSR. In GS the invocation id is uniform
+       * per call (the draw code runs one JIT call per GS
+       * invocation over the same primitives), so it rides the
+       * a3 state record's invocation word, shim-initialized
+       * per launch. Other stages have no invocation id in
+       * this model and decline by name. */
+      if (x->stage == MESA_SHADER_GEOMETRY) {
+         LLVMValueRef v = gs_state_load(
+            x, LP_LGPU_GS_STATE_INVOCATION_W);
+         def_set(x, &instr->def, &v, 1, false);
+         break;
+      }
       if (x->stage != MESA_SHADER_TESS_CTRL) {
-         xlate_fail(x, "load_invocation_id outside TCS subset");
+         xlate_fail(x, "load_invocation_id outside TCS/GS subset");
          break;
       }
       LLVMValueRef v = emit_csrr(x, LGPU_CSR_LANEID);
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
+   case nir_intrinsic_emit_vertex:
+      xlate_gs_emit_vertex(x, instr);
+      break;
+   case nir_intrinsic_end_primitive:
+      xlate_gs_end_primitive(x, instr);
+      break;
    case nir_intrinsic_load_workgroup_id:
       if (cs_stage(x))
          cs_sysval3(x, instr, LGPU_CSR_WGID_X);
@@ -8517,13 +8770,14 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    }
    case nir_intrinsic_load_scratch: {
       /* Scratch is a per-lane frame alloca (scratch_addr); the
-       * TES/TCS shims provision the same stack arena as VS/CS,
+       * TES/TCS/GS shims provision the same stack arena as VS/CS,
        * so they admit it beside CS. FS/VS keep declining (no
        * population prices widening them here). */
       if (!x_stage_workgroup(x) &&
           x->stage != MESA_SHADER_TESS_EVAL &&
-          x->stage != MESA_SHADER_TESS_CTRL) {
-         xlate_fail(x, "scratch outside CS/TES/TCS subset");
+          x->stage != MESA_SHADER_TESS_CTRL &&
+          x->stage != MESA_SHADER_GEOMETRY) {
+         xlate_fail(x, "scratch outside CS/TES/TCS/GS subset");
          break;
       }
       LLVMValueRef addr = scratch_addr(x, &instr->src[0]);
@@ -8534,8 +8788,9 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_store_scratch: {
       if (!x_stage_workgroup(x) &&
           x->stage != MESA_SHADER_TESS_EVAL &&
-          x->stage != MESA_SHADER_TESS_CTRL) {
-         xlate_fail(x, "scratch outside CS/TES/TCS subset");
+          x->stage != MESA_SHADER_TESS_CTRL &&
+          x->stage != MESA_SHADER_GEOMETRY) {
+         xlate_fail(x, "scratch outside CS/TES/TCS/GS subset");
          break;
       }
       LLVMValueRef addr = scratch_addr(x, &instr->src[1]);
@@ -9103,13 +9358,14 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       break;
    }
    case nir_intrinsic_load_primitive_id: {
-      /* gl_PrimitiveID at the patch stages: the patch id,
-       * served by the TES/TCS shims through PRIMID. Restricted
-       * to the patch stages: FS primid carriage is its own
-       * population and keeps its current behavior rather than
-       * changing under these landings. */
-      if (!lgpu_stage_patch(x->stage)) {
-         xlate_fail(x, "load_primitive_id outside patch subset");
+      /* gl_PrimitiveID at the patch stages (the patch id) and
+       * at GS (the input primitive's id, per lane): served by
+       * the TES/TCS/GS shims through PRIMID. FS primid carriage
+       * is its own population and keeps its current behavior
+       * rather than changing under these landings. */
+      if (!lgpu_stage_patch(x->stage) &&
+          x->stage != MESA_SHADER_GEOMETRY) {
+         xlate_fail(x, "load_primitive_id outside patch/GS subset");
          break;
       }
       LLVMValueRef v = emit_csrr(x, LGPU_CSR_PRIMID);
@@ -10822,12 +11078,13 @@ collect_io_info(struct lgpu_xlate *x)
    memset(x->in_interp_mode, -1, sizeof(x->in_interp_mode));
    nir_foreach_shader_in_variable(var, x->nir) {
       const unsigned slot = var->data.driver_location;
-      /* Arrayed IO at patch stages (TES per-vertex inputs): the outer
+      /* Arrayed IO at patch/GS stages (per-vertex inputs): the outer
        * array dimension is the vertex axis, not slot space; the
        * element type carries the slots (nir_is_arrayed_io, the
        * same strip nir_lower_io and nir_gather_info apply). */
       const struct glsl_type *type = var->type;
-      if (lgpu_stage_patch(x->stage) &&
+      if ((lgpu_stage_patch(x->stage) ||
+           x->stage == MESA_SHADER_GEOMETRY) &&
           nir_is_arrayed_io(var, x->nir->info.stage))
          type = glsl_get_array_element(type);
       const unsigned slots = nir_variable_count_slots(var, type);
@@ -12218,12 +12475,13 @@ codegen(struct lgpu_xlate *x)
       prog->interp_channels = x->interp_channels;
       prog->nr_input_slots = x->nr_input_slots;
       prog->nr_output_slots = x->nr_output_slots;
-      if (lgpu_stage_patch(x->stage)) {
-         /* Patch-stage slot counts are the declared extents:
+      if (lgpu_stage_patch(x->stage) ||
+          x->stage == MESA_SHADER_GEOMETRY) {
+         /* Patch/GS-stage slot counts are the declared extents:
           * the shims repack the a1 array at the declared stride
           * the translator emitted and scatter the declared
           * output slots. Install facts (maps and stage facts)
-          * start unclaimed; the lp_lgpu_tes/tcs_set_install_facts
+          * start unclaimed; the lp_lgpu_tes/tcs/gs_set_install_facts
           * hooks fill them. */
          prog->nr_input_slots = x->declared_input_slots;
          prog->nr_output_slots = x->declared_output_slots;
@@ -12232,6 +12490,8 @@ codegen(struct lgpu_xlate *x)
             prog->tes_out_map[i] = -1;
             prog->tcs_in_map[i] = -1;
             prog->tcs_out_map[i] = -1;
+            prog->gs_in_map[i] = -1;
+            prog->gs_out_map[i] = -1;
          }
          prog->tes_primid_slot = -1;
          prog->tcs_shared_size = x->nir->info.shared_size;
@@ -12350,7 +12610,7 @@ struct lp_lgpu_program *
 lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
 {
    if (!lgpu_stage_admitted(stage)) {
-      /* GS/mesh/task execution is sequenced after TCS
+      /* Mesh/task execution is sequenced after GS
        * (diag-stages.md); an unadmitted stage declines by name
        * here and never defaults into another stage's subset.
        * Callers gate first (LGPU-GATE census), so this counted

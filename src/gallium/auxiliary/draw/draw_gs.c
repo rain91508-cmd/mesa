@@ -411,6 +411,15 @@ llvm_gs_run(struct draw_context *draw,
    }
 
    struct draw_gs_jit_context *jit_context = &draw->llvm->gs_jit_context;
+   /* LGPU sim (stage execution landing 3): stash the variant's
+    * translated program for the GS shim (NULL when the variant
+    * runs native; the shim is installed as jit_func only when a
+    * program exists). Declared locally: libgallium cannot
+    * include llvmpipe headers. */
+   {
+      extern void lp_lgpu_gs_prepare(const void *prog);
+      lp_lgpu_gs_prepare(draw->gs.current_variant->lgpu_prog);
+   }
    draw->gs.current_variant->jit_func(jit_context,
                      &draw->llvm->jit_resources[MESA_SHADER_GEOMETRY],
                      state->gs_input->data,

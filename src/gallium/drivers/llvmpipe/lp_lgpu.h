@@ -108,7 +108,7 @@ bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                          unsigned draw_id, unsigned view_id);
 
 /* ------------------------------------------------------------------ */
-/* Stage execution common + TES/TCS side (lp_lgpu_stages.c, stage        */
+/* Stage execution common + TES/TCS/GS side (lp_lgpu_stages.c, stage        */
 /* execution landing 1, diag-stages.md sections 1-2). The common     */
 /* pieces are the draw-stage shim machinery TES shares with VS:     */
 /* param publication from lp_jit_resources, the per-lane stack       */
@@ -248,6 +248,45 @@ int lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
                          unsigned prim_id,
                          unsigned patch_vertices_in,
                          unsigned view_id);
+
+/* GS side (stage execution landing 3): install gate + facts
+ * + jit func, mirroring the TES/TCS sides. The gate mirrors
+ * the translator subset (slot caps, IO forms, subgroup /
+ * derivative / ray-query / demote shapes, unserved system
+ * values, output-vertex/stream/vector-length caps); compact
+ * IO, dynamic IO offsets, multiple streams, instancing
+ * (invocation count) and clip/cull-distance / layer /
+ * viewport-index output slots are admitted as record data.
+ * The scalar facts come from the draw geometry shader and
+ * the variant key at install (draw_llvm.c). */
+struct draw_gs_llvm_variant_key;
+struct draw_gs_jit_context;
+bool lp_lgpu_gs_variant_supported(const struct draw_gs_llvm_variant_key *key,
+                                  const struct nir_shader *nir,
+                                  const struct tgsi_shader_info *info,
+                                  unsigned max_output_vertices,
+                                  unsigned num_vertex_streams,
+                                  unsigned vector_length);
+void lp_lgpu_gs_set_install_facts(void *prog,
+                                  const struct draw_gs_llvm_variant_key *key,
+                                  const struct nir_shader *nir,
+                                  const struct tgsi_shader_info *info,
+                                  unsigned primitive_boundary,
+                                  unsigned max_output_vertices,
+                                  unsigned num_vertex_streams);
+/* Call-site hook (draw_gs.c): stash the variant's translated
+ * program (thread-local) immediately before jit_func runs, the
+ * TES/TCS prepare pattern. */
+void lp_lgpu_gs_prepare(const void *prog);
+int lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
+                        const struct lp_jit_resources *resources,
+                        float inputs[6][80][4][4],
+                        struct vertex_header **output,
+                        unsigned num_prims,
+                        unsigned instance_id,
+                        int *prim_ids,
+                        unsigned invocation_id,
+                        unsigned view_id);
 
 /* Compute side (lp_lgpu_cs.c, S4). Called from cs_exec_fn instead
  * of the variant's JIT function when the variant carries a

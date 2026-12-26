@@ -3,7 +3,8 @@
  * TES (tessellation evaluation) shim (stage execution landing 1,
  * 2026-12-26; design diag-stages.md sections 1-2) + TCS
  * (tessellation control) shim (landing 2, diag-stages.md
- * section 3).
+ * section 3) + GS (geometry) shim (landing 3, diag-stages.md
+ * section 4).
  *
  * The common pieces are what the draw-stage shims share: param
  * publication from lp_jit_resources (extracted from the VS shim,
@@ -1430,6 +1431,721 @@ lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
          memcpy(outputs[v][draw_slot], outs[v * out_slots + s],
                 4 * sizeof(float));
       }
+   free(pub.heap_copy);
+   free(pub.rt_copy);
+   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* GS install gate (stage execution landing 3).                       */
+/* ------------------------------------------------------------------ */
+
+/* Native GS array widths (draw_gs.h): inputs SoA
+ * [6][PIPE_MAX_SHADER_INPUTS=80][4][4], per-stream vertex_header
+ * output regions of primitive_boundary = max_output_vertices + 1
+ * headers per input primitive. The translator slot cap is 64.
+ * The emit log is [4 streams][boundary][out_slots][4] f32 per
+ * lane; the max-output cap bounds its retained size (at the cap
+ * and 64 output slots, 4 lanes x 4 streams x 1025 x 1 KiB). */
+#define LP_LGPU_GS_MAX_SLOTS 64
+#define LP_LGPU_GS_MAX_OUTPUT_VERTICES 1024
+#define LP_LGPU_GS_LANES 4
+
+static bool
+gs_gate_refuse(const char *reason)
+{
+   lp_lgpu_gate_refused("GS", reason);
+   return false;
+}
+
+static bool
+gs_io_var_ok(const struct nir_shader *nir, nir_variable *var,
+             bool is_input)
+{
+   /* Compact IO is admitted at GS (as at TCS): the translator's
+    * channel-linear per-vertex/record addressing carries compact
+    * elements and dynamic io offsets as address arithmetic. */
+   const struct glsl_type *type = var->type;
+   if (is_input && nir_is_arrayed_io(var, nir->info.stage))
+      type = glsl_get_array_element(type);
+   const unsigned slots = nir_variable_count_slots(var, type);
+   if (var->data.driver_location + slots > LP_LGPU_GS_MAX_SLOTS) {
+      lp_lgpu_gate_refused("GS", "io-slot-cap");
+      return false;
+   }
+   if (!patch_io_type_ok(type)) {
+      lp_lgpu_gate_refused("GS", "io-width");
+      return false;
+   }
+   return true;
+}
+
+bool
+lp_lgpu_gs_variant_supported(const struct draw_gs_llvm_variant_key *key,
+                             const struct nir_shader *nir,
+                             const struct tgsi_shader_info *info,
+                             unsigned max_output_vertices,
+                             unsigned num_vertex_streams,
+                             unsigned vector_length)
+{
+   if (!key || !nir || !info)
+      return gs_gate_refuse("no-nir");
+   if (vector_length != LP_LGPU_GS_LANES)
+      return gs_gate_refuse("vector-length");
+   if (max_output_vertices == 0 ||
+       max_output_vertices > LP_LGPU_GS_MAX_OUTPUT_VERTICES ||
+       nir->info.gs.vertices_out > max_output_vertices)
+      return gs_gate_refuse("max-output-vertices");
+   /* Zero streams is the emit-nothing GS (active_stream_mask
+    * 0): admitted, its side effects still execute on the sim
+    * and every emit/end-primitive is a no-op by the stream
+    * check, exactly as native. */
+   if (num_vertex_streams > LP_LGPU_GS_MAX_STREAMS)
+      return gs_gate_refuse("vertex-streams");
+   if (info->num_inputs > PIPE_MAX_SHADER_INPUTS ||
+       info->num_outputs > PIPE_MAX_SHADER_INPUTS ||
+       key->num_outputs > PIPE_MAX_SHADER_INPUTS + 16)
+      return gs_gate_refuse("io-slot-cap");
+   if (nir->info.shared_size)
+      return gs_gate_refuse("shared-memory");
+   nir_foreach_shader_in_variable(var, nir) {
+      if (!gs_io_var_ok(nir, var, true))
+         return false;
+   }
+   nir_foreach_shader_out_variable(var, nir) {
+      if (!gs_io_var_ok(nir, var, false))
+         return false;
+   }
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
+      (void)var;
+      return gs_gate_refuse("shared-memory");
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return gs_gate_refuse("no-entrypoint");
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            nir_variable *var =
+               nir_deref_instr_get_variable(deref);
+            if (var && (var->data.mode == nir_var_shader_in ||
+                        var->data.mode == nir_var_shader_out) &&
+                deref->deref_type == nir_deref_type_cast)
+               return gs_gate_refuse("io-deref-cast");
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+         switch (ii->intrinsic) {
+         /* Shapes the translator declines at GS. Subgroup
+          * collectives: native GS SoA grouping is chunks of
+          * vector_length=4 primitives, not the ISA 8-lane
+          * subgroup. Derivatives are a fragment concept. Ray
+          * query, demote and interlock are FS-only in the
+          * translator subset. Shared memory does not exist at
+          * GS. Tessellation system values and workgroup/vertex/
+          * draw/sample system values are not served by the GS
+          * shim; a plain load_input has no GS carriage (inputs
+          * are per-vertex). Emit/end-primitive, invocation id,
+          * primitive id, instance id and view index are
+          * admitted. Refusing these at the gate keeps them
+          * native with a census line instead of a counted
+          * decline in a strict group. */
+         case nir_intrinsic_load_subgroup_invocation:
+         case nir_intrinsic_load_subgroup_size:
+         case nir_intrinsic_load_subgroup_id:
+         case nir_intrinsic_load_num_subgroups:
+         case nir_intrinsic_elect:
+         case nir_intrinsic_ballot:
+         case nir_intrinsic_shuffle:
+         case nir_intrinsic_shuffle_down:
+         case nir_intrinsic_shuffle_up:
+         case nir_intrinsic_shuffle_xor:
+         case nir_intrinsic_read_invocation:
+         case nir_intrinsic_read_first_invocation:
+         case nir_intrinsic_reduce:
+         case nir_intrinsic_inclusive_scan:
+         case nir_intrinsic_exclusive_scan:
+         case nir_intrinsic_vote_all:
+         case nir_intrinsic_vote_any:
+         case nir_intrinsic_vote_ieq:
+         case nir_intrinsic_vote_feq:
+            return gs_gate_refuse("subgroup");
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddy_coarse:
+         case nir_intrinsic_ddy_fine:
+            return gs_gate_refuse("derivative");
+         case nir_intrinsic_load_shared:
+         case nir_intrinsic_store_shared:
+         case nir_intrinsic_shared_atomic:
+         case nir_intrinsic_shared_atomic_swap:
+            return gs_gate_refuse("shared-memory");
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_load:
+            return gs_gate_refuse("ray-query");
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_begin_invocation_interlock:
+         case nir_intrinsic_end_invocation_interlock:
+            return gs_gate_refuse("demote-interlock");
+         case nir_intrinsic_interp_deref_at_centroid:
+         case nir_intrinsic_interp_deref_at_sample:
+         case nir_intrinsic_interp_deref_at_offset:
+            return gs_gate_refuse("interp");
+         case nir_intrinsic_load_tess_coord:
+         case nir_intrinsic_load_tess_coord_xy:
+         case nir_intrinsic_load_tess_level_outer:
+         case nir_intrinsic_load_tess_level_inner:
+         case nir_intrinsic_load_tess_level_outer_default:
+         case nir_intrinsic_load_tess_level_inner_default:
+         case nir_intrinsic_load_patch_vertices_in:
+            return gs_gate_refuse("tess-sysval");
+         case nir_intrinsic_load_workgroup_id:
+         case nir_intrinsic_load_local_invocation_id:
+         case nir_intrinsic_load_local_invocation_index:
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_num_workgroups:
+         case nir_intrinsic_load_workgroup_size:
+         case nir_intrinsic_load_vertex_id:
+         case nir_intrinsic_load_draw_id:
+         case nir_intrinsic_load_first_vertex:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_helper_invocation:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_mask_in:
+         case nir_intrinsic_load_sample_pos:
+            return gs_gate_refuse("sysval");
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_per_primitive_input:
+         case nir_intrinsic_store_per_vertex_output:
+         case nir_intrinsic_load_per_vertex_output:
+         case nir_intrinsic_set_vertex_and_primitive_count:
+         case nir_intrinsic_launch_mesh_workgroups:
+            return gs_gate_refuse("stage-intrinsic");
+         case nir_intrinsic_emit_vertex:
+         case nir_intrinsic_end_primitive:
+            if (nir_intrinsic_stream_id(ii) >=
+                LP_LGPU_GS_MAX_STREAMS)
+               return gs_gate_refuse("stream-id");
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* GS install facts.                                                  */
+/* ------------------------------------------------------------------ */
+
+void
+lp_lgpu_gs_set_install_facts(void *prog_ptr,
+                             const struct draw_gs_llvm_variant_key *key,
+                             const struct nir_shader *nir,
+                             const struct tgsi_shader_info *info,
+                             unsigned primitive_boundary,
+                             unsigned max_output_vertices,
+                             unsigned num_vertex_streams)
+{
+   struct lp_lgpu_program *prog = prog_ptr;
+   /* Translator slot -> draw slot maps, identity as at TES/TCS:
+    * the native codegen indexes the SoA input array and the
+    * vertex_header data[] by NIR driver_location against arrays
+    * filled in tgsi-info slot order (draw_gs.c /
+    * lp_bld_nir_soa.c). The maps record exactly the claimed
+    * slots; unclaimed input slots repack as zero and unclaimed
+    * output slots scatter as zero where native writes its
+    * (zero-initialized) output registers. */
+   nir_foreach_shader_in_variable(var, nir) {
+      const struct glsl_type *type = var->type;
+      if (nir_is_arrayed_io(var, nir->info.stage))
+         type = glsl_get_array_element(type);
+      const unsigned slots = nir_variable_count_slots(var, type);
+      for (unsigned k = 0; k < slots; k++) {
+         const unsigned s = var->data.driver_location + k;
+         if (s < LP_LGPU_GS_MAX_SLOTS)
+            prog->gs_in_map[s] = (int)s;
+      }
+   }
+   nir_foreach_shader_out_variable(var, nir) {
+      const struct glsl_type *type = var->type;
+      const unsigned slots = nir_variable_count_slots(var, type);
+      for (unsigned k = 0; k < slots; k++) {
+         const unsigned s = var->data.driver_location + k;
+         if (s < LP_LGPU_GS_MAX_SLOTS)
+            prog->gs_out_map[s] = (int)s;
+      }
+   }
+   prog->gs_num_draw_outputs = key->num_outputs;
+   prog->gs_primitive_boundary = primitive_boundary;
+   prog->gs_max_output_vertices = max_output_vertices;
+   prog->gs_clamp_vertices = nir->info.gs.vertices_out
+                                ? nir->info.gs.vertices_out
+                                : max_output_vertices;
+   prog->gs_num_vertex_streams = num_vertex_streams;
+   prog->gs_clamp_color = key->clamp_vertex_color;
+   prog->gs_color_mask = 0;
+   for (unsigned i = 0; i < info->num_outputs &&
+                         i < LP_LGPU_GS_MAX_SLOTS; i++) {
+      if (info->output_semantic_name[i] == TGSI_SEMANTIC_COLOR ||
+          info->output_semantic_name[i] == TGSI_SEMANTIC_BCOLOR)
+         prog->gs_color_mask |= 1ull << i;
+   }
+}
+
+/* ------------------------------------------------------------------ */
+/* GS jit func.                                                       */
+/* ------------------------------------------------------------------ */
+
+/* GS execution: one warp per JIT call, lanes are the input
+ * primitives (num_prims <= vector_length 4; the draw code
+ * flushes at 4 primitives and runs one call per GS invocation,
+ * so instancing is the caller's loop and the invocation id is
+ * uniform per call). Marshaling follows the ISA section 9 GS
+ * ABI:
+ *   a0 = param block pointer (484-word CS/VS layout under the
+ *        GS constants)
+ *   a1 = per-lane repacked input array [6][declared_slots][4]
+ *        f32, translator slot space (adjacency rows included;
+ *        rows past the input primitive's vertex count repack
+ *        whatever the native SoA array holds, as native reads
+ *        them only through declared per-vertex vars)
+ *   a2 = per-lane current-vertex output record
+ *        [declared_slots][4] f32, zero-initialized per call
+ *   a3 = per-lane emit state record (lp_lgpu_nir.h): header,
+ *        per-stream counters and the primitive-length log; the
+ *        emit log it names is
+ *        [4 streams][primitive_boundary][declared_slots][4] f32
+ * emit_vertex/end_primitive are translator memory carriage on
+ * that state with the native clamp semantics. After the warp,
+ * the shim scatters each lane/stream's emit log into the native
+ * per-stream vertex_header region at lane*primitive_boundary
+ * (clipmask 0, edgeflag 1, vertex_id 0xffff, claimed data slots
+ * through the install map, COLOR clamped when the variant key
+ * asks -- the native convert_to_aos contract) and fills the
+ * native emitted_vertices/emitted_prims/prim_lengths arrays in
+ * their native layout, so fetch_outputs, transform feedback
+ * and post-GS clipping consume exactly what native produced.
+ * The sink slot (boundary - 1 of each lane region) is never
+ * scattered: native masked-off emits write a shared sink at
+ * boundary - 1 of the whole region, which fetch_outputs never
+ * reads (it compacts by the emitted counts). */
+
+#define LP_LGPU_GS_STACK_FLOOR 2048
+
+struct lp_lgpu_gs_csr {
+   uint32_t prim_ids[LP_LGPU_GS_LANES];
+   uint32_t instance_id;
+   uint32_t view_index;
+};
+
+static bool
+lp_lgpu_gs_csr_read(void *opaque, unsigned lane, uint32_t csr,
+                    uint64_t *value)
+{
+   struct lp_lgpu_gs_csr *c = opaque;
+   switch (csr) {
+   case LGPU_CSR_LANEID: *value = lane; return true;
+   case LGPU_CSR_PRIMID:
+      *value = lane < LP_LGPU_GS_LANES ? c->prim_ids[lane] : 0;
+      return true;
+   case LGPU_CSR_INSTANCEID: *value = c->instance_id; return true;
+   /* Native generate_gs leaves base-instance at zero (no such
+    * system value at GS); serve the same zero. */
+   case LGPU_CSR_BASEINSTANCE: *value = 0; return true;
+   case LGPU_CSR_VIEWINDEX: *value = c->view_index; return true;
+   case LGPU_CSR_WARPWIDTH: *value = LP_LGPU_WARP_WIDTH; return true;
+   case LGPU_CSR_STAGE: *value = LGPU_STAGE_GS; return true;
+   case LGPU_CSR_SLMSIZE: *value = 0; return true;
+   case LGPU_CSR_CLOCK_LO:
+      *value = (uint32_t)os_time_get_nano(); return true;
+   case LGPU_CSR_CLOCK_HI: *value = os_time_get_nano() >> 32; return true;
+   default:
+      if (csr >= 0x8C0 && csr <= 0x8CF) {
+         *value = 0;
+         return true;
+      }
+      return false;
+   }
+}
+
+/* Zero the native emitted counts: fetch_outputs then compacts
+ * zero vertices/primitives for this call. */
+static void
+lp_lgpu_gs_zero_output(const struct lp_lgpu_program *prog,
+                       struct draw_gs_jit_context *context)
+{
+   const unsigned streams = prog ? prog->gs_num_vertex_streams : 0;
+   for (unsigned s = 0; s < streams; s++)
+      for (unsigned lane = 0; lane < LP_LGPU_GS_LANES; lane++) {
+         context->emitted_vertices[s * LP_LGPU_GS_LANES + lane] = 0;
+         context->emitted_prims[s * LP_LGPU_GS_LANES + lane] = 0;
+      }
+}
+
+/* Pre-execution refusal fallback, mirroring TES/TCS: native
+ * only when defect-8-safe, else zero emitted counts; accounted
+ * once. */
+static int
+lp_lgpu_gs_fallback(struct draw_gs_jit_context *context,
+                    const struct lp_jit_resources *resources,
+                    const struct lp_lgpu_program *prog,
+                    float inputs[6][PIPE_MAX_SHADER_INPUTS][4][4],
+                    struct vertex_header **output,
+                    unsigned num_prims, unsigned instance_id,
+                    int *prim_ids, unsigned invocation_id,
+                    unsigned view_id)
+{
+   lp_lgpu_stage_publish_declined(
+      (struct lp_lgpu_program *)prog, "GS");
+   if (lp_lgpu_stage_native_fallback_safe(prog))
+      return ((draw_gs_jit_func)prog->native_jit)(
+         context, resources, inputs, output, num_prims,
+         instance_id, prim_ids, invocation_id, view_id);
+   lp_lgpu_gs_zero_output(prog, context);
+   return 0;
+}
+
+static _Thread_local const struct lp_lgpu_program *lp_lgpu_gs_prog;
+
+void
+lp_lgpu_gs_prepare(const void *prog)
+{
+   lp_lgpu_gs_prog = prog;
+}
+
+/* Retained per-thread GS buffers, grown to the high-water mark
+ * (the stack-arena pattern): input repack, current-vertex
+ * records, state records and emit logs for LP_LGPU_GS_LANES
+ * lanes. Replaced buffers are retired, never freed (their GPU
+ * region stays registered for the process life). */
+static _Thread_local uint8_t *lp_lgpu_gs_buf;
+static _Thread_local size_t lp_lgpu_gs_buf_cap;
+
+static uint8_t *
+lp_lgpu_gs_buffer(size_t need)
+{
+   if (lp_lgpu_gs_buf && lp_lgpu_gs_buf_cap >= need)
+      return lp_lgpu_gs_buf;
+   size_t cap = lp_lgpu_gs_buf_cap ? lp_lgpu_gs_buf_cap : 65536;
+   while (cap < need)
+      cap *= 2;
+   uint8_t *buf = aligned_alloc(16, cap);
+   if (!buf)
+      return NULL;
+   lp_lgpu_gs_buf = buf; /* previous buffer retired */
+   lp_lgpu_gs_buf_cap = cap;
+   return buf;
+}
+
+int
+lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
+                    const struct lp_jit_resources *resources,
+                    float inputs[6][PIPE_MAX_SHADER_INPUTS][4][4],
+                    struct vertex_header **output,
+                    unsigned num_prims,
+                    unsigned instance_id,
+                    int *prim_ids,
+                    unsigned invocation_id,
+                    unsigned view_id)
+{
+   const struct lp_lgpu_program *prog = lp_lgpu_gs_prog;
+   if (!prog || prog->frame_size > LP_LGPU_VS_FRAME_MAX ||
+       prog->nr_input_slots > LP_LGPU_GS_MAX_SLOTS ||
+       prog->nr_output_slots > LP_LGPU_GS_MAX_SLOTS ||
+       prog->gs_max_output_vertices == 0 ||
+       prog->gs_max_output_vertices >
+          LP_LGPU_GS_MAX_OUTPUT_VERTICES ||
+       prog->gs_num_vertex_streams > LP_LGPU_GS_MAX_STREAMS ||
+       prog->gs_primitive_boundary !=
+          prog->gs_max_output_vertices + 1 ||
+       num_prims == 0 || num_prims > LP_LGPU_GS_LANES)
+      return lp_lgpu_gs_fallback(context, resources, prog, inputs,
+                                 output, num_prims, instance_id,
+                                 prim_ids, invocation_id, view_id);
+   const unsigned in_slots = prog->nr_input_slots;
+   const unsigned out_slots = prog->nr_output_slots;
+   const unsigned boundary = prog->gs_primitive_boundary;
+   const unsigned max_out = prog->gs_max_output_vertices;
+   const unsigned clamp_out = prog->gs_clamp_vertices
+                                 ? prog->gs_clamp_vertices : max_out;
+   const unsigned streams = prog->gs_num_vertex_streams;
+
+   const size_t stack_per_lane =
+      prog->frame_size > LP_LGPU_GS_STACK_FLOOR
+         ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
+         : (size_t)LP_LGPU_GS_STACK_FLOOR;
+   uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
+                                              LP_LGPU_GS_STACK_FLOOR);
+   if (!stack) {
+      fprintf(stderr, "lp_lgpu: GS stack arena allocation failed\n");
+      return lp_lgpu_gs_fallback(context, resources, prog, inputs,
+                                 output, num_prims, instance_id,
+                                 prim_ids, invocation_id, view_id);
+   }
+
+   /* Buffer layout (per lane): input array, output record,
+    * state record, emit log; each 16-byte aligned. */
+   const size_t in_bytes =
+      6 * (size_t)(in_slots ? in_slots : 1) * 4 * sizeof(float);
+   const size_t rec_bytes =
+      (size_t)(out_slots ? out_slots : 1) * 4 * sizeof(float);
+   const size_t state_bytes =
+      (LP_LGPU_GS_STATE_PRIM_LENGTHS_W +
+       LP_LGPU_GS_MAX_STREAMS * (size_t)max_out) * sizeof(uint32_t);
+   const size_t log_bytes =
+      LP_LGPU_GS_MAX_STREAMS * (size_t)boundary *
+      (out_slots ? out_slots : 1) * 4 * sizeof(float);
+   const size_t lane_bytes =
+      ((in_bytes + 15) & ~(size_t)15) +
+      ((rec_bytes + 15) & ~(size_t)15) +
+      ((state_bytes + 15) & ~(size_t)15) +
+      ((log_bytes + 15) & ~(size_t)15);
+   uint8_t *buf = lp_lgpu_gs_buffer(LP_LGPU_GS_LANES * lane_bytes);
+   if (!buf) {
+      fprintf(stderr, "lp_lgpu: GS buffer allocation failed\n");
+      return lp_lgpu_gs_fallback(context, resources, prog, inputs,
+                                 output, num_prims, instance_id,
+                                 prim_ids, invocation_id, view_id);
+   }
+   uint8_t *lane_in[LP_LGPU_GS_LANES];
+   uint8_t *lane_rec[LP_LGPU_GS_LANES];
+   uint8_t *lane_state[LP_LGPU_GS_LANES];
+   uint8_t *lane_log[LP_LGPU_GS_LANES];
+   for (unsigned lane = 0; lane < LP_LGPU_GS_LANES; lane++) {
+      uint8_t *p = buf + lane * lane_bytes;
+      lane_in[lane] = p;
+      p += (in_bytes + 15) & ~(size_t)15;
+      lane_rec[lane] = p;
+      p += (rec_bytes + 15) & ~(size_t)15;
+      lane_state[lane] = p;
+      p += (state_bytes + 15) & ~(size_t)15;
+      lane_log[lane] = p;
+   }
+
+   uint32_t params[LGPU_PARAM_GS_WORDS];
+   memset(params, 0, sizeof(params));
+
+   struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
+   static const struct lp_lgpu_stage_param_words gs_words = {
+      .ssbo_base_w = LGPU_PARAM_GS_SSBO_BASE_W,
+      .ssbo_size_w = LGPU_PARAM_GS_SSBO_SIZE_W,
+      .const_base_w = LGPU_PARAM_GS_CONST_BASE_W,
+      .const_size_w = LGPU_PARAM_GS_CONST_SIZE_W,
+      .img_table_base_w = LGPU_PARAM_GS_IMG_TABLE_BASE_W,
+      .first_handle_w = LGPU_PARAM_GS_FIRST_HANDLE_W,
+      .first_count_w = LGPU_PARAM_GS_FIRST_COUNT_W,
+      .ext_handle_w = LGPU_PARAM_GS_EXT_HANDLE_W,
+      .ext_count_w = LGPU_PARAM_GS_EXT_COUNT_W,
+   };
+   struct lp_lgpu_stage_publish pub;
+   if (!lp_lgpu_stage_publish_params(prog, resources, params, &gs_words,
+                                     lr, "GS", &pub)) {
+      free(pub.heap_copy);
+      free(pub.rt_copy);
+      return lp_lgpu_gs_fallback(context, resources, prog, inputs,
+                                 output, num_prims, instance_id,
+                                 prim_ids, invocation_id, view_id);
+   }
+
+   /* Repack the SoA input array into per-lane AoS translator
+    * slot space: claimed slots copy through the install map,
+    * unclaimed slots zero. Zero the current-vertex records and
+    * state records; the emit log is read back only up to each
+    * stream's emitted count, so it needs no clearing. */
+   for (unsigned lane = 0; lane < num_prims; lane++) {
+      float *dst = (float *)lane_in[lane];
+      memset(dst, 0, in_bytes);
+      for (unsigned v = 0; v < 6; v++)
+         for (unsigned s = 0; s < in_slots; s++) {
+            const int draw_slot = prog->gs_in_map[s];
+            if (draw_slot < 0)
+               continue;
+            for (unsigned c = 0; c < 4; c++)
+               dst[(v * in_slots + s) * 4 + c] =
+                  inputs[v][draw_slot][c][lane];
+         }
+      memset(lane_rec[lane], 0, rec_bytes);
+      memset(lane_state[lane], 0, state_bytes);
+   }
+
+   const uint32_t params_gpu =
+      lp_lgpu_launch_add(lr, params, sizeof(params));
+   const uint32_t stack_gpu = lp_lgpu_launch_add(
+      lr, stack, LP_LGPU_WARP_WIDTH * stack_per_lane);
+   const uint32_t buf_gpu =
+      lp_lgpu_launch_add(lr, buf, LP_LGPU_GS_LANES * lane_bytes);
+   if (!params_gpu || !stack_gpu || !buf_gpu) {
+      free(pub.heap_copy);
+      free(pub.rt_copy);
+      return lp_lgpu_gs_fallback(context, resources, prog, inputs,
+                                 output, num_prims, instance_id,
+                                 prim_ids, invocation_id, view_id);
+   }
+   lp_lgpu_launch_add_all(lr);
+   if (lr->overflow) {
+      free(pub.heap_copy);
+      free(pub.rt_copy);
+      return lp_lgpu_gs_fallback(context, resources, prog, inputs,
+                                 output, num_prims, instance_id,
+                                 prim_ids, invocation_id, view_id);
+   }
+
+   for (unsigned lane = 0; lane < num_prims; lane++) {
+      uint32_t *state = (uint32_t *)lane_state[lane];
+      state[LP_LGPU_GS_STATE_INVOCATION_W] = invocation_id;
+      state[LP_LGPU_GS_STATE_MAX_OUT_W] = clamp_out;
+      state[LP_LGPU_GS_STATE_NUM_STREAMS_W] = streams;
+      state[LP_LGPU_GS_STATE_EMIT_LOG_W] =
+         buf_gpu + (uint32_t)(lane_log[lane] - buf);
+   }
+
+   struct lp_lgpu_gs_csr csr;
+   for (unsigned lane = 0; lane < LP_LGPU_GS_LANES; lane++)
+      csr.prim_ids[lane] =
+         lane < num_prims ? (uint32_t)prim_ids[lane] : 0;
+   csr.instance_id = instance_id;
+   csr.view_index = view_id;
+   struct lp_lgpu_warp_state w;
+   memset(&w, 0, sizeof(w));
+   for (unsigned i = 0; i < num_prims; i++) {
+      w.x[i][10] = params_gpu; /* a0 */
+      w.x[i][11] = buf_gpu + (uint32_t)(lane_in[i] - buf);    /* a1 */
+      w.x[i][12] = buf_gpu + (uint32_t)(lane_rec[i] - buf);   /* a2 */
+      w.x[i][13] = buf_gpu + (uint32_t)(lane_state[i] - buf); /* a3 */
+      w.x[i][2] = stack_gpu +
+                  (uint32_t)(i + 1) * (uint32_t)stack_per_lane; /* sp */
+   }
+   w.initial_mask = (1u << num_prims) - 1;
+   w.csr_read = lp_lgpu_gs_csr_read;
+   w.csr_opaque = &csr;
+   w.atomic_op = lp_lgpu_host_atomic;
+   w.atomic_opaque = NULL;
+   w.regions = lr->e;
+   w.nr_regions = lr->n;
+   w.region_cache = -1;
+   w.stack_gpu_base = stack_gpu;
+   w.stack_stride = (uint32_t)stack_per_lane;
+   if (prog->uses_textures) {
+      w.tex_op = lp_lgpu_tex_op;
+      w.tex_opaque = pub.tex_ctx;
+      w.tex_img_table = pub.img_table;
+      w.tex_img_table_bytes =
+         pub.tex_ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
+      w.tex_samp_table = pub.samp_table;
+      w.tex_samp_table_bytes =
+         pub.tex_ctx->nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+   }
+
+   if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
+      if (w.fault_access)
+         fprintf(stderr, "lp_lgpu: GS memory fault at pc=%u: %s at "
+                 "GPU 0x%08x\n", w.fault_pc,
+                 w.fault_access == LP_LGPU_FAULT_LOAD ? "load" :
+                 w.fault_access == LP_LGPU_FAULT_STORE ? "store" : "amo",
+                 w.fault_addr);
+      else
+         fprintf(stderr, "lp_lgpu: GS interpreter fault at pc=%u "
+                 "word=0x%08x\n", w.fault_pc, w.fault_word);
+      lp_lgpu_gs_zero_output(prog, context);
+      free(pub.heap_copy);
+      free(pub.rt_copy);
+      return 0;
+   }
+
+   /* Implicit final EndPrimitive per stream: native gallivm's
+    * epilogue calls end_primitive_masked for every stream at
+    * shader end, recording a trailing primitive the shader
+    * emitted vertices into but never ended. Mirror it on the
+    * state counters before scattering. */
+   for (unsigned lane = 0; lane < num_prims; lane++) {
+      uint32_t *state = (uint32_t *)lane_state[lane];
+      for (unsigned s = 0; s < streams; s++) {
+         const unsigned cur = state[LP_LGPU_GS_STATE_CUR_W + s];
+         if (!cur)
+            continue;
+         unsigned prims = state[LP_LGPU_GS_STATE_PRIMS_W + s];
+         if (prims < clamp_out)
+            state[LP_LGPU_GS_STATE_PRIM_LENGTHS_W +
+                  s * clamp_out + prims] = cur;
+         state[LP_LGPU_GS_STATE_PRIMS_W + s] = prims + 1;
+         state[LP_LGPU_GS_STATE_CUR_W + s] = 0;
+      }
+   }
+
+   /* Scatter the emit logs and fill the native count/length
+    * arrays. Lanes past num_prims emitted nothing (native
+    * epilogue writes their zero counters the same way). */
+   const unsigned vertex_size =
+      (unsigned)sizeof(struct vertex_header) +
+      prog->gs_num_draw_outputs * 4 * sizeof(float);
+   for (unsigned s = 0; s < streams; s++) {
+      for (unsigned lane = 0; lane < LP_LGPU_GS_LANES; lane++) {
+         unsigned total = 0, prims = 0;
+         if (lane < num_prims) {
+            const uint32_t *state =
+               (const uint32_t *)lane_state[lane];
+            total = state[LP_LGPU_GS_STATE_TOTAL_W + s];
+            prims = state[LP_LGPU_GS_STATE_PRIMS_W + s];
+            if (total > clamp_out)
+               total = clamp_out;
+            if (prims > clamp_out)
+               prims = clamp_out;
+            const float *log = (const float *)lane_log[lane];
+            for (unsigned j = 0; j < total; j++) {
+               struct vertex_header *vh = (struct vertex_header *)
+                  ((uint8_t *)output[s] +
+                   (size_t)(lane * boundary + j) * vertex_size);
+               memset(vh, 0, vertex_size);
+               vh->clipmask = 0; /* native GS writes clipmask 0 */
+               vh->edgeflag = 1;
+               vh->vertex_id = 0xFFFF;
+               const float *rec =
+                  log + ((size_t)s * boundary + j) *
+                           (out_slots ? out_slots : 1) * 4;
+               for (unsigned slot = 0; slot < out_slots; slot++) {
+                  const int draw_slot = prog->gs_out_map[slot];
+                  if (draw_slot < 0 ||
+                      (unsigned)draw_slot >=
+                         prog->gs_num_draw_outputs)
+                     continue;
+                  memcpy(vh->data[draw_slot], rec + slot * 4,
+                         4 * sizeof(float));
+               }
+               if (prog->gs_clamp_color) {
+                  for (unsigned slot = 0;
+                       slot < prog->gs_num_draw_outputs &&
+                       slot < LP_LGPU_GS_MAX_SLOTS; slot++) {
+                     if (!(prog->gs_color_mask & (1ull << slot)))
+                        continue;
+                     for (unsigned c = 0; c < 4; c++) {
+                        float f = vh->data[slot][c];
+                        vh->data[slot][c] =
+                           fminf(fmaxf(f, 0.0f), 1.0f);
+                     }
+                  }
+               }
+            }
+            for (unsigned j = 0; j < prims; j++)
+               context->prim_lengths[j * streams + s][lane] =
+                  (int)state[LP_LGPU_GS_STATE_PRIM_LENGTHS_W +
+                             s * clamp_out + j];
+         }
+         context->emitted_vertices[s * LP_LGPU_GS_LANES + lane] =
+            (int)total;
+         context->emitted_prims[s * LP_LGPU_GS_LANES + lane] =
+            (int)prims;
+      }
+   }
    free(pub.heap_copy);
    free(pub.rt_copy);
    return 0;

@@ -417,6 +417,13 @@ struct draw_gs_llvm_variant
    char *function_name;
    draw_gs_jit_func jit_func;
 
+   /* LGPU sim (stage execution landing 3): translated Xlgpu
+    * program for this variant (struct lp_lgpu_program in
+    * drivers/llvmpipe), or NULL. Before the key: the key is
+    * variable-sized and its tail would overwrite a field
+    * placed after it. */
+   void *lgpu_prog;
+
    struct llvm_geometry_shader *shader;
 
    /* key is variable-sized, must be last */

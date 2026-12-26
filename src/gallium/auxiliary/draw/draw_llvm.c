@@ -63,6 +63,28 @@ extern int lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
                                 float outputs[32][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS],
                                 uint32_t prim_id, uint32_t patch_vertices_in,
                                 unsigned view_id);
+extern bool lp_lgpu_gs_variant_supported(const struct draw_gs_llvm_variant_key *key,
+                                          const void *nir,
+                                          const void *info,
+                                          unsigned max_output_vertices,
+                                          unsigned num_vertex_streams,
+                                          unsigned vector_length);
+extern void lp_lgpu_gs_set_install_facts(void *prog,
+                                          const struct draw_gs_llvm_variant_key *key,
+                                          const void *nir,
+                                          const void *info,
+                                          unsigned primitive_boundary,
+                                          unsigned max_output_vertices,
+                                          unsigned num_vertex_streams);
+extern int lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
+                                const struct lp_jit_resources *resources,
+                                float inputs[6][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS][TGSI_NUM_CHANNELS],
+                                struct vertex_header **output,
+                                unsigned num_prims,
+                                unsigned instance_id,
+                                int *prim_ids,
+                                unsigned invocation_id,
+                                unsigned view_id);
 extern bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                                 const struct lp_jit_resources *resources,
                                 struct vertex_header *io,
@@ -2650,6 +2672,7 @@ draw_gs_llvm_create_variant(struct draw_llvm *llvm,
       return NULL;
 
    variant->shader = shader;
+   variant->lgpu_prog = NULL; /* variant is not zero-initialized */
 
    snprintf(module_name, sizeof(module_name), "draw_llvm_gs_variant%u",
             variant->shader->variants_created);
@@ -2683,6 +2706,41 @@ draw_gs_llvm_create_variant(struct draw_llvm *llvm,
    variant->jit_func = (draw_gs_jit_func)
          gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
 
+   if (lp_lgpu_sim_enabled() &&
+       llvm->draw->gs.geometry_shader->state.type == PIPE_SHADER_IR_NIR &&
+       lp_lgpu_gs_variant_supported(
+          &variant->key,
+          llvm->draw->gs.geometry_shader->state.ir.nir,
+          &llvm->draw->gs.geometry_shader->info,
+          shader->base.max_output_vertices,
+          shader->base.num_vertex_streams,
+          shader->base.vector_length)) {
+      /* Stage execution landing 3: install the GS sim shim
+       * only when the gate admits the variant (it mirrors the
+       * translator subset; refusals are censused LGPU-GATE and
+       * keep the native JIT) and the real shader's NIR
+       * translated; otherwise keep the native JIT. The native
+       * function is retained in the program for publish-refusal
+       * fallback, gated on defect-8 safety in the shim. The VS
+       * feeding this GS may still run native (its gate refuses
+       * has_gs_or_tes); that widening is a separate item. */
+      void *prog = lp_lgpu_translate_nir(
+         llvm->draw->gs.geometry_shader->state.ir.nir,
+         3 /* MESA_SHADER_GEOMETRY */);
+      if (prog) {
+         lp_lgpu_vs_set_native_jit(prog, (void *)variant->jit_func);
+         lp_lgpu_gs_set_install_facts(
+            prog, &variant->key,
+            llvm->draw->gs.geometry_shader->state.ir.nir,
+            &llvm->draw->gs.geometry_shader->info,
+            shader->base.primitive_boundary,
+            shader->base.max_output_vertices,
+            shader->base.num_vertex_streams);
+         variant->lgpu_prog = prog;
+         variant->jit_func = lp_lgpu_gs_jit_func;
+      }
+   }
+
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
                                            &cached,
@@ -2702,6 +2760,10 @@ draw_gs_llvm_destroy_variant(struct draw_gs_llvm_variant *variant)
       debug_printf("Deleting GS variant\n");
 
    gallivm_destroy(variant->gallivm);
+   if (variant->lgpu_prog) {
+      extern void lp_lgpu_program_destroy(void *prog);
+      lp_lgpu_program_destroy(variant->lgpu_prog);
+   }
    FREE(variant->function_name);
    FREE(variant);
 }

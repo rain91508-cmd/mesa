@@ -192,7 +192,7 @@ struct lp_lgpu_as_slot {
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
-   unsigned stage;           /**< MESA_SHADER_* (VS/FS/CS/TES/TCS admitted) */
+   unsigned stage;           /**< MESA_SHADER_* (VS/FS/CS/TES/TCS/GS admitted) */
    /** Entry frame size in bytes: the total sp adjustment of the
     * compiled entry prologue, measured at codegen (see
     * lp_lgpu_nir.c). Bounded by LP_LGPU_CS_FRAME_MAX for CS,
@@ -302,6 +302,30 @@ struct lp_lgpu_program {
    int tcs_out_map[64];
    unsigned tcs_vertices_out;
    unsigned tcs_shared_size;
+   /* GS install facts (stage execution landing 3), captured by
+    * lp_lgpu_gs_set_install_facts() in lp_lgpu_stages.c from the
+    * variant key + shader info + draw geometry shader at
+    * install: translator-slot -> draw-slot maps (identity, as
+    * TES/TCS; -1 = unclaimed), the vertex_header data[] slot
+    * count the scatter stride covers (key num_outputs, extra
+    * outputs included), the native primitive boundary
+    * (max_output_vertices + 1, the sink slot), the output
+    * vertex cap, the vertex stream count, and vertex-color
+    * clamp (draw slots in gs_color_mask). nr_input_slots /
+    * nr_output_slots carry the declared GS slot counts. */
+   int gs_in_map[64];
+   int gs_out_map[64];
+   unsigned gs_num_draw_outputs;
+   unsigned gs_primitive_boundary;
+   unsigned gs_max_output_vertices;
+   /* The emit clamp cap: NIR info.gs.vertices_out, the value
+    * native gallivm clamps total emitted vertices against
+    * (max_output_vertices_vec), which can sit below the
+    * primitive-boundary cap above. */
+   unsigned gs_clamp_vertices;
+   unsigned gs_num_vertex_streams;
+   bool gs_clamp_color;
+   uint64_t gs_color_mask;
    /* The program dereferences a global address whose value is
     * not derived from a driver-published constant-buffer base
     * (load/store/global_atomic address chain with no
@@ -320,9 +344,36 @@ struct lp_lgpu_program {
 /* True when LGPU_DEBUG is set in the environment (read once, cached). */
 bool lp_lgpu_debug_enabled(void);
 
+/* GS emit state record (stage execution landing 3): the a3
+ * per-lane record the translator's emit_vertex/end_primitive
+ * carriage and the shim share. All words u32. The header and
+ * counters are shim-initialized per launch (invocation id, caps,
+ * emit-log base; counters zero); the translator updates the
+ * counters and the primitive-length log in program order; the
+ * shim reads them back after the warp to scatter the emit log
+ * and fill the native emitted/prim-length arrays. The emit log
+ * itself is a separate per-lane buffer
+ * [4 streams][primitive_boundary][declared_output_slots][4] f32
+ * whose base the header carries; emit copies the current-vertex
+ * record (a2) into it. Primitive lengths are inline at
+ * LP_LGPU_GS_STATE_PRIM_LENGTHS_W, [4 streams][max_output_vertices]
+ * (a primitive holds at least one vertex, so the primitive count
+ * per stream is bounded by the vertex cap). */
+#define LP_LGPU_GS_MAX_STREAMS 4
+#define LP_LGPU_GS_STATE_INVOCATION_W 0
+#define LP_LGPU_GS_STATE_MAX_OUT_W 1
+#define LP_LGPU_GS_STATE_NUM_STREAMS_W 2
+#define LP_LGPU_GS_STATE_EMIT_LOG_W 3
+#define LP_LGPU_GS_STATE_SINK_W 4
+#define LP_LGPU_GS_STATE_TOTAL_W 5    /* + stream: total emitted */
+#define LP_LGPU_GS_STATE_CUR_W 9      /* + stream: verts in prim */
+#define LP_LGPU_GS_STATE_PRIMS_W 13   /* + stream: emitted prims */
+#define LP_LGPU_GS_STATE_PRIM_LENGTHS_W 17
+
 /* Translate NIR for stage (MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT,
- * MESA_SHADER_COMPUTE or MESA_SHADER_TESS_EVAL; other stages decline
- * by name -- their execution landings are sequenced after TES).
+ * MESA_SHADER_COMPUTE, MESA_SHADER_TESS_EVAL, MESA_SHADER_TESS_CTRL
+ * or MESA_SHADER_GEOMETRY; other stages decline by name -- mesh/task
+ * execution is sequenced after GS).
  * Returns NULL when the shader uses anything outside the implemented
  * subset;
  * the NIR passed in is never modified (translation works on a clone). */
