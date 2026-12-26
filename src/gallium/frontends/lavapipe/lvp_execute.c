@@ -171,6 +171,17 @@ struct rendering_state {
    struct lvp_descriptor_set *desc_sets[LVP_PIPELINE_TYPE_COUNT][MAX_SETS];
    struct pipe_resource *desc_buffers[MAX_SETS];
    uint8_t *desc_buffer_addrs[MAX_SETS];
+   /* LGPU descriptor_heap: host bases of the currently bound
+    * resource/sampler heaps and the embedded-sampler buffer
+    * (CB1/CB2/CB3). Emission forgets any noted descriptor set
+    * at these bases before re-noting descriptor buffers: a
+    * heap allocation routinely reuses a freed descriptor-
+    * buffer base whose note was never forgotten, and the
+    * stale note would shadow-publish heap bytes instead of
+    * the heap copy (or refuse publication). Last model wins
+    * per base; a descriptor-buffer rebind re-notes
+    * authoritatively after the forget. */
+   uint8_t *heap_bases[LVP_DESCRIPTOR_HEAP_COUNT];
    struct descriptor_buffer_offset desc_buffer_offsets[LVP_PIPELINE_TYPE_COUNT][MAX_SETS];
    int num_const_bufs[LVP_SHADER_STAGES];
    int num_vb;
@@ -306,6 +317,19 @@ renote_descriptor_buffers(struct rendering_state *state,
 {
    if (!lp_lgpu_sim_enabled())
       return;
+   /* Forget heap bases first, then re-note descriptor buffers
+    * (below): a heap bound at a base a descriptor buffer noted
+    * earlier in this command buffer (or a previous case in
+    * this process) must publish as a heap, while a descriptor
+    * buffer bound for this pipeline type at the same base
+    * re-notes authoritatively and wins for this emission.
+    * The ordering is what makes bind-heap -> bind-descriptor-
+    * buffer-same-base -> draw-heap (switch_heaps) publish the
+    * heap when the descriptor-buffer offsets name another
+    * pipeline type. */
+   for (unsigned heap = 0; heap < LVP_DESCRIPTOR_HEAP_COUNT; heap++)
+      if (state->heap_bases[heap])
+         lp_lgpu_forget_desc_set(state->heap_bases[heap]);
    for (unsigned set = 0; set < MAX_SETS; set++) {
       const struct descriptor_buffer_offset *dbo =
          &state->desc_buffer_offsets[pipeline_type][set];
@@ -782,6 +806,26 @@ static void emit_state(struct rendering_state *state)
    }
 }
 
+/* CB3 embedded samplers: a driver-owned buffer, never noted
+ * as a descriptor set. Record its base with the heap bases
+ * (and forget any stale note at it now) so a recycled
+ * descriptor-buffer base cannot shadow-publish or refuse
+ * the embedded-sampler bytes, the CB1/CB2 heap hazard. */
+static void
+bind_embedded_samplers(struct rendering_state *state,
+                       struct lvp_shader *shader,
+                       mesa_shader_stage stage)
+{
+   if (!shader->heaps || !shader->embedded_samplers)
+      return;
+   uint8_t *base = llvmpipe_resource_data(shader->embedded_samplers);
+   state->heap_bases[LVP_DESCRIPTOR_HEAP_EMBEDDED] = base;
+   if (lp_lgpu_sim_enabled() && base)
+      lp_lgpu_forget_desc_set(base);
+   handle_set_stage_buffer(state, shader->embedded_samplers, 0, stage,
+                           LVP_DESCRIPTOR_HEAP_EMBEDDED);
+}
+
 static void
 handle_compute_shader(struct rendering_state *state, struct lvp_shader *shader)
 {
@@ -789,8 +833,7 @@ handle_compute_shader(struct rendering_state *state, struct lvp_shader *shader)
 
    state->compute_shader_dirty = true;
 
-   if (shader->heaps && shader->embedded_samplers)
-      handle_set_stage_buffer(state, shader->embedded_samplers, 0, MESA_SHADER_COMPUTE, LVP_DESCRIPTOR_HEAP_EMBEDDED);
+   bind_embedded_samplers(state, shader, MESA_SHADER_COMPUTE);
 }
 
 static void handle_compute_pipeline(struct vk_cmd_queue_entry *cmd,
@@ -819,8 +862,7 @@ static void handle_ray_tracing_pipeline(struct vk_cmd_queue_entry *cmd,
    state->trace_rays_info.block[1] = shader->pipeline_nir->nir->info.workgroup_size[1];
    state->trace_rays_info.block[2] = shader->pipeline_nir->nir->info.workgroup_size[2];
 
-   if (shader->heaps && shader->embedded_samplers)
-      handle_set_stage_buffer(state, shader->embedded_samplers, 0, MESA_SHADER_RAYGEN, LVP_DESCRIPTOR_HEAP_EMBEDDED);
+   bind_embedded_samplers(state, shader, MESA_SHADER_RAYGEN);
 }
 
 static void
@@ -914,8 +956,7 @@ handle_graphics_stages(struct rendering_state *state, VkShaderStageFlagBits shad
          break;
       }
       struct lvp_shader *shader = state->shaders[stage];
-      if (shader->heaps && shader->embedded_samplers)
-         handle_set_stage_buffer(state, shader->embedded_samplers, 0, stage, LVP_DESCRIPTOR_HEAP_EMBEDDED);
+      bind_embedded_samplers(state, shader, stage);
    }
 }
 
@@ -5012,6 +5053,15 @@ handle_heap(struct vk_cmd_queue_entry *cmd, struct rendering_state *state, enum 
    VkBindHeapInfoEXT *bind = cmd->u.bind_sampler_heap_ext.bind_info;
    pipe_resource_reference(&state->desc_buffers[heap], NULL);
    state->desc_buffer_addrs[heap] = lvp_lgpu_resolve_bda(bind->heapRange.address);
+   /* Last model wins per base: forget any noted descriptor
+    * set at the heap base now (a stale descriptor-buffer note
+    * at a reused allocation), and record the base so emission
+    * forgets again before re-noting descriptor buffers. A
+    * descriptor-buffer rebind at the same base re-notes
+    * authoritatively at offsets/emission. */
+   state->heap_bases[heap] = state->desc_buffer_addrs[heap];
+   if (lp_lgpu_sim_enabled() && state->desc_buffer_addrs[heap])
+      lp_lgpu_forget_desc_set(state->desc_buffer_addrs[heap]);
    state->desc_buffers[heap] = get_buffer_resource(state->pctx, state->desc_buffer_addrs[heap]);
    /* A heap bound at this index supersedes any descriptor-buffer
     * set there; emission must not re-note the stale layout. The

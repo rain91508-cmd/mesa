@@ -408,6 +408,60 @@ lp_lgpu_vs_clip_all(struct vertex_header *io, unsigned count, unsigned stride)
    }
 }
 
+void
+lp_lgpu_vs_set_native_jit(void *prog, void *native_jit)
+{
+   ((struct lp_lgpu_program *)prog)->vs_native_jit = native_jit;
+}
+
+/* Pre-execution refusal fallback: a batch the shim cannot
+ * publish (refused descriptor set, tex-table refusal, arena
+ * or region exhaustion) or cannot marshal (poisoned layout,
+ * slot/frame overflow) executes on the variant's retained
+ * native JIT function, exactly the bounded refusal CS/FS
+ * launches make, instead of dropping through clip-all. The
+ * shim decides before any vertex side effect, so the native
+ * function sees the batch untouched; the refusal is accounted
+ * once per program as a publish decline.
+ *
+ * Defect-8 gate: a program that dereferences an app-supplied
+ * device address (buffer device address / physical storage
+ * buffer; global_addr_native_unsafe) must not run native --
+ * the address value is GPU-form while the sim is enabled and
+ * the native JIT would dereference it as a host pointer.
+ * Ray-query programs likewise keep clip-all (the AS handle is
+ * GPU-form and gallivm has no ray-query lowering to fall back
+ * to). Descriptor-form programs (mutable descriptor buffers
+ * included) read the app descriptor bytes through the native
+ * resources, the same native path FS/CS refusals already
+ * take, so no host pointer reaches a translated shader. */
+static bool
+lp_lgpu_vs_fallback(struct draw_vs_jit_context *context,
+                    const struct lp_jit_resources *resources,
+                    struct vertex_header *io,
+                    const struct draw_vertex_buffer *vbuffers,
+                    unsigned count, unsigned start, unsigned stride,
+                    struct pipe_vertex_buffer *vertex_buffers,
+                    unsigned instance_id, unsigned vertex_id_offset,
+                    unsigned start_instance,
+                    const unsigned *fetch_elts,
+                    unsigned draw_id, unsigned view_id)
+{
+   const struct lp_lgpu_program *prog = lp_lgpu_vs_layout.prog;
+   if (prog && !prog->publish_declined_reported) {
+      ((struct lp_lgpu_program *)prog)->publish_declined_reported = true;
+      lp_lgpu_acct_declined("VS", "publish");
+   }
+   if (prog && prog->vs_native_jit &&
+       !prog->global_addr_native_unsafe && !prog->uses_ray_queries)
+      return ((draw_jit_vert_func)prog->vs_native_jit)(
+         context, resources, io, vbuffers, count, start, stride,
+         vertex_buffers, instance_id, vertex_id_offset, start_instance,
+         fetch_elts, draw_id, view_id);
+   lp_lgpu_vs_clip_all(io, count, stride);
+   return true;
+}
+
 bool
 lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                     const struct lp_jit_resources *resources,
@@ -430,20 +484,23 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       }
    }
    if (!layout->valid || layout->poison || !layout->prog) {
-      /* Fail safe by clipping the whole batch. The install-site
-       * predicate and prepare() are meant to keep admitted
-       * variants out of here; reaching it is a shim bug, and
-       * clip-all makes it loud rather than silently wrong. */
-      lp_lgpu_vs_clip_all(io, count, stride);
-      return true;
+      /* The install-site predicate and prepare() are meant to
+       * keep admitted variants out of here; reaching it is a
+       * shim bug. Fall back to the native JIT for the batch
+       * (accounted) rather than clipping it. */
+      return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
+                                 stride, vertex_buffers, instance_id,
+                                 vertex_id_offset, start_instance, fetch_elts,
+                                 draw_id, view_id);
    }
    const struct lp_lgpu_program *prog = layout->prog;
    const unsigned nr_in_slots = prog->nr_input_slots;
    const unsigned nr_out_slots = prog->nr_output_slots;
-   if (nr_in_slots > 2 || nr_out_slots > LP_LGPU_VS_MAX_SLOTS) {
-      lp_lgpu_vs_clip_all(io, count, stride);
-      return true;
-   }
+   if (nr_in_slots > 2 || nr_out_slots > LP_LGPU_VS_MAX_SLOTS)
+      return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
+                                 stride, vertex_buffers, instance_id,
+                                 vertex_id_offset, start_instance, fetch_elts,
+                                 draw_id, view_id);
 
    /* Stack provisioning for this launch (see the arena comment
     * above): stride from the measured frame, floor for ordinary
@@ -453,10 +510,11 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
     * its arena does not cover if that contract is broken. An
     * allocation failure likewise drops the batch through the
     * clip-all fail-safe rather than running undersized. */
-   if (prog->frame_size > LP_LGPU_VS_FRAME_MAX) {
-      lp_lgpu_vs_clip_all(io, count, stride);
-      return true;
-   }
+   if (prog->frame_size > LP_LGPU_VS_FRAME_MAX)
+      return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
+                                 stride, vertex_buffers, instance_id,
+                                 vertex_id_offset, start_instance, fetch_elts,
+                                 draw_id, view_id);
    const size_t stack_per_lane =
       prog->frame_size > LP_LGPU_VS_STACK_FLOOR
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
@@ -464,8 +522,10 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
    uint8_t *stack = lp_lgpu_vs_stack_arena(stack_per_lane);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: VS stack arena allocation failed\n");
-      lp_lgpu_vs_clip_all(io, count, stride);
-      return true;
+      return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
+                                 stride, vertex_buffers, instance_id,
+                                 vertex_id_offset, start_instance, fetch_elts,
+                                 draw_id, view_id);
    }
 
    /* ISA section 9: VS a0 = param block pointer. a1/a2 are the
@@ -482,11 +542,12 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
     * descriptor-set shadow (the CB1 heap copy translating record
     * bases), and -- when the program uses textures -- the resident
     * descriptor tables + handles from the shared builder. A
-    * binding that cannot be published refuses the launch: there
-    * is no native pointer to fall back to at this call site (the
-    * FS shim's situation), so the refusal is accounted once per
-    * program and the batch is dropped through the clip-all
-    * fail-safe below. No descriptor is ever fabricated. */
+    * binding that cannot be published refuses the launch: the
+    * refusal is accounted once per program and the batch falls
+    * back to the variant's retained native JIT function
+    * (lp_lgpu_vs_fallback), gated on the program not
+    * dereferencing GPU-form device addresses. No descriptor
+    * is ever fabricated. */
    uint32_t params[LGPU_PARAM_VS_WORDS];
    memset(params, 0, sizeof(params));
    struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
@@ -619,15 +680,12 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       }
    }
    if (publish_failed) {
-      if (!prog->publish_declined_reported) {
-         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
-            true;
-         lp_lgpu_acct_declined("VS", "publish");
-      }
       free(heap_copy);
       free(rt_copy);
-      lp_lgpu_vs_clip_all(io, count, stride);
-      return true;
+      return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
+                                 stride, vertex_buffers, instance_id,
+                                 vertex_id_offset, start_instance, fetch_elts,
+                                 draw_id, view_id);
    }
 
    const uint32_t params_gpu =
@@ -637,8 +695,10 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
    if (!params_gpu || !stack_gpu) {
       free(heap_copy);
       free(rt_copy);
-      lp_lgpu_vs_clip_all(io, count, stride);
-      return true;
+      return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
+                                 stride, vertex_buffers, instance_id,
+                                 vertex_id_offset, start_instance, fetch_elts,
+                                 draw_id, view_id);
    }
 
    bool any_clip = false;

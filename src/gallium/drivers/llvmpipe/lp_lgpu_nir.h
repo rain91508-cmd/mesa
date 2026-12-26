@@ -255,6 +255,26 @@ struct lp_lgpu_program {
     * launches already make -- instead of dropping the tile.
     * Stored untyped: this header does not include lp_jit.h. */
    void *fs_native_jit[2];
+   /* VS: the variant's native JIT vertex function, retained by
+    * the install site (draw_llvm.c, via lp_lgpu_vs_set_native_jit)
+    * before it overwrites jit_func with the shim. A publish
+    * refusal (or another pre-execution shim refusal) falls back
+    * to the native function for the batch instead of clipping
+    * it -- the bounded refusal CS/FS launches already make.
+    * Stored untyped: this header does not include draw_llvm.h. */
+   void *vs_native_jit;
+   /* The program dereferences a global address whose value is
+    * not derived from a driver-published constant-buffer base
+    * (load/store/global_atomic address chain with no
+    * load_const_buf_base_addr_lvp leaf): a buffer device
+    * address / physical-storage-buffer pointer, GPU-form while
+    * the sim is enabled. The native JIT would dereference the
+    * GPU address as a host pointer, so the VS shim must not
+    * fall back to native for such a program; it keeps the
+    * accounted clip-all refusal. Heap/descriptor-form global
+    * accesses bottom out in the constant-buffer base (host
+    * form in the native resources) and do not set this. */
+   bool global_addr_native_unsafe;
    struct lp_lgpu_as_slot as_slots[LP_LGPU_MAX_AS_SLOTS];
 };
 

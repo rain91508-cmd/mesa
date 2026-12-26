@@ -257,6 +257,7 @@ struct lgpu_xlate {
    uint32_t as_slot_offset[LP_LGPU_MAX_AS_SLOTS];
    unsigned nr_as_slots;
    bool uses_ray_queries;
+   bool global_addr_native_unsafe;
 
    bool *tex_handle_defs; /* [LGPU_MAX_DEFS] */
    bool uses_textures;
@@ -5034,6 +5035,71 @@ cs_fs_vs_stage(struct lgpu_xlate *x)
    return true;
 }
 
+/* True when a global-address value is derived from a
+ * driver-published constant-buffer base (the descriptor-heap /
+ * descriptor-set record form: load_const_buf_base_addr_lvp plus
+ * offsets). Such an address is host-form in the native JIT
+ * resources, so a native fallback dereferences it correctly.
+ * An address with no constant-buffer-base leaf is an
+ * app-supplied device address (buffer device address /
+ * physical storage buffer pointer loaded from push constants,
+ * a buffer, or a descriptor): GPU-form while the sim is
+ * enabled, and the native JIT would dereference it as a host
+ * pointer. The VS shim gates its native fallback on this
+ * (lp_lgpu_program.global_addr_native_unsafe). Conservative:
+ * any chain shape not recognised here counts as app-supplied. */
+static bool
+global_addr_has_const_base(nir_def *def, unsigned depth)
+{
+   if (!def || depth > 16)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (!instr)
+      return false;
+   if (instr->type == nir_instr_type_intrinsic)
+      return nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_load_const_buf_base_addr_lvp;
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      bool any = false;
+      nir_foreach_phi_src(src, phi) {
+         any = true;
+         if (!global_addr_has_const_base(src->src.ssa, depth + 1))
+            return false;
+      }
+      return any;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_iadd:
+   case nir_op_isub:
+      /* Base plus offset: the offset term's source does not
+       * matter, it is a value in both address forms. */
+      return global_addr_has_const_base(alu->src[0].src.ssa, depth + 1) ||
+             global_addr_has_const_base(alu->src[1].src.ssa, depth + 1);
+   case nir_op_mov:
+   case nir_op_u2u64:
+   case nir_op_i2i64:
+   case nir_op_u2u32:
+   case nir_op_i2i32:
+      return global_addr_has_const_base(alu->src[0].src.ssa, depth + 1);
+   case nir_op_bcsel:
+      return global_addr_has_const_base(alu->src[1].src.ssa, depth + 1) &&
+             global_addr_has_const_base(alu->src[2].src.ssa, depth + 1);
+   default:
+      return false;
+   }
+}
+
+static void
+note_global_addr(struct lgpu_xlate *x, nir_def *addr)
+{
+   if (!global_addr_has_const_base(addr, 0))
+      x->global_addr_native_unsafe = true;
+}
+
 static LLVMValueRef
 cs_offset(struct lgpu_xlate *x, nir_src *src)
 {
@@ -7799,6 +7865,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * exactly the load_global form. */
       if (!cs_fs_vs_stage(x))
          break;
+      note_global_addr(x, instr->src[0].ssa);
       LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
       if (!addr) {
          xlate_fail(x, "global address missing");
@@ -7810,6 +7877,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    case nir_intrinsic_store_global: {
       if (!cs_fs_vs_stage(x))
          break;
+      note_global_addr(x, instr->src[1].ssa);
       LLVMValueRef addr = def_comp_as(x, instr->src[1].ssa, 0, false);
       if (!addr) {
          xlate_fail(x, "global address missing");
@@ -8026,6 +8094,7 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          instr->intrinsic == nir_intrinsic_global_atomic_swap;
       const bool is_float =
          atomic_op_is_float(nir_intrinsic_atomic_op(instr));
+      note_global_addr(x, instr->src[0].ssa);
       LLVMValueRef addr = def_comp_as(x, instr->src[0].ssa, 0, false);
       /* (comparand, value) data src order: see ssbo_atomic above. */
       LLVMValueRef val = def_comp_as(x, instr->src[is_swap ? 2 : 1].ssa, 0, is_float);
@@ -11120,6 +11189,7 @@ codegen(struct lgpu_xlate *x)
       prog->nr_tex_slots = x->nr_tex_slots;
       memcpy(prog->tex_slots, x->tex_slots, sizeof(x->tex_slots));
       prog->uses_ray_queries = x->uses_ray_queries;
+      prog->global_addr_native_unsafe = x->global_addr_native_unsafe;
       prog->nr_as_slots = x->nr_as_slots;
       for (unsigned i = 0; i < x->nr_as_slots; i++) {
          prog->as_slots[i].cbuf_idx = (uint8_t)x->as_slot_cbuf[i];

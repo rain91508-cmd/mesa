@@ -30,6 +30,7 @@
 /* LGPU sim hooks (drivers/llvmpipe/lp_lgpu.c, lp_lgpu_vs.c).
  * Declared locally: libgallium cannot include llvmpipe headers. */
 extern bool lp_lgpu_sim_enabled(void);
+extern void lp_lgpu_vs_set_native_jit(void *prog, void *native_jit);
 extern bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
 extern void *lp_lgpu_translate_nir(void *nir, unsigned stage);
 extern bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
@@ -602,6 +603,11 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
             llvm->draw->vs.vertex_shader->state.ir.nir,
             0 /* MESA_SHADER_VERTEX */);
       if (prog) {
+         /* Retain the native JIT function in the program: a
+          * publish refusal in the shim falls back to it for
+          * the batch (the FS shim's fs_native_jit contract)
+          * instead of clipping the batch. */
+         lp_lgpu_vs_set_native_jit(prog, (void *)variant->jit_func);
          variant->lgpu_prog = prog;
          variant->jit_func = lp_lgpu_vs_jit_func;
       }

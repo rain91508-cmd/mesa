@@ -79,6 +79,12 @@ void lp_lgpu_frag_func_edge(const struct lp_jit_context *context,
  * include llvmpipe driver headers. */
 bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
 
+/* Install-site hook (draw_llvm.c): retain the variant's native
+ * JIT vertex function in the translated program before the
+ * shim overwrites jit_func, so a publish refusal in the shim
+ * falls back to native for the batch instead of clipping it. */
+void lp_lgpu_vs_set_native_jit(void *prog, void *native_jit);
+
 /* Call-site hook (draw_pt_fetch_shade_pipeline_llvm.c): the draw JIT
  * context carries no vertex-element layout, so the shim's layout is
  * stashed here (thread-local) immediately before jit_func runs. */
