@@ -132,11 +132,13 @@
 #define LGPU_SPRPP_AUX_ONE_BANK 0u
 #define LGPU_SPRPP_AUX_TWO_BANKS 1u
 
-/* dquery group (custom-1, funct7 = (aux<<5)|LGPU_DQUERY_FUNCT5, aux = 0;
+/* dquery group (custom-1, funct7 = (aux<<5)|LGPU_DQUERY_FUNCT5;
+ * aux = dimension component for size32, 0 otherwise;
  * funct3 = query; rs1 = image-handle register, rs2 = lod register
- * (size only; lodq: source SPR bank of staged coords, sampler
+ * (size/size32 only; lodq: source SPR bank of staged coords, sampler
  * handle in x7), rd = result register (packed pair at rd/rd+1 for
- * size, (clamped, computed) lod pair for lodq). The descriptor
+ * size, one full-32-bit dimension for size32,
+ * (clamped, computed) lod pair for lodq). The descriptor
  * query that left the tex group under
  * ruling 7(c); encoding pinned in Landing 2 preparation. */
 #define LGPU_DQUERY_FUNCT5 0x08u
@@ -144,6 +146,7 @@
 #define LGPU_DQUERY_F3_LEVELS 1u
 #define LGPU_DQUERY_F3_SAMPLES 2u
 #define LGPU_DQUERY_F3_LODQ 3u
+#define LGPU_DQUERY_F3_SIZE32 4u
 
 /* trace group (custom-1, funct7 = 0x7F; funct3 = 0 = query;
  * pinned M5, E-M5-1). rs1 = TLAS handle, rs2 = packed query

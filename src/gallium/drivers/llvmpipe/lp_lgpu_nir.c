@@ -1159,15 +1159,17 @@ static bool const_eval_u64(nir_def *def, unsigned depth, uint64_t *out);
  * pair out: for dquery.size the packed result (width |
  * height<<16 in the low word, depth | levels<<16 in the high
  * word), for dquery.levels / dquery.samples the single count in
- * the low word. The interpreter's dquery arm writes the pair at
- * rd/rd+1 (the translator stages rd = x30, so the pair is
- * x30/x31). Returns the {low, high} struct value. */
+ * the low word, for dquery.size32 (entrants L3) the single
+ * aux-selected dimension at full 32-bit width in the low word.
+ * The interpreter's dquery arm writes the pair at rd/rd+1 (the
+ * translator stages rd = x30, so the pair is x30/x31; size32
+ * writes rd only). Returns the {low, high} struct value. */
 static LLVMValueRef
-emit_dquery(struct lgpu_xlate *x, unsigned funct3, LLVMValueRef lod_val,
-            LLVMValueRef img_handle)
+emit_dquery(struct lgpu_xlate *x, unsigned funct3, unsigned aux,
+            LLVMValueRef lod_val, LLVMValueRef img_handle)
 {
    const uint32_t word =
-      (((0 << 5) | LGPU_DQUERY_FUNCT5) << 25) |
+      ((((aux & 0x3) << 5) | LGPU_DQUERY_FUNCT5) << 25) |
       (28 << 20) /* rs2 = t3 (x28): the lod register */ |
       (6 << 15) /* rs1 = t1 (x6) */ |
       ((funct3 & 0x7) << 12) |
@@ -1254,17 +1256,20 @@ emit_dquery_lodq(struct lgpu_xlate *x, LLVMValueRef slots[16],
                                    tex_stage_ptr(x, 18 + j), "");
 }
 
-/* One 16-bit field of the packed dquery.size result pair. */
+/* One dimension of a size query at full 32-bit width
+ * (dquery.size32, entrants L3): the packed dquery.size fields
+ * truncate a dimension past 65535 -- a 1 MiB texel buffer has
+ * 262144 texels, which the 16-bit field reads as 0 -- so every
+ * size consumer asks per component instead. Component order is
+ * the packed form's field order: 0 width, 1 height, 2 depth,
+ * 3 levels. */
 static LLVMValueRef
-tex_size_comp(struct lgpu_xlate *x, LLVMValueRef packed, unsigned c)
+tex_size32_comp(struct lgpu_xlate *x, LLVMValueRef lod,
+                LLVMValueRef img_handle, unsigned c)
 {
-   LLVMValueRef half = LLVMBuildExtractValue(x->bld, packed, c >> 1, "");
-   LLVMValueRef v = (c & 1)
-      ? LLVMBuildLShr(x->bld, half,
-                      LLVMConstInt(int_type(x, 32), 16, false), "")
-      : half;
-   return LLVMBuildAnd(x->bld, v,
-                       LLVMConstInt(int_type(x, 32), 0xFFFF, false), "");
+   LLVMValueRef r = emit_dquery(x, LGPU_DQUERY_F3_SIZE32, c, lod,
+                                img_handle);
+   return LLVMBuildExtractValue(x->bld, r, 0, "");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2583,21 +2588,20 @@ xlate_tex_size(struct lgpu_xlate *x, nir_tex_instr *t)
    if (shtgt)
       x->tex_slots[img_slot].shader_target = shtgt;
    LLVMValueRef img_handle = tex_handle_value(x, img_slot, img_def);
-   LLVMValueRef packed =
-      emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
-                    : levels_only ? LGPU_DQUERY_F3_LEVELS
-                                  : LGPU_DQUERY_F3_SIZE,
-                    lod, img_handle);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    if (levels_only || samples_only) {
+      LLVMValueRef packed =
+         emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
+                                     : LGPU_DQUERY_F3_LEVELS,
+                     0, lod, img_handle);
       comps[0] = LLVMBuildExtractValue(x->bld, packed, 0, "");
    } else {
       for (unsigned c = 0; c < t->def.num_components; c++) {
          /* A 1D array's def is (width, layers), and the JIT fills
           * store the layer count in the depth field for every array
           * target: component 1 reads field 2, not height. */
-         LLVMValueRef v = tex_size_comp(
-            x, packed,
+         LLVMValueRef v = tex_size32_comp(
+            x, lod, img_handle,
             c == 1 && t->is_array &&
                    t->sampler_dim == GLSL_SAMPLER_DIM_1D
                ? 2
@@ -2800,13 +2804,12 @@ emit_txd_lod(struct lgpu_xlate *x, nir_tex_instr *t,
    (void)img_slot;
    LLVMTypeRef i32 = int_type(x, 32);
    LLVMTypeRef f32 = f32_type(x);
-   LLVMValueRef packed = emit_dquery(x, LGPU_DQUERY_F3_SIZE,
-                                     LLVMConstInt(i32, 0, false),
-                                     img_handle);
    LLVMValueRef fd[3];
    for (unsigned i = 0; i < 3; i++)
-      fd[i] = LLVMBuildSIToFP(x->bld, tex_size_comp(x, packed, i),
-                              f32, "");
+      fd[i] = LLVMBuildSIToFP(
+         x->bld,
+         tex_size32_comp(x, LLVMConstInt(i32, 0, false), img_handle, i),
+         f32, "");
    unsigned dims;
    switch (t->sampler_dim) {
    case GLSL_SAMPLER_DIM_1D: dims = 1; break;
@@ -5682,6 +5685,30 @@ xlate_load_ubo(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
  * ACCESS_IN_BOUNDS takes the checked path, with the bound from
  * the descriptor record (descriptor form) or the param-block size
  * word (index form). */
+/* Atomic-access ordering (entrants L3, 2026-12-25): an
+ * atomicStore/atomicLoad lowers to a plain SSBO/global
+ * store/load carrying ACCESS_ATOMIC, and the ordering that
+ * access flag names was dropped end to end -- no fence in the
+ * generated code, and the interpreter's fence arm was a no-op
+ * -- so a payload store could become visible after the guard
+ * store that publishes it, across FS stamps on llvmpipe
+ * threads (memory_model message_passing .frag). The guard
+ * access now carries its half of the ordering: fence.rel
+ * before an atomic-access store, fence.acq after an
+ * atomic-access load, at system scope (the access flag carries
+ * no scope; system is the conservative form, and the
+ * interpreter executes every fence scope as a host seq-cst
+ * fence). Scope of the fix: SSBO and global accesses at every
+ * stage that admits them (FS/VS/CS); shared/scratch accesses
+ * are workgroup/private and keep program order under the
+ * scheduler, and atomicRMW already serializes through the AMO
+ * service. */
+static bool
+access_atomic(nir_intrinsic_instr *instr)
+{
+   return (nir_intrinsic_access(instr) & ACCESS_ATOMIC) != 0;
+}
+
 static void
 xlate_load_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
@@ -5703,6 +5730,8 @@ xlate_load_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
                       robust_limit(x, bound, instr->def.bit_size, true),
                       desc);
    }
+   if (!x->fail && access_atomic(instr))
+      emit_fence(x, LGPU_FENCE_ACQ_FUNCT7, LGPU_FENCE_SCOPE_SYS);
 }
 
 static void
@@ -5716,6 +5745,8 @@ xlate_store_ssbo(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    LLVMValueRef off = cs_offset(x, &instr->src[2]);
    if (!base || !off)
       return;
+   if (access_atomic(instr))
+      emit_fence(x, LGPU_FENCE_REL_FUNCT7, LGPU_FENCE_SCOPE_SYS);
    if (!robust) {
       cs_store(x, instr, LLVMBuildAdd(x->bld, base, off, ""), 0);
    } else if (!bound) {
@@ -5966,21 +5997,20 @@ xlate_bindless_image_size(struct lgpu_xlate *x,
    }
    LLVMValueRef img_handle =
       tex_handle_value(x, slot, instr->src[0].ssa);
-   LLVMValueRef packed =
-      emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
-                    : levels_only ? LGPU_DQUERY_F3_LEVELS
-                                  : LGPU_DQUERY_F3_SIZE,
-                    lod, img_handle);
    LLVMValueRef comps[NIR_MAX_VEC_COMPONENTS];
    if (levels_only || samples_only) {
+      LLVMValueRef packed =
+         emit_dquery(x, samples_only ? LGPU_DQUERY_F3_SAMPLES
+                                     : LGPU_DQUERY_F3_LEVELS,
+                     0, lod, img_handle);
       comps[0] = LLVMBuildExtractValue(x->bld, packed, 0, "");
    } else {
       const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(instr);
       for (unsigned c = 0; c < instr->def.num_components; c++) {
          /* 1D array: (width, layers), layers in the depth field --
           * see xlate_tex_size. */
-         LLVMValueRef v = tex_size_comp(
-            x, packed,
+         LLVMValueRef v = tex_size32_comp(
+            x, lod, img_handle,
             c == 1 && nir_intrinsic_image_array(instr) &&
                    dim == GLSL_SAMPLER_DIM_1D
                ? 2
@@ -7886,6 +7916,8 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          break;
       }
       cs_load(x, instr, addr);
+      if (access_atomic(instr))
+         emit_fence(x, LGPU_FENCE_ACQ_FUNCT7, LGPU_FENCE_SCOPE_SYS);
       break;
    }
    case nir_intrinsic_store_global: {
@@ -7897,11 +7929,13 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          xlate_fail(x, "global address missing");
          break;
       }
+      if (access_atomic(instr))
+         emit_fence(x, LGPU_FENCE_REL_FUNCT7, LGPU_FENCE_SCOPE_SYS);
       cs_store(x, instr, addr, 0);
       break;
    }
    case nir_intrinsic_barrier: {
-      if (!cs_stage(x))
+      if (!cs_fs_vs_stage(x))
          break;
       /* Mesa 26.3.1 folds memory barriers into this intrinsic: a
        * nonzero memory-semantics index adds the fence half (the
@@ -7909,14 +7943,19 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * M5: the bar.wg half is emitted ONLY for a workgroup
        * execution scope — the BVH build kernels also emit this
        * intrinsic with execution_scope NONE (OpMemoryBarrier),
-       * where an arrival would corrupt the generation count. */
+       * where an arrival would corrupt the generation count.
+       * Entrants L3: FS/VS admit the fence half only (no arrival
+       * exists outside a workgroup); before this the intrinsic
+       * declined the whole shader at those stages, dropping the
+       * ordering a retained memory barrier names. */
       if (nir_intrinsic_memory_semantics(instr) != 0) {
          const unsigned scope = nir_intrinsic_memory_scope(instr);
          emit_fence(x, LGPU_FENCE_ACQREL_FUNCT7,
                     scope == SCOPE_WORKGROUP ? LGPU_FENCE_SCOPE_WG
                                              : LGPU_FENCE_SCOPE_GPU);
       }
-      if (nir_intrinsic_execution_scope(instr) == SCOPE_WORKGROUP)
+      if (x->stage == MESA_SHADER_COMPUTE &&
+          nir_intrinsic_execution_scope(instr) == SCOPE_WORKGROUP)
          emit_barwg(x);
       break;
    }

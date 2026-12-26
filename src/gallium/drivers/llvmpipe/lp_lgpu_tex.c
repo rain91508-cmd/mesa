@@ -1445,14 +1445,17 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
        * samples query that left the tex group under ruling 7(c).
        * Register result by construction: rd names the result
        * register (the packed pair base for size), rs1 the handle
-       * register, rs2 the lod register (size only). No texels,
-       * no SPR banks. The packed size result is the 64-bit value
-       * the retired tex SIZE form produced (width | height<<16 |
-       * depth<<32 | levels<<48), landed as the x pair at rd
-       * (low word) and rd+1 (high word) under the RV32 pair
-       * rule; the translator stages rd = x30, so the pair is
-       * x30/x31. aux must be 0. */
-      if (op->aux != 0)
+       * register, rs2 the lod register (size/size32 only). No
+       * texels, no SPR banks. The packed size result is the
+       * 64-bit value the retired tex SIZE form produced (width |
+       * height<<16 | depth<<32 | levels<<48), landed as the x
+       * pair at rd (low word) and rd+1 (high word) under the
+       * RV32 pair rule; the translator stages rd = x30, so the
+       * pair is x30/x31. size32 (entrants L3) writes the single
+       * aux-selected dimension at full 32-bit width at rd: the
+       * packed form's 16-bit fields truncate a texel buffer
+       * past 65535 texels. aux must be 0 outside size32. */
+      if (op->aux != 0 && f3 != LGPU_DQUERY_F3_SIZE32)
          return false;
       for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
          if (!(part & (1u << l)))
@@ -1483,6 +1486,21 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
             }
             w->x[l][op->rd] = (uint32_t)result;
             w->x[l][op->rd + 1] = (uint32_t)(result >> 32);
+         } else if (f3 == LGPU_DQUERY_F3_SIZE32) {
+            const uint64_t level = w->x[l][op->rs2];
+            uint32_t result = 0;
+            if (level < desc->levels) {
+               const uint64_t off = img_h + level * LGPU_IMG_DESC_SIZE;
+               if (off + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
+                  return false;
+               const struct lp_lgpu_img_desc *e =
+                  (const struct lp_lgpu_img_desc *)(w->tex_img_table + off);
+               result = op->aux == 0 ? e->width
+                        : op->aux == 1 ? e->height
+                        : op->aux == 2 ? e->depth
+                                       : desc->levels;
+            }
+            w->x[l][op->rd] = result;
          } else if (f3 == LGPU_DQUERY_F3_SAMPLES) {
             const uint32_t img_entry =
                (uint32_t)(img_h / LGPU_IMG_DESC_SIZE);

@@ -3278,11 +3278,53 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
          smask_in[i] = (stamp_mask & (1u << i)) ? 1 : 0;
    }
 
+   /* Deferred per-sample commit (entrants L3, 2026-12-25): in
+    * the per-sample tier every iteration executes before any
+    * iteration commits color or ZS, mirroring the native loop,
+    * which buffers all samples' outputs and blends after the
+    * sample loop. Committing inside the loop let a later
+    * iteration's framebuffer fetch (feedback loop,
+    * subpassLoad of the draw's own output at sample k) read
+    * back the value iteration k had just committed instead of
+    * the pre-draw surface -- renderpasses feedback_loop
+    * sample_2 diverged on exactly the samples after the read
+    * sample. Phase 0 runs the iterations and saves each one's
+    * outputs (the fields the commit consumes); phase 1 replays
+    * the commit per iteration from the saved outputs, so the
+    * late ZS test/write, the deferred early ZS write, the
+    * occlusion count and the blend epilogue all land after the
+    * last execution, and every same-surface read during
+    * execution -- fbfetch, image load, blend dst -- sees the
+    * pre-draw surface. The early-test/early-write ZS placement
+    * above the loop is unchanged: it is the native early
+    * placement, and a program that fetches its own depth
+    * forces the late placement (fs_late_z_forced) unless it
+    * also forces early fragment tests. Tier 1 (one iteration)
+    * keeps the single-phase in-place commit. */
+   struct lp_lgpu_fs_saved_out {
+      float rt_color[LP_LGPU_MAX_OUTPUTS][LP_LGPU_WARP_WIDTH][4];
+      uint32_t rt_written[LP_LGPU_MAX_OUTPUTS];
+      float depth_value[LP_LGPU_WARP_WIDTH];
+      uint32_t depth_written;
+      uint32_t stencil_value[LP_LGPU_WARP_WIDTH];
+      uint32_t stencil_written;
+      uint32_t smask_value[LP_LGPU_WARP_WIDTH][LP_LGPU_MAX_SMASK_WORDS];
+      uint32_t smask_written[LP_LGPU_WARP_WIDTH];
+      uint32_t exec_killed;
+   };
+   static _Thread_local struct lp_lgpu_fs_saved_out
+      tls_saved[LP_MAX_SAMPLES];
+   struct lp_lgpu_fs_saved_out *saved = per_sample ? tls_saved : NULL;
+   const unsigned nr_phases = per_sample ? 2 : 1;
+   for (unsigned phase = 0; phase < nr_phases; phase++)
    for (unsigned iter = 0; iter < nr_iterations; iter++) {
       const uint32_t iter_mask =
          per_sample ? group_mask[iter] : stamp_mask;
       const unsigned iter_sample = per_sample ? iter : 0;
 
+      struct lp_lgpu_warp_state w;
+      memset(&w, 0, sizeof(w));
+      if (phase == 0) {
       struct lp_lgpu_fs_csr csr;
       csr.facing = facing;
       csr.view_index = thread_data->raster_state.view_index;
@@ -3310,8 +3352,6 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
       fb_env.ctx = tex_ctx;
       fb_env.csr = &csr;
 
-      struct lp_lgpu_warp_state w;
-      memset(&w, 0, sizeof(w));
       /* All 16 stamp lanes execute; lanes outside the iteration
        * mask are born dead (helpers): they run data flow (interp,
        * tex — quad derivatives need their true coords) but have
@@ -3403,6 +3443,39 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
                     "word=0x%08x\n", w.fault_pc, w.fault_word);
          free(heap_copy);
          return;
+      }
+      if (per_sample) {
+         struct lp_lgpu_fs_saved_out *sv = &saved[iter];
+         memcpy(sv->rt_color, w.rt_color, sizeof(sv->rt_color));
+         memcpy(sv->rt_written, w.rt_written, sizeof(sv->rt_written));
+         memcpy(sv->depth_value, w.depth_value,
+                sizeof(sv->depth_value));
+         sv->depth_written = w.depth_written;
+         memcpy(sv->stencil_value, w.stencil_value,
+                sizeof(sv->stencil_value));
+         sv->stencil_written = w.stencil_written;
+         memcpy(sv->smask_value, w.smask_value,
+                sizeof(sv->smask_value));
+         memcpy(sv->smask_written, w.smask_written,
+                sizeof(sv->smask_written));
+         sv->exec_killed = w.exec_killed;
+         continue;
+      }
+      } else {
+         const struct lp_lgpu_fs_saved_out *sv = &saved[iter];
+         memcpy(w.rt_color, sv->rt_color, sizeof(w.rt_color));
+         memcpy(w.rt_written, sv->rt_written, sizeof(w.rt_written));
+         memcpy(w.depth_value, sv->depth_value,
+                sizeof(w.depth_value));
+         w.depth_written = sv->depth_written;
+         memcpy(w.stencil_value, sv->stencil_value,
+                sizeof(w.stencil_value));
+         w.stencil_written = sv->stencil_written;
+         memcpy(w.smask_value, sv->smask_value,
+                sizeof(w.smask_value));
+         memcpy(w.smask_written, sv->smask_written,
+                sizeof(w.smask_written));
+         w.exec_killed = sv->exec_killed;
       }
       /* Commit RT 0 through the tile-local color buffer (stamp-relative
        * pointer; only the in-stamp lane offset is added — S1 finding).

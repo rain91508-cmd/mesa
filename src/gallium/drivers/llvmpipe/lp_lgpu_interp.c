@@ -2179,11 +2179,19 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             }
          } else if (f7 == FENCE_ACQ_FUNCT7 || f7 == FENCE_REL_FUNCT7 ||
                     f7 == FENCE_ACQREL_FUNCT7) {
-            /* fence.*: single-threaded in-order execution makes
-             * every prior access visible at every scope; only the
-             * scope encoding (funct3) needs validation. */
+            /* fence.* (entrants L3, 2026-12-25): a real host
+             * seq-cst fence. The single-threaded assumption this
+             * arm used to make is false for FS stamps, which run
+             * concurrently on llvmpipe threads: an atomic-access
+             * guard store in one stamp must order the payload
+             * store before it against a partner stamp's guard
+             * load and payload load (memory_model
+             * message_passing). The scope encoding (funct3) is
+             * validated; every scope takes the full host fence,
+             * the conservative form. */
             if (f3 > LGPU_FENCE_SCOPE_SYS)
                FAULT();
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
          } else {
             FAULT();
          }
@@ -2390,8 +2398,10 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * field is the source SPR bank of staged
              * coordinates (sampler handle in x7) and whose
              * result is the (clamped, computed) lod pair at
-             * rd/rd+1. Reserved dquery funct3 4..7 fault in
-             * the callback. */
+             * rd/rd+1; dquery.size32 (funct3 4, aux =
+             * dimension component) writes one full-32-bit
+             * dimension at rd. Reserved dquery funct3 5..7
+             * fault in the callback. */
             if (!w->tex_op)
                FAULT();
             struct lp_lgpu_tex_op op;
