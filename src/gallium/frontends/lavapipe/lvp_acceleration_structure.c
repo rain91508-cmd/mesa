@@ -566,8 +566,22 @@ lvp_GetAccelerationStructureDeviceAddressKHR(
                   pInfo->accelerationStructure);
    VkDeviceAddress va = vk_acceleration_structure_get_va(accel_struct);
    if (lp_lgpu_sim_enabled()) {
-      uint32_t gpu = lp_lgpu_gpu_addr_for((const void *)(uintptr_t)va,
-                                          (size_t)accel_struct->size);
+      /* Capability tranche (ray_query device_address crash): an
+       * AS bound at a nonzero offset in its buffer can extend
+       * past the registered buffer/memory range (the CTS
+       * allocation is exactly the AS size at a small bind
+       * offset), so a sized assign registers a second
+       * overlapping entry and hands out an address inconsistent
+       * with the descriptor handle's buffer-base-plus-offset
+       * address for the same bytes -- the build then resolves
+       * the instance reference into the wrong region and the
+       * host walk faults.  The containing entry's address is
+       * the consistent one; only an unregistered AS range
+       * assigns fresh. */
+      uint32_t gpu = lp_lgpu_gpu_addr_of((const void *)(uintptr_t)va);
+      if (!gpu)
+         gpu = lp_lgpu_gpu_addr_for((const void *)(uintptr_t)va,
+                                    (size_t)accel_struct->size);
       if (gpu)
          return gpu;
    }

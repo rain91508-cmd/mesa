@@ -136,6 +136,7 @@ struct lp_lgpu_vs_csr {
    uint32_t base_instance;
    uint32_t view_index;
    uint32_t draw_id;
+   uint32_t first_vertex;
 };
 
 static bool
@@ -149,6 +150,7 @@ lp_lgpu_vs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    case LGPU_CSR_BASEINSTANCE: *value = c->base_instance; return true;
    case LGPU_CSR_VIEWINDEX: *value = c->view_index; return true;
    case LGPU_CSR_DRAWID:    *value = c->draw_id; return true;
+   case LGPU_CSR_FIRSTVERTEX: *value = c->first_vertex; return true;
    case LGPU_CSR_WARPWIDTH:  *value = LP_LGPU_WARP_WIDTH; return true;
    case LGPU_CSR_STAGE:      *value = 0; /* STAGE_VS */ return true;
    case LGPU_CSR_SLMSIZE:    *value = 0; return true;
@@ -737,6 +739,7 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       csr.base_instance = start_instance;
       csr.view_index = view_id;
       csr.draw_id = draw_id;
+      csr.first_vertex = vertex_id_offset;
       for (unsigned i = 0; i < n; i++) {
          const unsigned vi = fetch_elts ? fetch_elts[base + i]
                                         : start + base + i;

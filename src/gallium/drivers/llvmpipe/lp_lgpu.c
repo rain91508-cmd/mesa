@@ -1376,8 +1376,17 @@ lp_lgpu_launch_add_desc_set(struct lp_lgpu_launch_regions *lr,
       for (unsigned i = 0; i < n_notes; i++) {
          if (notes[i].slot_off + 8 > set_size)
             continue;
-         const uint32_t gpu =
-            lp_lgpu_gpu_addr_for(notes[i].data, notes[i].size);
+         /* Containing entry first (capability tranche AS
+          * device-address crash): a noted range extending past
+          * its registered buffer/memory entry (an AS at a
+          * nonzero bind offset, sized to the whole allocation)
+          * must keep the buffer-base-plus-offset address every
+          * other path names it by; a sized assign would
+          * register an overlapping entry at a different GPU
+          * address for the same bytes. */
+         uint32_t gpu = lp_lgpu_gpu_addr_of(notes[i].data);
+         if (!gpu)
+            gpu = lp_lgpu_gpu_addr_for(notes[i].data, notes[i].size);
          const uint32_t lo = gpu, hi = 0;
          memcpy(shadow + notes[i].slot_off, &lo, 4);
          memcpy(shadow + notes[i].slot_off + 4, &hi, 4);

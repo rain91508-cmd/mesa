@@ -4455,17 +4455,16 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * component whose components fit the slot (a dvec3/dvec4
        * spanning slots is unpopulated), and channels inside the
        * 128-channel coefficient carriage the FS shim publishes. */
-      if (!x->in_is_double[member_slot]) {
-         xlate_fail(x, "load_input 64-bit non-double FS input");
-         return;
-      }
+      /* Capability tranche generalization: the channel index is
+       * linear (base*4 + io_offset + comp0 + 2i), so a dvec3/
+       * dvec4 or a struct member at an odd channel spans slots
+       * exactly as the native coefficient array lays it out;
+       * an int64 leaf packs the same two channels as raw bits
+       * (transform-feedback fuzz / mesh in_out populations).
+       * Flat-only remains complete (64-bit varyings are never
+       * interpolated). */
       if (!(mode & LGPU_INTERP_MODE_FLAT)) {
          xlate_fail(x, "load_input of non-flat 64-bit FS input");
-         return;
-      }
-      if (io_offset % 4 != 0 || comp0 % 2 != 0 ||
-          comp0 + 2 * ncomp > 4) {
-         xlate_fail(x, "load_input 64-bit component out of subset");
          return;
       }
       LLVMTypeRef i64 = LLVMInt64TypeInContext(x->ctx);
@@ -4483,12 +4482,15 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
             LLVMBuildShl(x->bld, LLVMBuildZExt(x->bld, hi, i64, ""),
                          LLVMConstInt(i64, 32, false), ""),
             "");
-         comps[i] = LLVMBuildBitCast(
-            x->bld, bits, LLVMDoubleTypeInContext(x->ctx), "");
+         comps[i] = x->in_is_double[member_slot]
+            ? LLVMBuildBitCast(x->bld, bits,
+                               LLVMDoubleTypeInContext(x->ctx), "")
+            : bits;
          if (attr + 2 > x->interp_channels)
             x->interp_channels = attr + 2;
       }
-      def_set(x, &instr->def, comps, ncomp, true);
+      def_set(x, &instr->def, comps, ncomp,
+              x->in_is_double[member_slot]);
       return;
    }
    if (!is_float && !(mode & LGPU_INTERP_MODE_FLAT)) {
@@ -4832,18 +4834,17 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
           * even component, and written components contained in
           * the slot (a dvec3/dvec4 spanning slots is
           * unpopulated). */
-         if (!x->out_is_double[slot]) {
-            xlate_fail(x, "store_output 64-bit non-double VS output");
-            return;
-         }
-         if (comp0 % 2 != 0) {
-            xlate_fail(x, "store_output 64-bit component out of subset");
-            return;
-         }
+         /* Capability tranche generalization, mirroring the FS
+          * load_input side: channels are linear across slots
+          * (a dvec3/dvec4 or odd-channel struct member spans
+          * the slot boundary as the native record does) and an
+          * int64 leaf stores the same raw lo/hi pair.  The one
+          * bound left is the shim's slot table. */
          for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
-            if ((mask & (1u << i)) && comp0 + 2 * i + 2 > 4) {
+            if ((mask & (1u << i)) &&
+                slot + (comp0 + 2 * i + 1) / 4 >= 8) {
                xlate_fail(x,
-                          "store_output 64-bit component out of subset");
+                          "store_output VS slot beyond shim table");
                return;
             }
          }
@@ -4866,15 +4867,21 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
                              LLVMConstInt(i64, 32, false), ""),
                int_type(x, 32), "");
             for (unsigned h = 0; h < 2; h++) {
+               const unsigned chan = comp0 + 2 * i + h;
                LLVMValueRef ptr = record_ptr(x, x->arg[2], x->arg[3],
-                                             slot, comp0 + 2 * i + h);
+                                             slot + chan / 4, chan % 4);
                LLVMValueRef store = LLVMBuildStore(x->bld, halves[h],
                                                    ptr);
                LLVMSetAlignment(store, 4);
             }
          }
-         if (slot + 1 > x->nr_output_slots)
-            x->nr_output_slots = slot + 1;
+         for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+            if (!(mask & (1u << i)))
+               continue;
+            const unsigned last = slot + (comp0 + 2 * i + 1) / 4;
+            if (last + 1 > x->nr_output_slots)
+               x->nr_output_slots = last + 1;
+         }
          return;
       }
       /* VS outputs are raw 32-bit record slots, laid out exactly as
@@ -7661,6 +7668,13 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 {
    switch (instr->intrinsic) {
    case nir_intrinsic_load_input:
+   case nir_intrinsic_load_per_primitive_input:
+      /* Mesh per-primitive FS inputs (capability tranche): the
+       * native FS state maps a per-primitive input to
+       * LP_INTERP_CONSTANT (lp_state_fs.c) and collect_io_leaf
+       * records the same FLAT mode here, so the coefficient a0
+       * words already carry the primitive's value in channel
+       * order -- load_per_primitive_input is load_input. */
       xlate_load_input(x, instr);
       break;
    case nir_intrinsic_interp_deref_at_centroid:
@@ -8405,6 +8419,20 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       def_set(x, &instr->def, &v, 1, false);
       break;
    }
+   case nir_intrinsic_load_first_vertex: {
+      /* gl_FirstVertex / DrawParameters base vertex (capability
+       * tranche, DGC check_draw_params): the VS shim serves the
+       * draw's vertex_id_offset through FIRSTVERTEX, the same
+       * argument native consumes as system_values.firstvertex
+       * (draw_llvm.c).  VS-only like load_draw_id. */
+      if (x->stage != MESA_SHADER_VERTEX) {
+         xlate_fail(x, "load_first_vertex in non-VS stage");
+         break;
+      }
+      LLVMValueRef v = emit_csrr(x, LGPU_CSR_FIRSTVERTEX);
+      def_set(x, &instr->def, &v, 1, false);
+      break;
+   }
    case nir_intrinsic_load_view_index: {
       LLVMValueRef v = emit_csrr(x, LGPU_CSR_VIEWINDEX);
       def_set(x, &instr->def, &v, 1, false);
@@ -8415,6 +8443,36 @@ xlate_intrinsic(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * kill word is exactly that (side effects stop, data flow
        * continues, the lane counts as helper for derivatives). */
       emit_kill(x);
+      break;
+   }
+   case nir_intrinsic_begin_invocation_interlock:
+   case nir_intrinsic_end_invocation_interlock: {
+      /* Fragment-shader interlock (capability tranche): no-op,
+       * by the same serialization argument native gallivm uses
+       * (lp_bld_nir_soa.c): llvmpipe rasterizes in bins/tiles
+       * handled one thread at a time, stamps within a bin run
+       * sequentially, and the LGPU FS shim is substituted for
+       * the JIT frag func on that same rasterizer thread -- one
+       * 16-lane stamp per warp, run synchronously to completion
+       * before the next stamp, MSAA per-sample iterations
+       * sequential inside the shim.  Lanes of a stamp are
+       * distinct pixels and per-sample iterations separate the
+       * samples of a pixel, so two invocations the interlock
+       * must mutually exclude (same pixel, same sample, or
+       * rasterization order for the ordered forms) are never
+       * concurrent in the sim either; the critical section
+       * executes atomically with respect to every invocation it
+       * must exclude.  Same-address accesses from different
+       * pixels remain racy, as the spec allows.  REVISIT if FS
+       * execution ever parallelizes across bins/stamps or
+       * batches stamps into concurrent warps: this no-op then
+       * becomes unsound.  Shading-rate interlock stays
+       * unadvertised (fragmentShaderShadingRateInterlock=false),
+       * so no VRS-rate invocation shape reaches here. */
+      if (x->stage != MESA_SHADER_FRAGMENT) {
+         xlate_fail(x, "invocation interlock in non-FS stage");
+         break;
+      }
       break;
    }
    case nir_intrinsic_demote_if:

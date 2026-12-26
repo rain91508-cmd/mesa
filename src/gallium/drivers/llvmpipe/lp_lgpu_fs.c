@@ -307,8 +307,19 @@ lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
          continue;
       const uint32_t handle = w->x[l][op->rs1];
       const uint32_t packed = w->x[l][op->rs2];
-      if (!handle)
-         return false;
+      if (!handle) {
+         /* Null AS: native semantics are a miss (incomplete =
+          * false, committed type none, t = tmax), not a fault.
+          * The ray words are still in the group at B; write the
+          * miss summary over them.  A nonzero handle that does
+          * not resolve below remains a fault: publish refusal
+          * should have caught it. */
+         const uint32_t tmax_bits = w->x[l][B + 7];
+         for (unsigned k = 0; k < 8; k++)
+            w->x[l][B + k] = 0;
+         w->x[l][B + 1] = tmax_bits;
+         continue;
+      }
       const uint8_t *as_host = lp_lgpu_host_ptr(w, handle, 1);
       if (!as_host)
          return false;
@@ -365,6 +376,9 @@ lp_lgpu_fs_trace_op(void *opaque, struct lp_lgpu_warp_state *w,
                                         (packed >> 16) & 0xFF,
                                         &hit, NULL);
       free(tlas_copy);
+      if (lp_lgpu_debug_enabled())
+         fprintf(stderr, "lp_lgpu: trace handle=0x%08x rc=%d type=%u t=%g\n",
+                 handle, rc, hit.hit_word, hit.t);
       if (rc != LGPU_TRAV_OK)
          return false;
       const uint32_t *hw = (const uint32_t *)&hit;

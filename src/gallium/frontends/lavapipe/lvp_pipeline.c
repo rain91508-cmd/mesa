@@ -474,7 +474,7 @@ lvp_ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, ui
  * subset is fragment-stage, compile-time-constant Opaque flags
  * and cull mask, an acceleration-structure operand that traces
  * to a constant descriptor-set load, committed rq_loads only,
- * and at most 8 queries (lp_lgpu_nir.c rq_initialize). Outside
+ * at most 8 queries and 8 distinct AS operands, the translator rq_load value whitelist, no helper-impl rq shapes the entrypoint scan cannot see, and no texture/image use (AS and tex handle words share the FS param handle area) (lp_lgpu_nir.c rq_initialize). Outside
  * that subset the translator declines, and a declined shader
  * whose rq_* intrinsics were left unlowered reaches gallivm,
  * which does not implement them and aborts the process -- so
@@ -487,55 +487,123 @@ lvp_lgpu_keep_ray_queries(nir_shader *nir)
 {
    if (nir->info.stage != MESA_SHADER_FRAGMENT)
       return false;
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   if (!impl)
-      return false;
    unsigned nr_queries = 0;
+   unsigned nr_as_operands = 0;
+   const nir_instr *as_operands[8];
    bool has_rq = false;
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-         if (!nir_intrinsic_is_ray_query(intrin->intrinsic))
-            continue;
-         has_rq = true;
-         switch (intrin->intrinsic) {
-         case nir_intrinsic_rq_initialize: {
-            if (++nr_queries > 8)
+   bool has_tex = false;
+   /* Scan every impl, not just the entrypoint: rq intrinsics in a
+    * helper are invisible to an entrypoint-only scan, and B-CALL
+    * inlining would then surface a candidate/dynamic shape in the
+    * translator of a kept shader -- a decline with no fallback.
+    * Likewise refuse kept shaders that also use textures/images:
+    * FS AS handle words and tex handle words share the param
+    * block handle area (lp_lgpu_fs.c / lp_lgpu_tex.c), so a
+    * combined shader would have its AS handle overwritten by a
+    * tex slot.  Both refusals lower the shader to the ordinary
+    * traversal path instead. */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               has_tex = true;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            switch (intrin->intrinsic) {
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+            case nir_intrinsic_bindless_image_size:
+            case nir_intrinsic_bindless_image_levels:
+            case nir_intrinsic_bindless_image_samples:
+               has_tex = true;
+               continue;
+            default:
+               break;
+            }
+            if (!nir_intrinsic_is_ray_query(intrin->intrinsic))
+               continue;
+            has_rq = true;
+            switch (intrin->intrinsic) {
+            case nir_intrinsic_rq_initialize: {
+               if (++nr_queries > 8)
+                  return false;
+               if (!nir_src_is_const(intrin->src[2]) ||
+                   !nir_src_is_const(intrin->src[3]))
+                  return false;
+               /* SpvRayFlagsOpaqueKHRMask */
+               if (!(nir_src_as_uint(intrin->src[2]) & 0x1))
+                  return false;
+               nir_instr *accel = nir_def_instr(intrin->src[1].ssa);
+               if (!accel || accel->type != nir_instr_type_intrinsic)
+                  return false;
+               nir_intrinsic_instr *accel_ii =
+                  nir_instr_as_intrinsic(accel);
+               /* The AS operand must be a descriptor load; its
+                * block/offset sources are not yet constant at this
+                * stage (later passes fold them, as the translator
+                * traced-load_ubo gate then sees). Requiring constness
+                * here would refuse the M5 rtquery shape itself. */
+               if (accel_ii->intrinsic != nir_intrinsic_load_ubo)
+                  return false;
+               /* Translator caps distinct AS slots at 8
+                * (LP_LGPU_MAX_AS_SLOTS); distinct load operands
+                * here are a conservative proxy for distinct
+                * (cbuf, offset) slots after folding. */
+               bool seen = false;
+               for (unsigned i = 0; i < nr_as_operands; i++)
+                  seen |= as_operands[i] == accel;
+               if (!seen) {
+                  if (nr_as_operands >= 8)
+                     return false;
+                  as_operands[nr_as_operands++] = accel;
+               }
+               break;
+            }
+            case nir_intrinsic_rq_proceed:
+               break;
+            case nir_intrinsic_rq_load:
+               if (!nir_intrinsic_committed(intrin))
+                  return false;
+               /* Mirror the translator rq_load value whitelist
+                * exactly (lp_lgpu_nir.c): values outside it
+                * (triangle vertex positions, candidate AABB
+                * opaque, ...) decline in a kept shader. */
+               switch (nir_intrinsic_ray_query_value(intrin)) {
+               case nir_ray_query_value_intersection_type:
+               case nir_ray_query_value_intersection_t:
+               case nir_ray_query_value_intersection_barycentrics:
+               case nir_ray_query_value_intersection_primitive_index:
+               case nir_ray_query_value_intersection_geometry_index:
+               case nir_ray_query_value_intersection_instance_custom_index:
+               case nir_ray_query_value_intersection_instance_id:
+               case nir_ray_query_value_intersection_instance_sbt_index:
+               case nir_ray_query_value_intersection_front_face:
+               case nir_ray_query_value_intersection_object_to_world:
+               case nir_ray_query_value_intersection_world_to_object:
+               case nir_ray_query_value_world_ray_origin:
+               case nir_ray_query_value_world_ray_direction:
+               case nir_ray_query_value_tmin:
+               case nir_ray_query_value_flags:
+               case nir_ray_query_value_intersection_object_ray_origin:
+               case nir_ray_query_value_intersection_object_ray_direction:
+                  break;
+               default:
+                  return false;
+               }
+               break;
+            default:
                return false;
-            if (!nir_src_is_const(intrin->src[2]) ||
-                !nir_src_is_const(intrin->src[3]))
-               return false;
-            /* SpvRayFlagsOpaqueKHRMask */
-            if (!(nir_src_as_uint(intrin->src[2]) & 0x1))
-               return false;
-            nir_instr *accel = nir_def_instr(intrin->src[1].ssa);
-            if (!accel || accel->type != nir_instr_type_intrinsic)
-               return false;
-            nir_intrinsic_instr *accel_ii =
-               nir_instr_as_intrinsic(accel);
-            /* The AS operand must be a descriptor load; its
-             * block/offset sources are not yet constant at this
-             * stage (later passes fold them, as the translator's
-             * traced-load_ubo gate then sees). Requiring constness
-             * here would refuse the M5 rtquery shape itself. */
-            if (accel_ii->intrinsic != nir_intrinsic_load_ubo)
-               return false;
-            break;
-         }
-         case nir_intrinsic_rq_proceed:
-            break;
-         case nir_intrinsic_rq_load:
-            if (!nir_intrinsic_committed(intrin))
-               return false;
-            break;
-         default:
-            return false;
+            }
          }
       }
    }
-   return has_rq;
+   return has_rq && !has_tex;
 }
 
 /* pipeline is NULL for shader objects. */
