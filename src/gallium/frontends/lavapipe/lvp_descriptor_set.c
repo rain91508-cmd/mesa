@@ -1479,11 +1479,18 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDescriptorSetLayoutBindingOffsetEXT(
  * address while the sim is enabled (lvp_GetBufferDeviceAddress
  * hands them out); resolve it back to the host pointer the
  * native descriptor needs. Values that are not registered pass
- * through unchanged. */
+ * through unchanged. Only a <=32-bit value can be a GPU address
+ * this process handed out: a wider value is already a host
+ * pointer (the AS encode output, vk_acceleration_structure_
+ * get_va) and must pass through untouched -- truncating it to
+ * 32 bits aliases whatever registered GPU range its low half
+ * lands in once the bump-packed registry grows over that value,
+ * which wrote encoded BVHs into unrelated host ranges and
+ * poisoned every later RT case in the process (L6). */
 void *
 lvp_lgpu_resolve_bda(uint64_t addr)
 {
-   if (lp_lgpu_sim_enabled()) {
+   if (addr <= UINT32_MAX && lp_lgpu_sim_enabled()) {
       void *host = lp_lgpu_host_addr_for((uint32_t)addr);
       if (host)
          return host;

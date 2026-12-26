@@ -412,7 +412,7 @@ static struct pipe_resource *
 get_bda_internal_resource(struct rendering_state *state, VkDeviceAddress addr, unsigned *offset)
 {
    size_t o;
-   if (lp_lgpu_sim_enabled()) {
+   if (addr <= UINT32_MAX && lp_lgpu_sim_enabled()) { /* L6: wider is host form, never truncate */
       /* App-supplied addresses are GPU addresses while the sim is
        * enabled; the bda hash below is keyed by host pointer. */
       void *host = lp_lgpu_host_addr_for((uint32_t)addr);
