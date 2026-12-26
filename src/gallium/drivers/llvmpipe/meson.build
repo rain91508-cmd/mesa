@@ -40,6 +40,7 @@ files_llvmpipe = files(
   'lp_lgpu_trav.h',
   'lgpu_enc.h',
   'lp_lgpu_shaders.h',
+  'lp_lgpu_stages.c',
   'lp_lgpu_vs.c',
   'lp_limits.h',
   'lp_linear.c',

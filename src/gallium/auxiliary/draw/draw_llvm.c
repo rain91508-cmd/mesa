@@ -33,6 +33,24 @@ extern bool lp_lgpu_sim_enabled(void);
 extern void lp_lgpu_vs_set_native_jit(void *prog, void *native_jit);
 extern bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
 extern void *lp_lgpu_translate_nir(void *nir, unsigned stage);
+extern bool lp_lgpu_tes_variant_supported(const struct draw_tes_llvm_variant_key *key,
+                                          const void *nir,
+                                          const void *info,
+                                          unsigned extra_outputs);
+extern void lp_lgpu_tes_set_install_facts(void *prog,
+                                          const struct draw_tes_llvm_variant_key *key,
+                                          const void *nir,
+                                          const void *info,
+                                          unsigned extra_outputs,
+                                          unsigned prim_mode);
+extern int lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
+                                float inputs[32][PIPE_MAX_SHADER_INPUTS][TGSI_NUM_CHANNELS],
+                                struct vertex_header *io,
+                                uint32_t prim_id, uint32_t num_tess_coord,
+                                float *tess_coord_x, float *tess_coord_y,
+                                float *tess_outer, float *tess_inner,
+                                uint32_t patch_vertices_in,
+                                unsigned view_id);
 extern bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                                 const struct lp_jit_resources *resources,
                                 struct vertex_header *io,
@@ -3852,6 +3870,7 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
       return NULL;
 
    variant->shader = shader;
+   variant->lgpu_prog = NULL; /* variant is not zero-initialized */
 
    snprintf(module_name, sizeof(module_name), "draw_llvm_tes_variant%u",
             variant->shader->variants_created);
@@ -3889,6 +3908,38 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
    variant->jit_func = (draw_tes_jit_func)
       gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
 
+   if (lp_lgpu_sim_enabled() &&
+       llvm->draw->tes.tess_eval_shader->state.type == PIPE_SHADER_IR_NIR &&
+       lp_lgpu_tes_variant_supported(
+          &variant->key,
+          llvm->draw->tes.tess_eval_shader->state.ir.nir,
+          &llvm->draw->tes.tess_eval_shader->info,
+          llvm->draw->extra_shader_outputs.num)) {
+      /* Stage execution landing 1: install the TES sim shim
+       * only when the gate admits the variant (it mirrors the
+       * translator subset; refusals are censused LGPU-GATE and
+       * keep the native JIT) and the real shader's NIR
+       * translated; otherwise keep the native JIT. The native
+       * function is retained in the program for publish-refusal
+       * fallback, gated on defect-8 safety in the shim. The VS
+       * feeding this TES may still run native (its gate refuses
+       * has_gs_or_tes); that widening is a separate item. */
+      void *prog = lp_lgpu_translate_nir(
+         llvm->draw->tes.tess_eval_shader->state.ir.nir,
+         2 /* MESA_SHADER_TESS_EVAL */);
+      if (prog) {
+         lp_lgpu_vs_set_native_jit(prog, (void *)variant->jit_func);
+         lp_lgpu_tes_set_install_facts(
+            prog, &variant->key,
+            llvm->draw->tes.tess_eval_shader->state.ir.nir,
+            &llvm->draw->tes.tess_eval_shader->info,
+            llvm->draw->extra_shader_outputs.num,
+            prim_mode);
+         variant->lgpu_prog = prog;
+         variant->jit_func = lp_lgpu_tes_jit_func;
+      }
+   }
+
    if (needs_caching)
       llvm->draw->disk_cache_insert_shader(llvm->draw->disk_cache_cookie,
                                            &cached,
@@ -3908,6 +3959,10 @@ draw_tes_llvm_destroy_variant(struct draw_tes_llvm_variant *variant)
       debug_printf("Deleting TES variant\n");
 
    gallivm_destroy(variant->gallivm);
+   if (variant->lgpu_prog) {
+      extern void lp_lgpu_program_destroy(void *prog);
+      lp_lgpu_program_destroy(variant->lgpu_prog);
+   }
    FREE(variant->function_name);
    FREE(variant);
 }

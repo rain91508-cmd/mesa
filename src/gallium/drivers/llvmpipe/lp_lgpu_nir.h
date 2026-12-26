@@ -192,7 +192,7 @@ struct lp_lgpu_as_slot {
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
    unsigned n_words;
-   unsigned stage;           /**< MESA_SHADER_VERTEX / FRAGMENT / COMPUTE */
+   unsigned stage;           /**< MESA_SHADER_* (VS/FS/CS/TES admitted) */
    /** Entry frame size in bytes: the total sp adjustment of the
     * compiled entry prologue, measured at codegen (see
     * lp_lgpu_nir.c). Bounded by LP_LGPU_CS_FRAME_MAX for CS,
@@ -261,14 +261,35 @@ struct lp_lgpu_program {
     * launches already make -- instead of dropping the tile.
     * Stored untyped: this header does not include lp_jit.h. */
    void *fs_native_jit[2];
-   /* VS: the variant's native JIT vertex function, retained by
-    * the install site (draw_llvm.c, via lp_lgpu_vs_set_native_jit)
-    * before it overwrites jit_func with the shim. A publish
-    * refusal (or another pre-execution shim refusal) falls back
-    * to the native function for the batch instead of clipping
-    * it -- the bounded refusal CS/FS launches already make.
-    * Stored untyped: this header does not include draw_llvm.h. */
-   void *vs_native_jit;
+   /* Draw-stage (VS/TES): the variant's native JIT function,
+    * retained by the install site (draw_llvm.c) before it
+    * overwrites jit_func with the shim. A publish refusal (or
+    * another pre-execution shim refusal) falls back to the
+    * native function for the batch/patch instead of clipping
+    * it -- the bounded refusal CS/FS launches already make,
+    * gated on global_addr_native_unsafe / uses_ray_queries
+    * below. Stored untyped: this header does not include
+    * draw_llvm.h. (Generalized from vs_native_jit at stage
+    * execution landing 1.) */
+   void *native_jit;
+   /* TES install facts (stage execution landing 1), captured by
+    * lp_lgpu_tes_set_install_facts() in lp_lgpu_stages.c from
+    * the variant key + shader info at install: the translator-
+    * slot -> draw-slot maps (identity, verified against the
+    * tgsi-info counts the native codegen itself indexes by;
+    * -1 = unclaimed slot), the vertex_header data[] slot count
+    * the scatter must cover, the synthetic primid slot (-1 =
+    * none), vertex-color clamp (draw slots in tes_color_mask),
+    * and whether the tessellation domain is triangles (the
+    * tesscoord.z barycentric rule). nr_input_slots /
+    * nr_output_slots carry the declared TES slot counts. */
+   int tes_in_map[64];
+   int tes_out_map[64];
+   unsigned tes_num_draw_outputs;
+   int tes_primid_slot;
+   bool tes_clamp_color;
+   uint64_t tes_color_mask;
+   bool tes_prim_triangles;
    /* The program dereferences a global address whose value is
     * not derived from a driver-published constant-buffer base
     * (load/store/global_atomic address chain with no
@@ -287,8 +308,9 @@ struct lp_lgpu_program {
 /* True when LGPU_DEBUG is set in the environment (read once, cached). */
 bool lp_lgpu_debug_enabled(void);
 
-/* Translate NIR for stage (MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT
- * or MESA_SHADER_COMPUTE).
+/* Translate NIR for stage (MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT,
+ * MESA_SHADER_COMPUTE or MESA_SHADER_TESS_EVAL; other stages decline
+ * by name -- their execution landings are sequenced after TES).
  * Returns NULL when the shader uses anything outside the implemented
  * subset;
  * the NIR passed in is never modified (translation works on a clone). */

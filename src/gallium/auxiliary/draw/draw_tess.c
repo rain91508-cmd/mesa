@@ -311,6 +311,10 @@ llvm_tes_run(struct draw_context *draw,
              struct pipe_tessellation_factors *tess_factors,
              struct vertex_header *output)
 {
+   if (draw->tes.current_variant->lgpu_prog) {
+      extern void lp_lgpu_tes_prepare(const void *prog);
+      lp_lgpu_tes_prepare(draw->tes.current_variant->lgpu_prog);
+   }
    draw->tes.current_variant->jit_func(&draw->llvm->jit_resources[MESA_SHADER_TESS_EVAL],
                                        draw->tes.tes_input->data, output, prim_id,
                                        tess_data->num_domain_points, tess_data->domain_points_u, tess_data->domain_points_v,

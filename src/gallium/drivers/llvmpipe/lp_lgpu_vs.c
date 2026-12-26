@@ -75,39 +75,11 @@
  * can never alias the neighbouring lane's slice, and the
  * translator's LP_LGPU_VS_FRAME_MAX cap (lp_lgpu_nir.h) bounds
  * the stride. The floor keeps the pre-existing 2 KiB window for
- * ordinary programs bit-for-bit. One warp is resident per
- * thread at a time (the jit_func loop reuses the arena warp by
- * warp), so the arena is one warp wide and is retained at its
- * high-water mark: 64 KiB for ordinary programs, 32 x frame
- * for a large-frame program, at most 32 x 256 KiB = 8 MiB per
- * thread at the cap -- the FS shim's fixed per-thread stack.
- * Capacity doubles on growth, so retained capacity stays below
- * twice the largest need. A replaced arena is retired, never
- * freed: its GPU region stays registered for the life of the
- * process (lp_lgpu.c), so freeing it would leave a registered
- * region naming dead host memory. */
+ * ordinary programs bit-for-bit. The arena itself is the shared
+ * stage arena (lp_lgpu_stages.c): one warp resident per thread
+ * at a time, retained at its high-water mark, replaced arenas
+ * retired never freed. */
 #define LP_LGPU_VS_STACK_FLOOR 2048
-static _Thread_local uint8_t *lp_lgpu_vs_stack;
-static _Thread_local size_t lp_lgpu_vs_stack_cap; /* bytes */
-
-static uint8_t *
-lp_lgpu_vs_stack_arena(size_t stack_per_lane)
-{
-   const size_t need = LP_LGPU_WARP_WIDTH * stack_per_lane;
-   if (lp_lgpu_vs_stack && lp_lgpu_vs_stack_cap >= need)
-      return lp_lgpu_vs_stack;
-   size_t cap = lp_lgpu_vs_stack_cap
-                   ? lp_lgpu_vs_stack_cap
-                   : LP_LGPU_WARP_WIDTH * LP_LGPU_VS_STACK_FLOOR;
-   while (cap < need)
-      cap *= 2;
-   uint8_t *arena = aligned_alloc(16, cap);
-   if (!arena)
-      return NULL;
-   lp_lgpu_vs_stack = arena; /* previous arena retired, see above */
-   lp_lgpu_vs_stack_cap = cap;
-   return arena;
-}
 
 struct lp_lgpu_vs_layout {
    bool valid;
@@ -413,7 +385,7 @@ lp_lgpu_vs_clip_all(struct vertex_header *io, unsigned count, unsigned stride)
 void
 lp_lgpu_vs_set_native_jit(void *prog, void *native_jit)
 {
-   ((struct lp_lgpu_program *)prog)->vs_native_jit = native_jit;
+   lp_lgpu_program_set_native_jit(prog, native_jit);
 }
 
 /* Pre-execution refusal fallback: a batch the shim cannot
@@ -450,13 +422,10 @@ lp_lgpu_vs_fallback(struct draw_vs_jit_context *context,
                     unsigned draw_id, unsigned view_id)
 {
    const struct lp_lgpu_program *prog = lp_lgpu_vs_layout.prog;
-   if (prog && !prog->publish_declined_reported) {
-      ((struct lp_lgpu_program *)prog)->publish_declined_reported = true;
-      lp_lgpu_acct_declined("VS", "publish");
-   }
-   if (prog && prog->vs_native_jit &&
-       !prog->global_addr_native_unsafe && !prog->uses_ray_queries)
-      return ((draw_jit_vert_func)prog->vs_native_jit)(
+   lp_lgpu_stage_publish_declined(
+      (struct lp_lgpu_program *)prog, "VS");
+   if (lp_lgpu_stage_native_fallback_safe(prog))
+      return ((draw_jit_vert_func)prog->native_jit)(
          context, resources, io, vbuffers, count, start, stride,
          vertex_buffers, instance_id, vertex_id_offset, start_instance,
          fetch_elts, draw_id, view_id);
@@ -521,7 +490,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       prog->frame_size > LP_LGPU_VS_STACK_FLOOR
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_VS_STACK_FLOOR;
-   uint8_t *stack = lp_lgpu_vs_stack_arena(stack_per_lane);
+   uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
+                                              LP_LGPU_VS_STACK_FLOOR);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: VS stack arena allocation failed\n");
       return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
@@ -553,144 +523,32 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
    uint32_t params[LGPU_PARAM_VS_WORDS];
    memset(params, 0, sizeof(params));
    struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
-   bool publish_failed = false;
-   void *heap_copy = NULL;
-   void *rt_copy = NULL;
-   for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++) {
-      const uint8_t *host = (const uint8_t *)(uintptr_t)resources->ssbos[i].u;
-      if (!host)
-         continue;
-      /* A zero-size binding publishes base 0 and is not a refusal:
-       * no region backs it, so any access the shader nevertheless
-       * makes faults cleanly as unmapped (the CS shim's rule). */
-      uint32_t gpu = 0;
-      if (resources->ssbos[i].num_elements) {
-         struct lp_lgpu_ptr_struct_note pnote;
-         if (lp_lgpu_ptr_struct_note_for(host,
-                                         resources->ssbos[i].num_elements,
-                                         &pnote)) {
-            uint8_t *copy = NULL;
-            if (rt_copy) {
-               publish_failed = true;
-            } else if (!(copy = malloc(resources->ssbos[i].num_elements))) {
-               publish_failed = true;
-            } else {
-               memcpy(copy, host, resources->ssbos[i].num_elements);
-               for (unsigned f = 0; f < pnote.n_offsets; f++) {
-                  uint64_t v;
-                  memcpy(&v, copy + pnote.offsets[f], sizeof(v));
-                  if (!v)
-                     continue;
-                  const uint32_t g =
-                     lp_lgpu_gpu_addr_of((const void *)(uintptr_t)v);
-                  if (!g) {
-                     publish_failed = true;
-                     break;
-                  }
-                  const uint64_t nv = g;
-                  memcpy(copy + pnote.offsets[f], &nv, sizeof(nv));
-               }
-               if (!publish_failed) {
-                  gpu = lp_lgpu_launch_add(lr, copy,
-                                           resources->ssbos[i].num_elements);
-                  if (gpu)
-                     rt_copy = copy;
-                  else
-                     publish_failed = true;
-               }
-               if (!gpu)
-                  free(copy);
-            }
-         } else {
-            gpu = lp_lgpu_launch_add(lr, host,
-                                     resources->ssbos[i].num_elements);
-         }
-         if (!gpu)
-            publish_failed = true;
-      }
-      params[LGPU_PARAM_VS_SSBO_BASE_W + i] = gpu;
-      params[LGPU_PARAM_VS_SSBO_SIZE_W + i] =
-         resources->ssbos[i].num_elements;
-   }
-   for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++) {
-      const uint8_t *host =
-         (const uint8_t *)(uintptr_t)resources->constants[i].u;
-      if (!host)
-         continue;
-      const size_t bytes = (size_t)resources->constants[i].num_elements * 4;
-      uint32_t gpu = 0;
-      if (bytes) {
-         bool refused = false;
-         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes, &refused);
-         if (refused)
-            /* A refused descriptor set (mutable descriptor-buffer
-             * layout, unbacked extent): decline the launch. The
-             * raw bytes hold host pointers and must not be
-             * heap-scanned or published as-is. */
-            publish_failed = true;
-         else if (!gpu && i == 1)
-            /* CB1 is llvmpipe's descriptor heap, as in the CS
-             * shim: publish the translated copy (field 0 -> GPU
-             * address) or descriptor-form reads dereference host
-             * values as GPU addresses. */
-            gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &heap_copy);
-         if (!gpu && !publish_failed)
-            gpu = lp_lgpu_launch_add(lr, host, bytes);
-         if (!gpu)
-            publish_failed = true;
-      }
-      if (getenv("LGPU_DEBUG"))
-         fprintf(stderr, "lp_lgpu: VS CB%u host %p bytes %zu gpu "
-                         "0x%x failed %d\n", i, (const void *)host,
-                 bytes, gpu, publish_failed);
-      params[LGPU_PARAM_VS_CONST_BASE_W + i] = gpu;
-      params[LGPU_PARAM_VS_CONST_SIZE_W + i] =
-         resources->constants[i].num_elements;
-   }
-
-   /* Handle area: when the program uses textures, publish the
-    * resident tables + handles at the VS words with the builder
-    * shared with the FS/CS shims. Index-form slots are refused by
-    * the builder without launch unit states (the draw variant key
-    * publishes none to this shim; the VS texture population is
-    * descriptor-form), and fb-output slots cannot occur at VS. */
-   uint8_t *img_table = NULL;
-   uint8_t *samp_table = NULL;
-   struct lp_lgpu_tex_ctx *tex_ctx = NULL;
-   if (!publish_failed && prog->uses_textures) {
-      static __thread uint8_t *tls_img_table;
-      if (!tls_img_table)
-         tls_img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
-      img_table = tls_img_table;
-      static __thread uint8_t *tls_samp_table;
-      if (!tls_samp_table)
-         tls_samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
-      samp_table = tls_samp_table;
-      static __thread struct lp_lgpu_tex_ctx *tls_tex_ctx;
-      if (!tls_tex_ctx)
-         tls_tex_ctx = calloc(1, sizeof(*tls_tex_ctx));
-      tex_ctx = tls_tex_ctx;
-      if (!img_table || !samp_table || !tex_ctx ||
-          !lp_lgpu_tex_build_tables(prog, resources, NULL, NULL,
-                                     LGPU_PARAM_VS_IMG_TABLE_BASE_W,
-                                     LGPU_PARAM_VS_FIRST_HANDLE_W,
-                                     LGPU_PARAM_VS_FIRST_COUNT_W,
-                                     LGPU_PARAM_VS_EXT_HANDLE_W,
-                                     LGPU_PARAM_VS_EXT_COUNT_W,
-                                     params, tex_ctx,
-                                     img_table, samp_table, lr)) {
-         fprintf(stderr, "lp_lgpu: VS tex table build failed\n");
-         publish_failed = true;
-      }
-   }
-   if (publish_failed) {
-      free(heap_copy);
-      free(rt_copy);
+   static const struct lp_lgpu_stage_param_words vs_words = {
+      .ssbo_base_w = LGPU_PARAM_VS_SSBO_BASE_W,
+      .ssbo_size_w = LGPU_PARAM_VS_SSBO_SIZE_W,
+      .const_base_w = LGPU_PARAM_VS_CONST_BASE_W,
+      .const_size_w = LGPU_PARAM_VS_CONST_SIZE_W,
+      .img_table_base_w = LGPU_PARAM_VS_IMG_TABLE_BASE_W,
+      .first_handle_w = LGPU_PARAM_VS_FIRST_HANDLE_W,
+      .first_count_w = LGPU_PARAM_VS_FIRST_COUNT_W,
+      .ext_handle_w = LGPU_PARAM_VS_EXT_HANDLE_W,
+      .ext_count_w = LGPU_PARAM_VS_EXT_COUNT_W,
+   };
+   struct lp_lgpu_stage_publish pub;
+   if (!lp_lgpu_stage_publish_params(prog, resources, params, &vs_words,
+                                     lr, "VS", &pub)) {
+      free(pub.heap_copy);
+      free(pub.rt_copy);
       return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
                                  stride, vertex_buffers, instance_id,
                                  vertex_id_offset, start_instance, fetch_elts,
                                  draw_id, view_id);
    }
+   void *heap_copy = pub.heap_copy;
+   void *rt_copy = pub.rt_copy;
+   uint8_t *img_table = pub.img_table;
+   uint8_t *samp_table = pub.samp_table;
+   struct lp_lgpu_tex_ctx *tex_ctx = pub.tex_ctx;
 
    const uint32_t params_gpu =
       lp_lgpu_launch_add(lr, params, sizeof(params));

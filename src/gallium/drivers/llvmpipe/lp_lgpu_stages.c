@@ -1,0 +1,902 @@
+/*
+ * lp_lgpu_stages.c — LGPU stage-execution common shim machinery +
+ * TES (tessellation evaluation) shim (stage execution landing 1,
+ * 2026-12-26; design diag-stages.md sections 1-2).
+ *
+ * The common pieces are what the draw-stage shims share: param
+ * publication from lp_jit_resources (extracted from the VS shim,
+ * which now calls it with the VS words), the one-warp per-lane
+ * stack arena, publish-decline accounting, the defect-8
+ * native-fallback safety predicate, and the gate-refusal census.
+ *
+ * TES execution: lanes are tessellation domain points, batched 32
+ * per warp; the tessellator stays host fixed-function. Marshaling
+ * follows the ISA section 9 TES ABI:
+ *   a0 = param block pointer (484-word CS/VS layout under the TES
+ *        constants, plus the tess-level tail at words 484..489)
+ *   a1 = repacked patch input array [32][declared_slots][4] f32,
+ *        translator slot space, shared by all lanes (patch inputs
+ *        at vertex row 0)
+ *   a2 = per-lane output slot record base (translator slot space)
+ *   a3 = output slot stride in bytes (16)
+ * Scatter mirrors the native generate_tes contract: vertex_header
+ * clipmask 0, edgeflag 1, vertex_id 0xffff, data[] slots from the
+ * output record through the install-captured map, the synthetic
+ * primid slot filled when the variant key asks, COLOR outputs
+ * clamped when the key asks. clip_pos is not written by native
+ * TES and is not invented here; the post-TES stage owns it.
+ *
+ * Gate policy: lp_lgpu_tes_variant_supported mirrors the
+ * translator subset; a refused variant keeps its native JIT and
+ * the refusal is censused (LGPU-GATE), never counted as a
+ * decline. A publish refusal after translation falls back to the
+ * retained native JIT only when the program does not dereference
+ * app-supplied GPU-form addresses (defect-8) and does not use ray
+ * queries; otherwise the patch produces zero output.
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "pipe/p_state.h"
+#include "util/os_time.h"
+
+#include "draw/draw_llvm.h"
+#include "draw/draw_vertex_header.h"
+
+#include "nir/nir.h"
+#include "compiler/shader_enums.h"
+#include "tgsi/tgsi_info.h"
+
+#include "gallivm/lp_bld_limits.h"
+
+#include "lp_lgpu.h"
+#include "lp_lgpu_interp.h"
+#include "lp_lgpu_nir.h"
+#include "lp_lgpu_tex.h"
+#include "lgpu_enc.h"
+
+/* ------------------------------------------------------------------ */
+/* Common: stack arena.                                               */
+/* ------------------------------------------------------------------ */
+
+static _Thread_local uint8_t *lp_lgpu_stage_stack;
+static _Thread_local size_t lp_lgpu_stage_stack_cap; /* bytes */
+
+uint8_t *
+lp_lgpu_stage_stack_arena(size_t stack_per_lane, size_t floor_per_lane)
+{
+   const size_t need = LP_LGPU_WARP_WIDTH * stack_per_lane;
+   if (lp_lgpu_stage_stack && lp_lgpu_stage_stack_cap >= need)
+      return lp_lgpu_stage_stack;
+   size_t cap = lp_lgpu_stage_stack_cap
+                   ? lp_lgpu_stage_stack_cap
+                   : LP_LGPU_WARP_WIDTH * floor_per_lane;
+   while (cap < need)
+      cap *= 2;
+   uint8_t *arena = aligned_alloc(16, cap);
+   if (!arena)
+      return NULL;
+   lp_lgpu_stage_stack = arena; /* previous arena retired */
+   lp_lgpu_stage_stack_cap = cap;
+   return arena;
+}
+
+/* ------------------------------------------------------------------ */
+/* Common: accounting, fallback safety, gate census.                  */
+/* ------------------------------------------------------------------ */
+
+void
+lp_lgpu_stage_publish_declined(struct lp_lgpu_program *prog,
+                               const char *stage_name)
+{
+   if (prog && !prog->publish_declined_reported) {
+      prog->publish_declined_reported = true;
+      lp_lgpu_acct_declined(stage_name, "publish");
+   }
+}
+
+bool
+lp_lgpu_stage_native_fallback_safe(const struct lp_lgpu_program *prog)
+{
+   return prog && prog->native_jit &&
+          !prog->global_addr_native_unsafe &&
+          !prog->uses_ray_queries;
+}
+
+void
+lp_lgpu_program_set_native_jit(void *prog, void *native_jit)
+{
+   ((struct lp_lgpu_program *)prog)->native_jit = native_jit;
+}
+
+void
+lp_lgpu_gate_refused(const char *stage_name, const char *reason)
+{
+   if (getenv("LGPU_ACCT"))
+      fprintf(stderr, "LGPU-GATE stage=%s reason=%s\n",
+              stage_name, reason);
+}
+
+/* ------------------------------------------------------------------ */
+/* Common: param publication (extracted from lp_lgpu_vs.c).           */
+/* ------------------------------------------------------------------ */
+
+bool
+lp_lgpu_stage_publish_params(const struct lp_lgpu_program *prog,
+                             const struct lp_jit_resources *resources,
+                             uint32_t *params,
+                             const struct lp_lgpu_stage_param_words *words,
+                             struct lp_lgpu_launch_regions *lr,
+                             const char *stage_name,
+                             struct lp_lgpu_stage_publish *pub)
+{
+   bool publish_failed = false;
+   memset(pub, 0, sizeof(*pub));
+
+   for (unsigned i = 0; i < LP_MAX_TGSI_SHADER_BUFFERS; i++) {
+      const uint8_t *host = (const uint8_t *)(uintptr_t)resources->ssbos[i].u;
+      if (!host)
+         continue;
+      /* A zero-size binding publishes base 0 and is not a refusal:
+       * no region backs it, so any access the shader nevertheless
+       * makes faults cleanly as unmapped (the CS shim's rule). */
+      uint32_t gpu = 0;
+      if (resources->ssbos[i].num_elements) {
+         struct lp_lgpu_ptr_struct_note pnote;
+         if (lp_lgpu_ptr_struct_note_for(host,
+                                         resources->ssbos[i].num_elements,
+                                         &pnote)) {
+            uint8_t *copy = NULL;
+            if (pub->rt_copy) {
+               publish_failed = true;
+            } else if (!(copy = malloc(resources->ssbos[i].num_elements))) {
+               publish_failed = true;
+            } else {
+               memcpy(copy, host, resources->ssbos[i].num_elements);
+               for (unsigned f = 0; f < pnote.n_offsets; f++) {
+                  uint64_t v;
+                  memcpy(&v, copy + pnote.offsets[f], sizeof(v));
+                  if (!v)
+                     continue;
+                  const uint32_t g =
+                     lp_lgpu_gpu_addr_of((const void *)(uintptr_t)v);
+                  if (!g) {
+                     publish_failed = true;
+                     break;
+                  }
+                  const uint64_t nv = g;
+                  memcpy(copy + pnote.offsets[f], &nv, sizeof(nv));
+               }
+               if (!publish_failed) {
+                  gpu = lp_lgpu_launch_add(lr, copy,
+                                           resources->ssbos[i].num_elements);
+                  if (gpu)
+                     pub->rt_copy = copy;
+                  else
+                     publish_failed = true;
+               }
+               if (!gpu)
+                  free(copy);
+            }
+         } else {
+            gpu = lp_lgpu_launch_add(lr, host,
+                                     resources->ssbos[i].num_elements);
+         }
+         if (!gpu)
+            publish_failed = true;
+      }
+      params[words->ssbo_base_w + i] = gpu;
+      params[words->ssbo_size_w + i] = resources->ssbos[i].num_elements;
+   }
+   for (unsigned i = 0; i < LP_MAX_TGSI_CONST_BUFFERS; i++) {
+      const uint8_t *host =
+         (const uint8_t *)(uintptr_t)resources->constants[i].u;
+      if (!host)
+         continue;
+      const size_t bytes = (size_t)resources->constants[i].num_elements * 4;
+      uint32_t gpu = 0;
+      if (bytes) {
+         bool refused = false;
+         gpu = lp_lgpu_launch_add_desc_set(lr, host, bytes, &refused);
+         if (refused)
+            /* A refused descriptor set (mutable descriptor-buffer
+             * layout, unbacked extent): decline the launch. The
+             * raw bytes hold host pointers and must not be
+             * heap-scanned or published as-is. */
+            publish_failed = true;
+         else if (!gpu && i == 1)
+            /* CB1 is llvmpipe's descriptor heap, as in the CS
+             * shim: publish the translated copy (field 0 -> GPU
+             * address) or descriptor-form reads dereference host
+             * values as GPU addresses. */
+            gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &pub->heap_copy);
+         if (!gpu && !publish_failed)
+            gpu = lp_lgpu_launch_add(lr, host, bytes);
+         if (!gpu)
+            publish_failed = true;
+      }
+      if (getenv("LGPU_DEBUG"))
+         fprintf(stderr, "lp_lgpu: %s CB%u host %p bytes %zu gpu "
+                         "0x%x failed %d\n", stage_name, i,
+                 (const void *)host, bytes, gpu, publish_failed);
+      params[words->const_base_w + i] = gpu;
+      params[words->const_size_w + i] = resources->constants[i].num_elements;
+   }
+
+   /* Handle area: when the program uses textures, publish the
+    * resident tables + handles at the stage's words with the
+    * builder shared with the FS/CS shims. Index-form slots are
+    * refused by the builder without launch unit states (the draw
+    * variant key publishes none to this shim; the draw-stage
+    * texture population is descriptor-form), and fb-output slots
+    * cannot occur at a draw stage. */
+   if (!publish_failed && prog->uses_textures) {
+      static __thread uint8_t *tls_img_table;
+      if (!tls_img_table)
+         tls_img_table = malloc(LP_LGPU_TEX_IMG_TABLE_BYTES);
+      pub->img_table = tls_img_table;
+      static __thread uint8_t *tls_samp_table;
+      if (!tls_samp_table)
+         tls_samp_table = malloc(LP_LGPU_TEX_SAMP_TABLE_BYTES);
+      pub->samp_table = tls_samp_table;
+      static __thread struct lp_lgpu_tex_ctx *tls_tex_ctx;
+      if (!tls_tex_ctx)
+         tls_tex_ctx = calloc(1, sizeof(*tls_tex_ctx));
+      pub->tex_ctx = tls_tex_ctx;
+      if (!pub->img_table || !pub->samp_table || !pub->tex_ctx ||
+          !lp_lgpu_tex_build_tables(prog, resources, NULL, NULL,
+                                     words->img_table_base_w,
+                                     words->first_handle_w,
+                                     words->first_count_w,
+                                     words->ext_handle_w,
+                                     words->ext_count_w,
+                                     params, pub->tex_ctx,
+                                     pub->img_table, pub->samp_table,
+                                     lr)) {
+         fprintf(stderr, "lp_lgpu: %s tex table build failed\n",
+                 stage_name);
+         publish_failed = true;
+      }
+   }
+   return !publish_failed;
+}
+
+/* ------------------------------------------------------------------ */
+/* TES install gate.                                                  */
+/* ------------------------------------------------------------------ */
+
+#define LP_LGPU_TES_MAX_SLOTS 64
+
+static bool
+tes_gate_refuse(const char *reason)
+{
+   lp_lgpu_gate_refused("TES", reason);
+   return false;
+}
+
+/* IO leaf width check: the translator admits 32/64-bit IO only;
+ * 16-bit and bool leaves decline there, so the gate refuses them
+ * first. */
+static bool
+tes_io_type_ok(const struct glsl_type *type)
+{
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++)
+         if (!tes_io_type_ok(glsl_get_struct_field(type, i)))
+            return false;
+      return true;
+   }
+   if (glsl_type_is_array(type))
+      return tes_io_type_ok(glsl_get_array_element(type));
+   switch (glsl_get_base_type(type)) {
+   case GLSL_TYPE_FLOAT:
+   case GLSL_TYPE_DOUBLE:
+   case GLSL_TYPE_INT:
+   case GLSL_TYPE_UINT:
+   case GLSL_TYPE_INT64:
+   case GLSL_TYPE_UINT64:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+tes_io_var_ok(const struct nir_shader *nir, nir_variable *var)
+{
+   if (var->data.compact) {
+      lp_lgpu_gate_refused("TES", "compact-io");
+      return false;
+   }
+   const struct glsl_type *type = var->type;
+   if (nir_is_arrayed_io(var, nir->info.stage))
+      type = glsl_get_array_element(type);
+   const unsigned slots = nir_variable_count_slots(var, type);
+   if (var->data.driver_location + slots > LP_LGPU_TES_MAX_SLOTS) {
+      lp_lgpu_gate_refused("TES", "io-slot-cap");
+      return false;
+   }
+   if (!tes_io_type_ok(type)) {
+      lp_lgpu_gate_refused("TES", "io-width");
+      return false;
+   }
+   return true;
+}
+
+/* A deref of an IO variable whose array indices past the vertex
+ * axis are not constant lowers to a dynamic IO offset, which the
+ * translator declines; refuse it at the gate. */
+static bool
+tes_deref_ok(const struct nir_shader *nir, nir_deref_instr *deref)
+{
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || (var->data.mode != nir_var_shader_in &&
+                var->data.mode != nir_var_shader_out))
+      return true;
+   /* Collect the chain leaf-first, then walk root-first. */
+   nir_deref_instr *chain[32];
+   unsigned n = 0;
+   for (nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (n >= 32)
+         return tes_gate_refuse("io-deref-deep");
+      chain[n++] = d;
+   }
+   const bool arrayed = nir_is_arrayed_io(var, nir->info.stage);
+   bool first_array = true;
+   for (unsigned i = n; i-- > 0;) {
+      nir_deref_instr *d = chain[i];
+      if (d->deref_type == nir_deref_type_array) {
+         if (arrayed && first_array) {
+            /* The vertex axis: any index is address arithmetic. */
+         } else if (!nir_src_is_const(d->arr.index)) {
+            return tes_gate_refuse("dynamic-io-offset");
+         }
+         first_array = false;
+      } else if (d->deref_type == nir_deref_type_cast) {
+         return tes_gate_refuse("io-deref-cast");
+      }
+   }
+   return true;
+}
+
+bool
+lp_lgpu_tes_variant_supported(const struct draw_tes_llvm_variant_key *key,
+                              const struct nir_shader *nir,
+                              const struct tgsi_shader_info *info,
+                              unsigned extra_outputs)
+{
+   if (!key || !nir || !info)
+      return tes_gate_refuse("no-nir");
+   if (info->num_written_clipdistance ||
+       info->num_written_culldistance)
+      return tes_gate_refuse("clip-cull-distance");
+   if (info->num_inputs > PIPE_MAX_SHADER_INPUTS ||
+       info->num_outputs + extra_outputs > PIPE_MAX_SHADER_INPUTS)
+      return tes_gate_refuse("io-slot-cap");
+   if (key->clamp_vertex_color) {
+      for (unsigned i = 0; i < info->num_outputs; i++) {
+         if ((info->output_semantic_name[i] == TGSI_SEMANTIC_COLOR ||
+              info->output_semantic_name[i] == TGSI_SEMANTIC_BCOLOR) &&
+             i >= LP_LGPU_TES_MAX_SLOTS)
+            return tes_gate_refuse("clamp-color-slot");
+      }
+   }
+   nir_foreach_shader_in_variable(var, nir) {
+      if (!tes_io_var_ok(nir, var))
+         return false;
+   }
+   nir_foreach_shader_out_variable(var, nir) {
+      if (!tes_io_var_ok(nir, var))
+         return false;
+   }
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
+      (void)var;
+      return tes_gate_refuse("shared-memory");
+   }
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return tes_gate_refuse("no-entrypoint");
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            if (!tes_deref_ok(nir, nir_instr_as_deref(instr)))
+               return false;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+         switch (ii->intrinsic) {
+         /* Shapes the translator declines at TES (subgroup
+          * grouping over domain points is not the ISA subgroup;
+          * derivatives are a fragment concept; shared memory,
+          * ray query, demote and interlock do not exist here;
+          * workgroup/vertex/draw system values are not served
+          * by the TES shim). Refusing them at the gate keeps
+          * them native with a census line instead of a counted
+          * decline in a strict group. */
+         case nir_intrinsic_load_subgroup_invocation:
+         case nir_intrinsic_load_subgroup_size:
+         case nir_intrinsic_load_subgroup_id:
+         case nir_intrinsic_load_num_subgroups:
+         case nir_intrinsic_elect:
+         case nir_intrinsic_ballot:
+         case nir_intrinsic_shuffle:
+         case nir_intrinsic_shuffle_down:
+         case nir_intrinsic_shuffle_up:
+         case nir_intrinsic_shuffle_xor:
+         case nir_intrinsic_read_invocation:
+         case nir_intrinsic_read_first_invocation:
+         case nir_intrinsic_reduce:
+         case nir_intrinsic_inclusive_scan:
+         case nir_intrinsic_exclusive_scan:
+         case nir_intrinsic_vote_all:
+         case nir_intrinsic_vote_any:
+         case nir_intrinsic_vote_ieq:
+         case nir_intrinsic_vote_feq:
+            return tes_gate_refuse("subgroup");
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddy_coarse:
+         case nir_intrinsic_ddy_fine:
+            return tes_gate_refuse("derivative");
+         case nir_intrinsic_load_shared:
+         case nir_intrinsic_store_shared:
+         case nir_intrinsic_shared_atomic:
+         case nir_intrinsic_shared_atomic_swap:
+            return tes_gate_refuse("shared-memory");
+         case nir_intrinsic_rq_initialize:
+         case nir_intrinsic_rq_proceed:
+         case nir_intrinsic_rq_load:
+            return tes_gate_refuse("ray-query");
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+         case nir_intrinsic_begin_invocation_interlock:
+         case nir_intrinsic_end_invocation_interlock:
+            return tes_gate_refuse("demote-interlock");
+         case nir_intrinsic_interp_deref_at_centroid:
+         case nir_intrinsic_interp_deref_at_sample:
+         case nir_intrinsic_interp_deref_at_offset:
+            return tes_gate_refuse("interp");
+         case nir_intrinsic_load_workgroup_id:
+         case nir_intrinsic_load_local_invocation_id:
+         case nir_intrinsic_load_local_invocation_index:
+         case nir_intrinsic_load_global_invocation_id:
+         case nir_intrinsic_load_num_workgroups:
+         case nir_intrinsic_load_workgroup_size:
+         case nir_intrinsic_load_vertex_id:
+         case nir_intrinsic_load_draw_id:
+         case nir_intrinsic_load_first_vertex:
+         case nir_intrinsic_load_front_face:
+         case nir_intrinsic_load_helper_invocation:
+         case nir_intrinsic_load_sample_id:
+         case nir_intrinsic_load_sample_mask_in:
+         case nir_intrinsic_load_sample_pos:
+            return tes_gate_refuse("sysval");
+         case nir_intrinsic_barrier:
+            if (nir_intrinsic_execution_scope(ii) == SCOPE_WORKGROUP ||
+                nir_intrinsic_execution_scope(ii) == SCOPE_SUBGROUP)
+               return tes_gate_refuse("barrier-scope");
+            break;
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_store_output:
+         case nir_intrinsic_load_output: {
+            nir_src *off = nir_get_io_offset_src(ii);
+            if (!off || !nir_src_is_const(*off) ||
+                nir_src_as_uint(*off) % 4 != 0)
+               return tes_gate_refuse("dynamic-io-offset");
+            break;
+         }
+         default:
+            break;
+         }
+      }
+   }
+   return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* TES install facts.                                                 */
+/* ------------------------------------------------------------------ */
+
+void
+lp_lgpu_tes_set_install_facts(void *prog_ptr,
+                              const struct draw_tes_llvm_variant_key *key,
+                              const struct nir_shader *nir,
+                              const struct tgsi_shader_info *info,
+                              unsigned extra_outputs,
+                              unsigned prim_mode)
+{
+   struct lp_lgpu_program *prog = prog_ptr;
+   /* Translator slot -> draw slot maps. The native codegen
+    * indexes the input array and the output data[] by NIR
+    * driver_location against arrays filled in tgsi-info slot
+    * order (draw_tess.c / lp_bld_nir_soa.c), so identity is the
+    * native contract; the maps record exactly the claimed
+    * slots, and unclaimed slots repack/scatter as zero where
+    * native leaves them unwritten. */
+   nir_foreach_shader_in_variable(var, nir) {
+      const struct glsl_type *type = var->type;
+      if (nir_is_arrayed_io(var, nir->info.stage))
+         type = glsl_get_array_element(type);
+      const unsigned slots = nir_variable_count_slots(var, type);
+      for (unsigned k = 0; k < slots; k++) {
+         const unsigned s = var->data.driver_location + k;
+         if (s < LP_LGPU_TES_MAX_SLOTS)
+            prog->tes_in_map[s] = (int)s;
+      }
+   }
+   nir_foreach_shader_out_variable(var, nir) {
+      const struct glsl_type *type = var->type;
+      if (nir_is_arrayed_io(var, nir->info.stage))
+         type = glsl_get_array_element(type);
+      const unsigned slots = nir_variable_count_slots(var, type);
+      for (unsigned k = 0; k < slots; k++) {
+         const unsigned s = var->data.driver_location + k;
+         if (s < LP_LGPU_TES_MAX_SLOTS)
+            prog->tes_out_map[s] = (int)s;
+      }
+   }
+   prog->tes_num_draw_outputs = info->num_outputs + extra_outputs;
+   prog->tes_primid_slot = key->primid_needed
+                              ? (int)key->primid_output : -1;
+   prog->tes_clamp_color = key->clamp_vertex_color;
+   prog->tes_color_mask = 0;
+   for (unsigned i = 0; i < info->num_outputs &&
+                         i < LP_LGPU_TES_MAX_SLOTS; i++) {
+      if (info->output_semantic_name[i] == TGSI_SEMANTIC_COLOR ||
+          info->output_semantic_name[i] == TGSI_SEMANTIC_BCOLOR)
+         prog->tes_color_mask |= 1ull << i;
+   }
+   prog->tes_prim_triangles = prim_mode == MESA_PRIM_TRIANGLES;
+}
+
+/* ------------------------------------------------------------------ */
+/* TES jit func.                                                      */
+/* ------------------------------------------------------------------ */
+
+#define LP_LGPU_TES_STACK_FLOOR 2048
+
+struct lp_lgpu_tes_csr {
+   uint32_t prim_id;
+   uint32_t patch_vertices_in;
+   uint32_t view_index;
+   float tess_coord[LP_LGPU_WARP_WIDTH][3];
+};
+
+static bool
+lp_lgpu_tes_csr_read(void *opaque, unsigned lane, uint32_t csr,
+                     uint64_t *value)
+{
+   struct lp_lgpu_tes_csr *c = opaque;
+   switch (csr) {
+   case LGPU_CSR_LANEID: *value = lane; return true;
+   case LGPU_CSR_PRIMID: *value = c->prim_id; return true;
+   case LGPU_CSR_PATCHVERTICESIN:
+      *value = c->patch_vertices_in; return true;
+   case LGPU_CSR_TESSCOORD_X:
+   case LGPU_CSR_TESSCOORD_Y:
+   case LGPU_CSR_TESSCOORD_Z: {
+      const float f = c->tess_coord[lane][csr - LGPU_CSR_TESSCOORD_X];
+      uint32_t bits;
+      memcpy(&bits, &f, sizeof(bits));
+      *value = bits;
+      return true;
+   }
+   case LGPU_CSR_VIEWINDEX: *value = c->view_index; return true;
+   /* Native generate_tes leaves instance/base-instance at zero
+    * (no such system values at TES); serve the same zero. */
+   case LGPU_CSR_INSTANCEID: *value = 0; return true;
+   case LGPU_CSR_BASEINSTANCE: *value = 0; return true;
+   case LGPU_CSR_WARPWIDTH: *value = LP_LGPU_WARP_WIDTH; return true;
+   case LGPU_CSR_STAGE: *value = LGPU_STAGE_TES; return true;
+   case LGPU_CSR_SLMSIZE: *value = 0; return true;
+   case LGPU_CSR_CLOCK_LO:
+      *value = (uint32_t)os_time_get_nano(); return true;
+   case LGPU_CSR_CLOCK_HI: *value = os_time_get_nano() >> 32; return true;
+   default:
+      if (csr >= 0x8C0 && csr <= 0x8CF) {
+         *value = 0;
+         return true;
+      }
+      return false;
+   }
+}
+
+static unsigned
+lp_lgpu_tes_vertex_stride(const struct lp_lgpu_program *prog)
+{
+   return (unsigned)sizeof(struct vertex_header) +
+          prog->tes_num_draw_outputs * 4 * sizeof(float);
+}
+
+static void
+lp_lgpu_tes_zero_output(const struct lp_lgpu_program *prog,
+                        struct vertex_header *io, unsigned count)
+{
+   const unsigned stride = lp_lgpu_tes_vertex_stride(prog);
+   for (unsigned i = 0; i < count; i++) {
+      struct vertex_header *vh =
+         (struct vertex_header *)((uint8_t *)io + (size_t)i * stride);
+      memset(vh, 0, stride);
+      vh->clipmask = (1u << DRAW_TOTAL_CLIP_PLANES) - 1;
+      vh->edgeflag = 1;
+      vh->vertex_id = 0xFFFF;
+   }
+}
+
+/* Pre-execution refusal fallback, mirroring the VS shim: native
+ * only when defect-8-safe, else zero output; accounted once. */
+static int
+lp_lgpu_tes_fallback(const struct lp_jit_resources *resources,
+                     const struct lp_lgpu_program *prog,
+                     float inputs[32][PIPE_MAX_SHADER_INPUTS][4],
+                     struct vertex_header *io, unsigned prim_id,
+                     unsigned num_tess_coord,
+                     const float *tess_coord_x,
+                     const float *tess_coord_y,
+                     const float *tess_outer,
+                     const float *tess_inner,
+                     unsigned patch_vertices_in, unsigned view_id)
+{
+   lp_lgpu_stage_publish_declined(
+      (struct lp_lgpu_program *)prog, "TES");
+   if (lp_lgpu_stage_native_fallback_safe(prog))
+      return ((draw_tes_jit_func)prog->native_jit)(
+         resources, inputs, io, prim_id, num_tess_coord,
+         (float *)tess_coord_x, (float *)tess_coord_y,
+         (float *)tess_outer, (float *)tess_inner,
+         patch_vertices_in, view_id);
+   lp_lgpu_tes_zero_output(prog, io, num_tess_coord);
+   return 0;
+}
+
+static _Thread_local const struct lp_lgpu_program *lp_lgpu_tes_prog;
+
+void
+lp_lgpu_tes_prepare(const void *prog)
+{
+   lp_lgpu_tes_prog = prog;
+}
+
+int
+lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
+                     float inputs[32][PIPE_MAX_SHADER_INPUTS][4],
+                     struct vertex_header *io,
+                     unsigned prim_id,
+                     unsigned num_tess_coord,
+                     const float *tess_coord_x,
+                     const float *tess_coord_y,
+                     const float *tess_outer,
+                     const float *tess_inner,
+                     unsigned patch_vertices_in,
+                     unsigned view_id)
+{
+   const struct lp_lgpu_program *prog = lp_lgpu_tes_prog;
+   if (!prog || prog->frame_size > LP_LGPU_VS_FRAME_MAX ||
+       prog->nr_input_slots > LP_LGPU_TES_MAX_SLOTS ||
+       prog->nr_output_slots > LP_LGPU_TES_MAX_SLOTS)
+      return lp_lgpu_tes_fallback(resources, prog, inputs, io, prim_id,
+                                  num_tess_coord, tess_coord_x,
+                                  tess_coord_y, tess_outer, tess_inner,
+                                  patch_vertices_in, view_id);
+
+   const size_t stack_per_lane =
+      prog->frame_size > LP_LGPU_TES_STACK_FLOOR
+         ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
+         : (size_t)LP_LGPU_TES_STACK_FLOOR;
+   uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
+                                              LP_LGPU_TES_STACK_FLOOR);
+   if (!stack) {
+      fprintf(stderr, "lp_lgpu: TES stack arena allocation failed\n");
+      return lp_lgpu_tes_fallback(resources, prog, inputs, io, prim_id,
+                                  num_tess_coord, tess_coord_x,
+                                  tess_coord_y, tess_outer, tess_inner,
+                                  patch_vertices_in, view_id);
+   }
+
+   uint32_t params[LGPU_PARAM_TES_WORDS];
+   memset(params, 0, sizeof(params));
+   /* Tess-level tail: the levels the host tessellator consumed
+    * for this patch (outer 4, inner 2, f32). */
+   memcpy(&params[LGPU_PARAM_TES_TESS_LEVEL_W], tess_outer,
+          4 * sizeof(float));
+   memcpy(&params[LGPU_PARAM_TES_TESS_LEVEL_W + 4], tess_inner,
+          2 * sizeof(float));
+
+   struct lp_lgpu_launch_regions *lr = lp_lgpu_launch_begin();
+   static const struct lp_lgpu_stage_param_words tes_words = {
+      .ssbo_base_w = LGPU_PARAM_TES_SSBO_BASE_W,
+      .ssbo_size_w = LGPU_PARAM_TES_SSBO_SIZE_W,
+      .const_base_w = LGPU_PARAM_TES_CONST_BASE_W,
+      .const_size_w = LGPU_PARAM_TES_CONST_SIZE_W,
+      .img_table_base_w = LGPU_PARAM_TES_IMG_TABLE_BASE_W,
+      .first_handle_w = LGPU_PARAM_TES_FIRST_HANDLE_W,
+      .first_count_w = LGPU_PARAM_TES_FIRST_COUNT_W,
+      .ext_handle_w = LGPU_PARAM_TES_EXT_HANDLE_W,
+      .ext_count_w = LGPU_PARAM_TES_EXT_COUNT_W,
+   };
+   struct lp_lgpu_stage_publish pub;
+   if (!lp_lgpu_stage_publish_params(prog, resources, params, &tes_words,
+                                     lr, "TES", &pub)) {
+      free(pub.heap_copy);
+      free(pub.rt_copy);
+      return lp_lgpu_tes_fallback(resources, prog, inputs, io, prim_id,
+                                  num_tess_coord, tess_coord_x,
+                                  tess_coord_y, tess_outer, tess_inner,
+                                  patch_vertices_in, view_id);
+   }
+
+   /* Repack the patch input array into translator slot space:
+    * claimed slots copy through the install map, unclaimed slots
+    * zero (native reads them only through declared vars). The
+    * array is shared by every lane and every batch of this
+    * patch. */
+   /* Flat [32][in_slots][4]: the vertex stride is the declared
+    * slot count, exactly the stride the translator emitted. */
+   static __thread float patch_in[32 * LP_LGPU_TES_MAX_SLOTS][4];
+   const unsigned in_slots = prog->nr_input_slots;
+   memset(patch_in, 0,
+          32 * (size_t)(in_slots ? in_slots : 1) * 4 * sizeof(float));
+   for (unsigned v = 0; v < 32; v++)
+      for (unsigned s = 0; s < in_slots; s++)
+         if (prog->tes_in_map[s] >= 0)
+            memcpy(patch_in[v * in_slots + s],
+                   inputs[v][prog->tes_in_map[s]],
+                   4 * sizeof(float));
+
+   const uint32_t params_gpu =
+      lp_lgpu_launch_add(lr, params, sizeof(params));
+   const uint32_t stack_gpu = lp_lgpu_launch_add(
+      lr, stack, LP_LGPU_WARP_WIDTH * stack_per_lane);
+   const uint32_t patch_gpu = lp_lgpu_launch_add(
+      lr, patch_in,
+      32 * (size_t)(in_slots ? in_slots : 1) * 4 * sizeof(float));
+   if (!params_gpu || !stack_gpu || !patch_gpu) {
+      free(pub.heap_copy);
+      free(pub.rt_copy);
+      return lp_lgpu_tes_fallback(resources, prog, inputs, io, prim_id,
+                                  num_tess_coord, tess_coord_x,
+                                  tess_coord_y, tess_outer, tess_inner,
+                                  patch_vertices_in, view_id);
+   }
+
+   static __thread float outs[LP_LGPU_WARP_WIDTH][LP_LGPU_TES_MAX_SLOTS][4];
+   const unsigned stride = lp_lgpu_tes_vertex_stride(prog);
+
+   for (unsigned base = 0; base < num_tess_coord;
+        base += LP_LGPU_WARP_WIDTH) {
+      const unsigned n = num_tess_coord - base < LP_LGPU_WARP_WIDTH
+                            ? num_tess_coord - base
+                            : LP_LGPU_WARP_WIDTH;
+      memset(outs, 0, sizeof(outs));
+      const uint32_t outs_gpu =
+         lp_lgpu_launch_add(lr, outs, sizeof(outs));
+      if (!outs_gpu) {
+         lp_lgpu_tes_zero_output(
+            prog,
+            (struct vertex_header *)((uint8_t *)io +
+                                     (size_t)base * stride),
+            n);
+         continue;
+      }
+      lp_lgpu_launch_add_all(lr);
+      if (lr->overflow) {
+         lp_lgpu_tes_zero_output(
+            prog,
+            (struct vertex_header *)((uint8_t *)io +
+                                     (size_t)base * stride),
+            n);
+         continue;
+      }
+
+      struct lp_lgpu_tes_csr csr;
+      csr.prim_id = prim_id;
+      csr.patch_vertices_in = patch_vertices_in;
+      csr.view_index = view_id;
+      struct lp_lgpu_warp_state w;
+      memset(&w, 0, sizeof(w));
+      for (unsigned i = 0; i < n; i++) {
+         const float u = tess_coord_x[base + i];
+         const float v = tess_coord_y[base + i];
+         csr.tess_coord[i][0] = u;
+         csr.tess_coord[i][1] = v;
+         /* Native generate_tes: z = 1-u-v for triangle domains
+          * (in that operation order), else 0. */
+         csr.tess_coord[i][2] = prog->tes_prim_triangles
+                                   ? 1.0f - u - v : 0.0f;
+         w.x[i][10] = params_gpu; /* a0 */
+         w.x[i][11] = patch_gpu;  /* a1 */
+         w.x[i][12] = outs_gpu +
+                      (uint32_t)i * LP_LGPU_TES_MAX_SLOTS * 4 * 4; /* a2 */
+         w.x[i][13] = 16;         /* a3: output slot stride */
+         w.x[i][2] = stack_gpu +
+                     (uint32_t)(i + 1) * (uint32_t)stack_per_lane; /* sp */
+      }
+      w.initial_mask = n == LP_LGPU_WARP_WIDTH
+                          ? 0xFFFFFFFFu : ((1u << n) - 1);
+      w.csr_read = lp_lgpu_tes_csr_read;
+      w.csr_opaque = &csr;
+      w.atomic_op = lp_lgpu_host_atomic;
+      w.atomic_opaque = NULL;
+      w.regions = lr->e;
+      w.nr_regions = lr->n;
+      w.region_cache = -1;
+      w.stack_gpu_base = stack_gpu;
+      w.stack_stride = (uint32_t)stack_per_lane;
+      if (prog->uses_textures) {
+         w.tex_op = lp_lgpu_tex_op;
+         w.tex_opaque = pub.tex_ctx;
+         w.tex_img_table = pub.img_table;
+         w.tex_img_table_bytes =
+            pub.tex_ctx->nr_img_entries * LGPU_IMG_DESC_SIZE;
+         w.tex_samp_table = pub.samp_table;
+         w.tex_samp_table_bytes =
+            pub.tex_ctx->nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+      }
+
+      if (lp_lgpu_warp_run(&w, prog->words, prog->n_words) != 0) {
+         if (w.fault_access)
+            fprintf(stderr, "lp_lgpu: TES memory fault at pc=%u: %s at "
+                    "GPU 0x%08x\n", w.fault_pc,
+                    w.fault_access == LP_LGPU_FAULT_LOAD ? "load" :
+                    w.fault_access == LP_LGPU_FAULT_STORE ? "store" : "amo",
+                    w.fault_addr);
+         else
+            fprintf(stderr, "lp_lgpu: TES interpreter fault at pc=%u "
+                    "word=0x%08x\n", w.fault_pc, w.fault_word);
+         lp_lgpu_tes_zero_output(
+            prog,
+            (struct vertex_header *)((uint8_t *)io +
+                                     (size_t)base * stride),
+            n);
+         continue;
+      }
+
+      for (unsigned i = 0; i < n; i++) {
+         struct vertex_header *vh = (struct vertex_header *)
+            ((uint8_t *)io + (size_t)(base + i) * stride);
+         memset(vh, 0, stride);
+         vh->clipmask = 0;      /* native TES writes clipmask 0 */
+         vh->edgeflag = 1;
+         vh->vertex_id = 0xFFFF;
+         for (unsigned s = 0; s < prog->nr_output_slots; s++) {
+            const int draw_slot = prog->tes_out_map[s];
+            if (draw_slot < 0 ||
+                (unsigned)draw_slot >= prog->tes_num_draw_outputs)
+               continue;
+            memcpy(vh->data[draw_slot], outs[i][s],
+                   4 * sizeof(float));
+         }
+         if (prog->tes_clamp_color) {
+            for (unsigned s = 0; s < prog->tes_num_draw_outputs &&
+                                 s < LP_LGPU_TES_MAX_SLOTS; s++) {
+               if (!(prog->tes_color_mask & (1ull << s)))
+                  continue;
+               for (unsigned c = 0; c < 4; c++) {
+                  float f = vh->data[s][c];
+                  /* lp_build_clamp: min(max(f, 0), 1) with the
+                   * native NaN behavior of fminf/fmaxf. */
+                  vh->data[s][c] = fminf(fmaxf(f, 0.0f), 1.0f);
+               }
+            }
+         }
+         if (prog->tes_primid_slot >= 0 &&
+             (unsigned)prog->tes_primid_slot <
+                prog->tes_num_draw_outputs) {
+            uint32_t *d = (uint32_t *)vh->data[prog->tes_primid_slot];
+            d[0] = d[1] = d[2] = d[3] = prim_id;
+         }
+      }
+   }
+   free(pub.heap_copy);
+   free(pub.rt_copy);
+   return 0;
+}

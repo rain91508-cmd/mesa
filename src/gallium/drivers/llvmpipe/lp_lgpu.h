@@ -19,6 +19,9 @@
 
 struct draw_context;
 struct draw_llvm_variant_key;
+struct draw_tes_llvm_variant_key;
+struct nir_shader;
+struct tgsi_shader_info;
 struct draw_vs_jit_context;
 struct draw_vertex_buffer;
 struct lp_fragment_shader_variant_key;
@@ -102,6 +105,122 @@ bool lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                          unsigned start_instance,
                          const unsigned *fetch_elts,
                          unsigned draw_id, unsigned view_id);
+
+/* ------------------------------------------------------------------ */
+/* Stage execution common + TES side (lp_lgpu_stages.c, stage        */
+/* execution landing 1, diag-stages.md sections 1-2). The common     */
+/* pieces are the draw-stage shim machinery TES shares with VS:     */
+/* param publication from lp_jit_resources, the per-lane stack       */
+/* arena, publish-decline accounting, native-fallback safety, and    */
+/* the gate-refusal census. A gate refusal is not a decline: the     */
+/* variant keeps its native JIT and the refusal is censused on its   */
+/* own line (LGPU-GATE stage=<s> reason=<r>, emitted when LGPU_ACCT  */
+/* is set) so the CTS harness's decline accounting never counts it,  */
+/* while the refused population stays exactly measurable.            */
+/* ------------------------------------------------------------------ */
+
+struct lp_lgpu_program;
+struct lp_lgpu_launch_regions;
+struct lp_lgpu_tex_ctx;
+
+/* Param-block word bases for one stage's 484-word layout (isa
+ * PARAM_<stage>_*; FS keeps its own map and its own publisher). */
+struct lp_lgpu_stage_param_words {
+   unsigned ssbo_base_w;
+   unsigned ssbo_size_w;
+   unsigned const_base_w;
+   unsigned const_size_w;
+   unsigned img_table_base_w;
+   unsigned first_handle_w;
+   unsigned first_count_w;
+   unsigned ext_handle_w;
+   unsigned ext_count_w;
+};
+
+/* Launch-owned publication state: copies the caller frees after
+ * the warp(s) run, and the tex tables/context the warp state
+ * points at while running. */
+struct lp_lgpu_stage_publish {
+   void *heap_copy;
+   void *rt_copy;
+   uint8_t *img_table;
+   uint8_t *samp_table;
+   struct lp_lgpu_tex_ctx *tex_ctx;
+};
+
+/* Publish SSBO/const bases+sizes and (when the program uses
+ * textures) the resident descriptor tables + handles into
+ * params[] at the stage's words, registering every backing
+ * region in lr. Returns false on a publish refusal (refused
+ * descriptor set, unpublishable ptr-struct, tex-table refusal,
+ * region exhaustion): the caller accounts a publish decline and
+ * falls back; no descriptor is ever fabricated and no host
+ * pointer is published. params must be zeroed by the caller at
+ * the stage's word count (TES appends its tess-level tail). */
+bool lp_lgpu_stage_publish_params(const struct lp_lgpu_program *prog,
+                                  const struct lp_jit_resources *resources,
+                                  uint32_t *params,
+                                  const struct lp_lgpu_stage_param_words *words,
+                                  struct lp_lgpu_launch_regions *lr,
+                                  const char *stage_name,
+                                  struct lp_lgpu_stage_publish *pub);
+
+/* One-warp per-lane stack arena, retained at its high-water
+ * mark; replaced arenas are retired, never freed (their GPU
+ * region stays registered for the process life). */
+uint8_t *lp_lgpu_stage_stack_arena(size_t stack_per_lane,
+                                   size_t floor_per_lane);
+
+/* Account a publish decline once per program (LGPU-ACCT line). */
+void lp_lgpu_stage_publish_declined(struct lp_lgpu_program *prog,
+                                    const char *stage_name);
+
+/* Native fallback is safe only when the program does not
+ * dereference app-supplied GPU-form device addresses and does
+ * not use ray queries (defect-8 gate); otherwise the shim must
+ * produce zero output instead of running the native JIT. */
+bool lp_lgpu_stage_native_fallback_safe(const struct lp_lgpu_program *prog);
+
+/* Retain the variant's native JIT function in the program
+ * (draw-stage install sites). */
+void lp_lgpu_program_set_native_jit(void *prog, void *native_jit);
+
+/* Census one gate refusal (LGPU-GATE line, LGPU_ACCT-gated). */
+void lp_lgpu_gate_refused(const char *stage_name, const char *reason);
+
+/* TES side: install gate + facts + jit func. The gate mirrors
+ * the translator subset exactly (slot cap, IO forms, subgroup /
+ * derivative / shared / ray-query / demote shapes, dynamic IO
+ * offsets); every refusal is censused and the variant keeps its
+ * native JIT. extra_outputs is draw's extra_shader_outputs.num
+ * for the TES stage. prim_mode is the MESA_PRIM_* tessellation
+ * domain the variant was generated for. */
+bool lp_lgpu_tes_variant_supported(const struct draw_tes_llvm_variant_key *key,
+                                   const struct nir_shader *nir,
+                                   const struct tgsi_shader_info *info,
+                                   unsigned extra_outputs);
+void lp_lgpu_tes_set_install_facts(void *prog,
+                                   const struct draw_tes_llvm_variant_key *key,
+                                   const struct nir_shader *nir,
+                                   const struct tgsi_shader_info *info,
+                                   unsigned extra_outputs,
+                                   unsigned prim_mode);
+/* Call-site hook (draw_tess.c): the TES jit_func signature
+ * carries no program, so the variant's translated program is
+ * stashed here (thread-local) immediately before jit_func runs,
+ * the VS prepare pattern. */
+void lp_lgpu_tes_prepare(const void *prog);
+int lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
+                         float inputs[32][80][4],
+                         struct vertex_header *io,
+                         unsigned prim_id,
+                         unsigned num_tess_coord,
+                         const float *tess_coord_x,
+                         const float *tess_coord_y,
+                         const float *tess_outer,
+                         const float *tess_inner,
+                         unsigned patch_vertices_in,
+                         unsigned view_id);
 
 /* Compute side (lp_lgpu_cs.c, S4). Called from cs_exec_fn instead
  * of the variant's JIT function when the variant carries a
