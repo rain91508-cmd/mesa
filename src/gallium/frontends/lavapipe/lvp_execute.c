@@ -5215,6 +5215,11 @@ handle_dispatch_graph(struct vk_cmd_queue_entry *cmd, struct rendering_state *st
 }
 #endif
 
+/* The AS va is host form for a traditional buffer+offset AS
+ * and app-visible GPU form for one created through
+ * VK_KHR_device_address_commands while the LGPU sim is
+ * enabled; resolve_bda maps either to the host pointer these
+ * handlers dereference (identity for the host form). */
 static void
 handle_copy_acceleration_structure(struct vk_cmd_queue_entry *cmd, struct rendering_state *state)
 {
@@ -5223,8 +5228,8 @@ handle_copy_acceleration_structure(struct vk_cmd_queue_entry *cmd, struct render
    VK_FROM_HANDLE(vk_acceleration_structure, src_accel_struct, copy->info->src);
    VK_FROM_HANDLE(vk_acceleration_structure, dst_accel_struct, copy->info->dst);
 
-   struct lvp_bvh_header *src = (void *)(uintptr_t)vk_acceleration_structure_get_va(src_accel_struct);
-   struct lvp_bvh_header *dst = (void *)(uintptr_t)vk_acceleration_structure_get_va(dst_accel_struct);
+   struct lvp_bvh_header *src = lvp_lgpu_resolve_bda(vk_acceleration_structure_get_va(src_accel_struct));
+   struct lvp_bvh_header *dst = lvp_lgpu_resolve_bda(vk_acceleration_structure_get_va(dst_accel_struct));
    memcpy(dst, src, src->compacted_size);
 }
 
@@ -5235,8 +5240,16 @@ handle_copy_memory_to_acceleration_structure(struct vk_cmd_queue_entry *cmd, str
 
    VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, copy->info->dst);
 
-   struct lvp_bvh_header *dst = (void *)(uintptr_t)vk_acceleration_structure_get_va(accel_struct);
-   const struct lvp_accel_struct_serialization_header *src = copy->info->src.hostAddress;
+   struct lvp_bvh_header *dst = lvp_lgpu_resolve_bda(vk_acceleration_structure_get_va(accel_struct));
+   /* CmdCopyMemoryToAccelerationStructureKHR's src is a device
+    * address (the host-address form belongs to the host command
+    * lavapipe does not implement): resolve the app-visible form
+    * -- registry GPU address while the LGPU sim is enabled,
+    * host VA natively -- to the host pointer dereferenced
+    * here.  Reading the union as hostAddress segfaulted on
+    * the GPU form (serialization operations crash). */
+   const struct lvp_accel_struct_serialization_header *src =
+      lvp_lgpu_resolve_bda(copy->info->src.deviceAddress);
 
    memcpy(dst, &src->instances[src->instance_count], src->compacted_size);
 
@@ -5255,8 +5268,11 @@ handle_copy_acceleration_structure_to_memory(struct vk_cmd_queue_entry *cmd, str
 
    VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, copy->info->src);
 
-   struct lvp_bvh_header *src = (void *)(uintptr_t)vk_acceleration_structure_get_va(accel_struct);
-   struct lvp_accel_struct_serialization_header *dst = copy->info->dst.hostAddress;
+   struct lvp_bvh_header *src = lvp_lgpu_resolve_bda(vk_acceleration_structure_get_va(accel_struct));
+   /* dst is a device address, as in the copy-from-memory
+    * handler above; resolve its app-visible form. */
+   struct lvp_accel_struct_serialization_header *dst =
+      lvp_lgpu_resolve_bda(copy->info->dst.deviceAddress);
 
    lvp_device_get_cache_uuid(dst->driver_uuid);
    lvp_device_get_cache_uuid(dst->accel_struct_compat);
@@ -5287,7 +5303,7 @@ handle_write_acceleration_structures_properties(struct vk_cmd_queue_entry *cmd, 
    for (uint32_t i = 0; i < write->acceleration_structure_count; i++) {
       VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, write->acceleration_structures[i]);
 
-      struct lvp_bvh_header *header = (void *)(uintptr_t)vk_acceleration_structure_get_va(accel_struct);
+      struct lvp_bvh_header *header = lvp_lgpu_resolve_bda(vk_acceleration_structure_get_va(accel_struct));
 
       switch ((uint32_t)pool->base_type) {
       case LVP_QUERY_ACCELERATION_STRUCTURE_COMPACTED_SIZE:

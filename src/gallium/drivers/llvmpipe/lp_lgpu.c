@@ -274,6 +274,26 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
       *out_size = 0;
    if (!host)
       return 0;
+   if ((uintptr_t)host >= LP_LGPU_GPU_SPACE_BASE &&
+       (uintptr_t)host < LP_LGPU_GPU_SPACE_END) {
+      /* A value inside the GPU address space is a GPU address,
+       * never a host range to register: a caller handing one
+       * here has confused the two forms (the
+       * device_address-commands AS va reaching
+       * GetAccelerationStructureDeviceAddress), and registering
+       * it would create a region whose host backing is the GPU
+       * address itself, faulting every later translation into
+       * it on the GPU address as a host pointer.  Refuse the
+       * assign (callers account it as a publish refusal or fall
+       * back to the value they already hold, which is the
+       * correct app-visible form); lp_lgpu_gpu_addr_for below
+       * is the identity for a registered GPU address. */
+      if (lgpu_debug_enabled())
+         fprintf(stderr, "lp_lgpu: registry assign refused for "
+                         "GPU-form value %p size %zu\n",
+                 (const void *)host, size);
+      return 0;
+   }
    simple_mtx_lock(&lgpu_reg_lock);
    {
       struct lgpu_reg_entry *e = lgpu_reg_find_range(host, size);
@@ -370,6 +390,14 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
 uint32_t
 lp_lgpu_gpu_addr_for(const void *host_, size_t size)
 {
+   /* Identity for an already-GPU-form value naming a
+    * registered range: the app-visible address of those bytes
+    * is the value itself.  An unregistered value inside the
+    * GPU space falls through to the assign refusal above. */
+   if ((uintptr_t)host_ >= LP_LGPU_GPU_SPACE_BASE &&
+       (uintptr_t)host_ < LP_LGPU_GPU_SPACE_END &&
+       lp_lgpu_host_addr_for((uint32_t)(uintptr_t)host_))
+      return (uint32_t)(uintptr_t)host_;
    return lgpu_reg_assign((const uint8_t *)host_, size, NULL, NULL);
 }
 

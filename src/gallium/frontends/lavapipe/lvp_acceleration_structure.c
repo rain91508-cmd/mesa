@@ -565,6 +565,26 @@ lvp_GetAccelerationStructureDeviceAddressKHR(
    VK_FROM_HANDLE(vk_acceleration_structure, accel_struct,
                   pInfo->accelerationStructure);
    VkDeviceAddress va = vk_acceleration_structure_get_va(accel_struct);
+   if (lp_lgpu_sim_enabled() && va <= UINT32_MAX) {
+      /* An AS created through VK_KHR_device_address_commands
+       * (CreateAccelerationStructure2KHR) carries the
+       * app-supplied address range verbatim, and the address
+       * the app supplied is the buffer device address this
+       * driver handed out -- already the registry GPU form
+       * while the sim is enabled.  It is the value to return,
+       * unchanged: treating it as a host pointer and assigning
+       * it through the registry registers the GPU address
+       * itself as a host range, and every later dereference of
+       * the handed-out address (the TLAS build kernel reading
+       * the instance reference) translates into that poisoned
+       * region and faults on the GPU address as a host pointer
+       * (ray_query/ray_tracing_pipeline device_address crash,
+       * 210+72 cases).  Only a wider value is a host VA (the
+       * traditional buffer+offset form) needing translation
+       * below -- the same <=32-bit form rule resolve_bda
+       * applies. */
+      return va;
+   }
    if (lp_lgpu_sim_enabled()) {
       /* Capability tranche (ray_query device_address crash): an
        * AS bound at a nonzero offset in its buffer can extend
