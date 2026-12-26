@@ -673,6 +673,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                                      LGPU_PARAM_VS_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_VS_FIRST_HANDLE_W,
                                      LGPU_PARAM_VS_FIRST_COUNT_W,
+                                     LGPU_PARAM_VS_EXT_HANDLE_W,
+                                     LGPU_PARAM_VS_EXT_COUNT_W,
                                      params, tex_ctx,
                                      img_table, samp_table, lr)) {
          fprintf(stderr, "lp_lgpu: VS tex table build failed\n");

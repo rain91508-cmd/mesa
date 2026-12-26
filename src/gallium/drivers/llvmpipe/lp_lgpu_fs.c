@@ -3065,6 +3065,8 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
                                      LGPU_PARAM_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_FIRST_HANDLE_W,
                                      LGPU_PARAM_FS_FIRST_COUNT_W,
+                                     LGPU_PARAM_FS_EXT_HANDLE_W,
+                                     LGPU_PARAM_FS_EXT_COUNT_W,
                                      params, tex_ctx,
                                      img_table, samp_table, lr)) {
          FS_REFUSE();

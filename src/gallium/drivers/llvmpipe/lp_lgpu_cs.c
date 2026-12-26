@@ -305,6 +305,8 @@ lp_lgpu_cs_func(const void *prog_,
                                      LGPU_PARAM_CS_IMG_TABLE_BASE_W,
                                      LGPU_PARAM_CS_FIRST_HANDLE_W,
                                      LGPU_PARAM_CS_FIRST_COUNT_W,
+                                     LGPU_PARAM_CS_EXT_HANDLE_W,
+                                     LGPU_PARAM_CS_EXT_COUNT_W,
                                      params, tex_ctx,
                                      img_table, samp_table, lr)) {
          fprintf(stderr, "lp_lgpu: CS tex table build failed\n");

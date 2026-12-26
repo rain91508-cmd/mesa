@@ -175,6 +175,8 @@
 #define LGPU_PARAM_SAMP_TABLE_BASE_W 2u
 #define LGPU_PARAM_SAMP_TABLE_BYTES_W 3u
 #define LGPU_PARAM_FIRST_HANDLE_W 4u
+#define LGPU_PARAM_BASE_TEX_SLOTS 32u
+#define LGPU_PARAM_MAX_TEX_SLOTS 192u
 
 /* SFU group (custom-0; funct7 = op, funct3 = 0, rs2 = 0). */
 #define LGPU_SFU_RCP_FUNCT7 0x20u
@@ -194,10 +196,12 @@
 /* CS param-block buffer area qwords (isa/lgpu_isa.py). */
 #define LGPU_PARAM_CS_SSBO_BASE_W 0u
 #define LGPU_PARAM_CS_CONST_BASE_W 32u
-#define LGPU_PARAM_CS_WORDS 164u
+#define LGPU_PARAM_CS_WORDS 484u
 #define LGPU_PARAM_CS_CONST_SIZE_W 84u
 #define LGPU_PARAM_CS_SSBO_SIZE_W 100u
 #define LGPU_PARAM_CS_FIRST_COUNT_W 132u
+#define LGPU_PARAM_CS_EXT_HANDLE_W 164u
+#define LGPU_PARAM_CS_EXT_COUNT_W 324u
 
 /* CS param-block handle area qwords (section 9 amendment,
  * 2026-12-07: the FS-identical area appended after the CS
@@ -213,10 +217,12 @@
  * isa/lgpu_isa.py). */
 #define LGPU_PARAM_VS_SSBO_BASE_W 0u
 #define LGPU_PARAM_VS_CONST_BASE_W 32u
-#define LGPU_PARAM_VS_WORDS 164u
+#define LGPU_PARAM_VS_WORDS 484u
 #define LGPU_PARAM_VS_CONST_SIZE_W 84u
 #define LGPU_PARAM_VS_SSBO_SIZE_W 100u
 #define LGPU_PARAM_VS_FIRST_COUNT_W 132u
+#define LGPU_PARAM_VS_EXT_HANDLE_W 164u
+#define LGPU_PARAM_VS_EXT_COUNT_W 324u
 
 /* VS param-block handle area qwords (section 9 amendment,
  * 2026-12-20: the CS-identical area appended after the VS
@@ -284,7 +290,9 @@
 #define LGPU_PARAM_FS_CONST_SIZE_W 74u
 #define LGPU_PARAM_FS_SSBO_SIZE_W 90u
 #define LGPU_PARAM_FS_FIRST_COUNT_W 106u
-#define LGPU_PARAM_FS_WORDS 138u
+#define LGPU_PARAM_FS_WORDS 458u
+#define LGPU_PARAM_FS_EXT_HANDLE_W 138u
+#define LGPU_PARAM_FS_EXT_COUNT_W 298u
 
 /* Mask + shfl groups (custom-0; pinned M5, E-M5-3). */
 #define LGPU_MASK_FUNCT7 0x02u

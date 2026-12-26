@@ -29,7 +29,13 @@ struct nir_shader;
  * resolves it per draw (constants[cbuf_idx] base + offset) into an
  * lp_image_descriptor / lp_sampler_descriptor and builds the LGPU
  * resident tables from the state found there. */
-#define LP_LGPU_MAX_TEX_SLOTS 32
+/* Section 9 amendment (2026-12-25, entrants L4): slots 0..31
+ * keep their base handle/count words; slots 32..191 publish in
+ * the extended areas appended past each stage block's previous
+ * end (isa PARAM_*_EXT_HANDLE_W / PARAM_*_EXT_COUNT_W), so
+ * existing offsets are preserved. Sized from the measured
+ * decline population; see the landing record. */
+#define LP_LGPU_MAX_TEX_SLOTS 192
 
 struct lp_lgpu_tex_slot {
    uint8_t cbuf_idx;

@@ -2154,7 +2154,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_lgpu_index_units *index_units,
                          const struct lp_lgpu_fb_outputs *fb_outputs,
                          unsigned table_base_w, unsigned first_handle_w,
-                         unsigned count_base_w,
+                         unsigned count_base_w, unsigned ext_handle_w,
+                         unsigned ext_count_w,
                          uint32_t *params, struct lp_lgpu_tex_ctx *ctx,
                          uint8_t *img_table, uint8_t *samp_table,
                          struct lp_lgpu_launch_regions *lr)
@@ -2185,6 +2186,17 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
    const struct lp_sampler_matrix *samp_matrix = NULL;
    for (unsigned s = 0; s < prog->nr_tex_slots; s++) {
       const struct lp_lgpu_tex_slot *slot = &prog->tex_slots[s];
+      /* Base/extended param words (L4): slots 0..31 keep the
+       * base areas; extended slots publish past the previous
+       * block end. */
+      const unsigned hw = s < LGPU_PARAM_BASE_TEX_SLOTS
+                             ? first_handle_w + s
+                             : ext_handle_w +
+                                  (s - LGPU_PARAM_BASE_TEX_SLOTS);
+      const unsigned cw = s < LGPU_PARAM_BASE_TEX_SLOTS
+                             ? count_base_w + s
+                             : ext_count_w +
+                                  (s - LGPU_PARAM_BASE_TEX_SLOTS);
       if (slot->is_fb_output) {
          /* Framebuffer-output slot (the load_output family,
           * ruling A, 2026-12-17): publish ONE fetch entry for the
@@ -2266,7 +2278,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             fo->nr_samples > 1 ? fo->sample_stride : 0;
          ctx->img_entry_is_fetch[e] = true;
          ctx->nr_img_entries++;
-         params[first_handle_w + s] =
+         params[hw] =
             (uint32_t)e * LGPU_IMG_DESC_SIZE;
          continue;
       }
@@ -2418,7 +2430,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                ctx->img_entry_dyn[ctx->nr_img_entries] = *jt;
                ctx->nr_img_entries++;
             }
-            params[first_handle_w + s] =
+            params[hw] =
                (uint32_t)img_entry_of * LGPU_IMG_DESC_SIZE;
          } else {
             const unsigned unit = slot->samp_index;
@@ -2465,7 +2477,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             ctx->samp_entry_static[e] = *ss;
             ctx->samp_entry_jit[e] = *jit;
             ctx->nr_samp_entries++;
-            params[first_handle_w + s] =
+            params[hw] =
                (uint32_t)e * LGPU_SAMP_DESC_SIZE;
          }
          continue;
@@ -2627,7 +2639,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                        s, dyn_resolved);
             return false;
          }
-         params[count_base_w + s] = dyn_resolved;
+         params[cw] = dyn_resolved;
       }
       if (slot->is_image) {
          if (!cbuf_base) {
@@ -2661,7 +2673,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             if (!lp_lgpu_publish_null_img_entry(ctx, slot, s,
                                                 img_table, lr))
                return false;
-            params[first_handle_w + s] =
+            params[hw] =
                (uint32_t)e * LGPU_IMG_DESC_SIZE;
             continue;
          }
@@ -2914,7 +2926,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             }
             ctx->nr_img_entries++;
             }
-            params[first_handle_w + s] =
+            params[hw] =
                (uint32_t)run_first * LGPU_IMG_DESC_SIZE;
             continue;
          }
@@ -3064,7 +3076,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                      edesc->texture.residency;
                ctx->nr_img_entries++;
             }
-            params[first_handle_w + s] =
+            params[hw] =
                (uint32_t)run_first * LGPU_IMG_DESC_SIZE;
             continue;
          }
@@ -3083,7 +3095,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             if (!lp_lgpu_publish_null_img_entry(ctx, slot, s,
                                                 img_table, lr))
                return false;
-            params[first_handle_w + s] =
+            params[hw] =
                (uint32_t)e * LGPU_IMG_DESC_SIZE;
             continue;
          }
@@ -3194,7 +3206,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                   desc->texture.residency;
             ctx->nr_img_entries++;
          }
-         params[first_handle_w + s] =
+         params[hw] =
             (uint32_t)img_entry_of * LGPU_IMG_DESC_SIZE;
       } else if (slot->is_dynamic) {
          /* Dynamic slot (gates item 4): publish the declared
@@ -3280,7 +3292,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                ctx->samp_entry_jit[e] = esdesc->jit;
             ctx->nr_samp_entries++;
          }
-         params[first_handle_w + s] =
+         params[hw] =
             (uint32_t)run_first * LGPU_SAMP_DESC_SIZE;
       } else {
          if (!cbuf_base) {
@@ -3333,7 +3345,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
          ctx->samp_entry_static[e] = *ss;
          ctx->samp_entry_jit[e] = sdesc->jit;
          ctx->nr_samp_entries++;
-         params[first_handle_w + s] =
+         params[hw] =
             (uint32_t)e * LGPU_SAMP_DESC_SIZE;
       }
    }

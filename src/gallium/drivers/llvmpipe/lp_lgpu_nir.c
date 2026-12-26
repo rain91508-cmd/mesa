@@ -2332,6 +2332,28 @@ handle_base_w(struct lgpu_xlate *x)
    return LGPU_PARAM_FIRST_HANDLE_W;
 }
 
+/* Extended-area handle base (section 9 amendment, 2026-12-25,
+ * entrants L4): slots 32..LP_LGPU_MAX_TEX_SLOTS-1 publish past
+ * the stage block's previous end; slots 0..31 keep the base
+ * area above, so a <=32-slot program translates identically. */
+static unsigned
+ext_handle_base_w(struct lgpu_xlate *x)
+{
+   if (x->stage == MESA_SHADER_COMPUTE)
+      return LGPU_PARAM_CS_EXT_HANDLE_W;
+   if (x->stage == MESA_SHADER_VERTEX)
+      return LGPU_PARAM_VS_EXT_HANDLE_W;
+   return LGPU_PARAM_FS_EXT_HANDLE_W;
+}
+
+static unsigned
+handle_word_w(struct lgpu_xlate *x, unsigned slot)
+{
+   return slot < LGPU_PARAM_BASE_TEX_SLOTS
+             ? handle_base_w(x) + slot
+             : ext_handle_base_w(x) + (slot - LGPU_PARAM_BASE_TEX_SLOTS);
+}
+
 /* The param-block word of tex slot 0's dynamic-count word, by
  * stage (section 9 amendment, 2026-12-24: 32 count words appended
  * after each stage's param block -- FS 106..137, CS/VS 132..163).
@@ -2348,6 +2370,24 @@ count_base_w(struct lgpu_xlate *x)
    return LGPU_PARAM_FS_FIRST_COUNT_W;
 }
 
+static unsigned
+ext_count_base_w(struct lgpu_xlate *x)
+{
+   if (x->stage == MESA_SHADER_COMPUTE)
+      return LGPU_PARAM_CS_EXT_COUNT_W;
+   if (x->stage == MESA_SHADER_VERTEX)
+      return LGPU_PARAM_VS_EXT_COUNT_W;
+   return LGPU_PARAM_FS_EXT_COUNT_W;
+}
+
+static unsigned
+count_word_w(struct lgpu_xlate *x, unsigned slot)
+{
+   return slot < LGPU_PARAM_BASE_TEX_SLOTS
+             ? count_base_w(x) + slot
+             : ext_count_base_w(x) + (slot - LGPU_PARAM_BASE_TEX_SLOTS);
+}
+
 /* The runtime handle value for a tex slot.  A static slot's param
  * word IS the handle.  A dynamic slot's param word carries the
  * published run's entry base, and the handle is computed at the
@@ -2359,7 +2399,7 @@ count_base_w(struct lgpu_xlate *x)
 static LLVMValueRef
 tex_handle_value(struct lgpu_xlate *x, int slot, nir_def *handle_def)
 {
-   LLVMValueRef base = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef base = param_handle(x, handle_word_w(x, slot));
    const struct lp_lgpu_tex_slot *ts = &x->tex_slots[slot];
    if (!ts->is_dynamic)
       return base;
@@ -2421,7 +2461,7 @@ tex_handle_value(struct lgpu_xlate *x, int slot, nir_def *handle_def)
     * (descriptor_heap admission).  The builder writes the
     * count word for every dynamic slot, so the declared-count
     * form reads the same value it used to bake in. */
-   LLVMValueRef bound = param_handle(x, count_base_w(x) + slot);
+   LLVMValueRef bound = param_handle(x, count_word_w(x, slot));
    LLVMValueRef in_range = LLVMBuildICmp(
       x->bld, LLVMIntULT, idx, bound, "");
    LLVMValueRef h = LLVMBuildAdd(
@@ -6169,7 +6209,7 @@ xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    LLVMValueRef sample_bits = emit_csrr(x, LGPU_CSR_SAMPLEID);
-   LLVMValueRef sel = param_handle(x, handle_base_w(x) + slot);
+   LLVMValueRef sel = param_handle(x, handle_word_w(x, slot));
    LLVMValueRef packed = emit_fbfetch(x, sel, sample_bits);
    const bool is_float =
       nir_alu_type_get_base_type(

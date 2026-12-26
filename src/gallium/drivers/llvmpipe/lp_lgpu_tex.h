@@ -244,7 +244,10 @@ struct lp_lgpu_fb_outputs {
  * LP_LGPU_TEX_SAMP_TABLE_BYTES bytes each, zeroed by the callee),
  * fill ctx, and publish into the param block at params[]: the
  * table base/size words at table_base_w..+3 and each slot's
- * handle at first_handle_w + slot. The tables and every entry's
+ * handle at first_handle_w + slot (slots 0..31) or
+ * ext_handle_w + slot - 32 (extended area, section 9 amendment
+ * 2026-12-25); dynamic counts likewise at count_base_w /
+ * ext_count_w. The tables and every entry's
  * texel backing are registered in the launch's region table (lr);
  * the published table bases and the descriptors' base_va fields
  * are GPU addresses. Returns false on the defensive
@@ -266,7 +269,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_lgpu_index_units *index_units,
                          const struct lp_lgpu_fb_outputs *fb_outputs,
                          unsigned table_base_w, unsigned first_handle_w,
-                         unsigned count_base_w,
+                         unsigned count_base_w, unsigned ext_handle_w,
+                         unsigned ext_count_w,
                          uint32_t *params, struct lp_lgpu_tex_ctx *ctx,
                          uint8_t *img_table, uint8_t *samp_table,
                          struct lp_lgpu_launch_regions *lr);
