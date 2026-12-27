@@ -4788,15 +4788,16 @@ xlate_load_input(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
          return;
       }
       const unsigned slot = base + io_offset / 4;
-      if (slot >= 2) {
-         /* The shim's per-lane attribute record is 2 vec4 slots
-          * (lp_lgpu_vs.c attrs[warp][2*4]); a VS declaring an
-          * input past it -- newly reachable at scale through
-          * zero-element admission, where declared inputs are
-          * unbacked -- would clip-all in the jit func. Decline
-          * accounted instead, so the variant keeps the native
-          * JIT. Widen the record only if a population prices it. */
-         xlate_fail(x, "load_input VS input slot >= 2 out of subset");
+      if (slot >= 32) {
+         /* The shim's per-lane attribute record is 32 vec4 slots
+          * (lp_lgpu_vs.c LP_LGPU_VS_MAX_INPUT_SLOTS, widened from
+          * 2 for GS/TES-feeding VSs 2026-12-26; PIPE_MAX_ATTRIBS
+          * bounds element layouts at 32, so this declines only a
+          * declared input past every element the key can carry).
+          * Decline accounted instead of translating into a record
+          * the shim would clip-all, so the variant keeps the
+          * native JIT; the GS/TES gate refuses it first by census. */
+         xlate_fail(x, "load_input VS input slot >= 32 out of subset");
          return;
       }
       for (unsigned i = 0; i < ncomp; i++) {
@@ -5425,9 +5426,11 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
    }
 
    if (x_stage_record_graphics(x)) {
-      /* Record-graphics output stores: VS (8-slot shim table) and
-       * TES (64-slot record, stage execution landing 1) share the
-       * a2/a3 slot-record carriage; only the cap differs.
+      /* Record-graphics output stores: VS (64-slot shim table,
+       * widened from 8 for GS/TES-feeding VSs 2026-12-26; the
+       * narrow non-GS/TES gate still admits at most 8) and TES
+       * (64-slot record, stage execution landing 1) share the
+       * a2/a3 slot-record carriage.
        * VS array-element stores (B-VSGLOBAL, revisiting the
        * B-OUTARRAY named decision): that decision kept a nonzero
        * VS io offset declining because no population exercised
@@ -5438,14 +5441,13 @@ xlate_store_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
        * reintroduce xlate declines the census round retired.
        * Admit exactly the FS carriage: slot = base + io_slot in
        * the output record, nr_output_slots extended.  The bound
-       * is the VS shim's slot table (LP_LGPU_VS_MAX_SLOTS, 8):
+       * is the VS shim's slot table (LP_LGPU_VS_MAX_SLOTS, 64):
        * a store beyond it declines honestly (native fallback)
        * rather than translating into a record the shim would
        * clip-all.  Dynamic/non-slot-aligned offsets already
        * declined above, as at FS. */
       const unsigned slot = base + io_slot;
-      const unsigned slot_cap =
-         x->stage == MESA_SHADER_VERTEX ? 8 : LGPU_MAX_SLOTS;
+      const unsigned slot_cap = LGPU_MAX_SLOTS;
       if (slot >= slot_cap) {
          xlate_fail(x, "store_output record slot beyond shim table");
          return;
@@ -6766,11 +6768,14 @@ xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       xlate_record_load_output(x, instr, NULL);
       return;
    }
-   if (x->stage == MESA_SHADER_TESS_EVAL) {
-      /* TES own-output readback: the a2 record the shim
+   if (x->stage == MESA_SHADER_TESS_EVAL ||
+       x->stage == MESA_SHADER_VERTEX) {
+      /* TES/VS own-output readback: the a2 record the shim
        * zero-initializes and store_output writes; load_output
        * reads it back in program order (the native JIT serves
-       * the same value from its output registers). */
+       * the same value from its output registers). VS joined
+       * this carriage with the GS/TES-feeding widening
+       * (2026-12-26); it previously declined by name. */
       const unsigned base = nir_intrinsic_base(instr);
       const unsigned comp0 = nir_intrinsic_component(instr);
       nir_src *offset = nir_get_io_offset_src(instr);
@@ -6780,7 +6785,7 @@ xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
           !const_eval_u64(offset->ssa, 0, &io_off_val) ||
           io_off_val % 4 != 0 ||
           base + io_off_val / 4 >= LGPU_MAX_SLOTS) {
-         xlate_fail(x, "TES load_output slot/bit_size out of subset");
+         xlate_fail(x, "record load_output slot/bit_size out of subset");
          return;
       }
       const unsigned slot = base + (unsigned)(io_off_val / 4);
@@ -6828,7 +6833,7 @@ xlate_load_output(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
       return;
    }
    if (x->stage != MESA_SHADER_FRAGMENT) {
-      xlate_fail(x, "load_output outside FS/TES/TCS/GS subset");
+      xlate_fail(x, "load_output outside FS/VS/TES/TCS/GS subset");
       return;
    }
    const nir_io_semantics sem = nir_intrinsic_io_semantics(instr);

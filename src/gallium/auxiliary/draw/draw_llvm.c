@@ -31,7 +31,9 @@
  * Declared locally: libgallium cannot include llvmpipe headers. */
 extern bool lp_lgpu_sim_enabled(void);
 extern void lp_lgpu_vs_set_native_jit(void *prog, void *native_jit);
-extern bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
+extern bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key,
+                                         const struct nir_shader *nir,
+                                         const struct tgsi_shader_info *info);
 extern void *lp_lgpu_translate_nir(void *nir, unsigned stage);
 extern bool lp_lgpu_tes_variant_supported(const struct draw_tes_llvm_variant_key *key,
                                           const void *nir,
@@ -639,16 +641,23 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
    variant->jit_func = (draw_jit_vert_func)
          gallivm_jit_function(variant->gallivm, variant->function, variant->function_name);
 
-   if (lp_lgpu_sim_enabled() && lp_lgpu_vs_variant_supported(&variant->key) &&
+   if (lp_lgpu_sim_enabled() &&
+       lp_lgpu_vs_variant_supported(
+          &variant->key,
+          llvm->draw->vs.vertex_shader->state.type == PIPE_SHADER_IR_NIR
+             ? llvm->draw->vs.vertex_shader->state.ir.nir : NULL,
+          &llvm->draw->vs.vertex_shader->info) &&
        !llvm->draw->vs.vertex_shader->info.num_written_clipdistance &&
        !llvm->draw->vs.vertex_shader->info.num_written_culldistance) {
       /* S2: install the sim shim only when the real shader's NIR
        * translated; otherwise keep the native JIT for this variant.
-       * A VS writing gl_ClipDistance/gl_CullDistance is refused
-       * here, for both element branches: the variant key does not
-       * carry those counts, the shim has no clip/cull carriage
-       * (prepare() poisons such a layout into clip-all), and full
-       * carriage is deferred -- native JIT is the correct path. */
+       * A VS writing gl_ClipDistance/gl_CullDistance is refused:
+       * the shim has no clip/cull carriage (prepare() poisons such
+       * a layout into clip-all) and full carriage is deferred --
+       * native JIT is the correct path. In the GS/TES-feeding arm
+       * the gate censuses that refusal (LGPU-GATE stage=VS) along
+       * with every other shape the widened carriage cannot
+       * express; the check below is the backstop for both arms. */
       void *prog = NULL;
       if (llvm->draw->vs.vertex_shader->state.type == PIPE_SHADER_IR_NIR)
          prog = lp_lgpu_translate_nir(
@@ -2722,8 +2731,9 @@ draw_gs_llvm_create_variant(struct draw_llvm *llvm,
        * translated; otherwise keep the native JIT. The native
        * function is retained in the program for publish-refusal
        * fallback, gated on defect-8 safety in the shim. The VS
-       * feeding this GS may still run native (its gate refuses
-       * has_gs_or_tes); that widening is a separate item. */
+       * feeding this GS executes on the sim for gate-admitted
+       * shapes (VS widening 2026-12-26); refused VS shapes stay
+       * native with an LGPU-GATE stage=VS census line. */
       void *prog = lp_lgpu_translate_nir(
          llvm->draw->gs.geometry_shader->state.ir.nir,
          3 /* MESA_SHADER_GEOMETRY */);
@@ -3442,9 +3452,10 @@ draw_tcs_llvm_create_variant(struct draw_llvm *llvm,
        * translated; otherwise keep the native JIT. The native
        * function is retained in the program for publish-refusal
        * fallback, gated on defect-8 safety in the shim. The VS
-       * feeding this TCS may still run native (its gate refuses
-       * has_gs_or_tes); that widening is a separate item, and
-       * the tessellator stays host fixed-function. */
+       * feeding this TCS executes on the sim for gate-admitted
+       * shapes (VS widening 2026-12-26); refused VS shapes stay
+       * native with an LGPU-GATE stage=VS census line, and the
+       * tessellator stays host fixed-function. */
       void *prog = lp_lgpu_translate_nir(
          llvm->draw->tcs.tess_ctrl_shader->state.ir.nir,
          1 /* MESA_SHADER_TESS_CTRL */);
@@ -4032,8 +4043,9 @@ draw_tes_llvm_create_variant(struct draw_llvm *llvm,
        * translated; otherwise keep the native JIT. The native
        * function is retained in the program for publish-refusal
        * fallback, gated on defect-8 safety in the shim. The VS
-       * feeding this TES may still run native (its gate refuses
-       * has_gs_or_tes); that widening is a separate item. */
+       * feeding this TES executes on the sim for gate-admitted
+       * shapes (VS widening 2026-12-26); refused VS shapes stay
+       * native with an LGPU-GATE stage=VS census line. */
       void *prog = lp_lgpu_translate_nir(
          llvm->draw->tes.tess_eval_shader->state.ir.nir,
          2 /* MESA_SHADER_TESS_EVAL */);

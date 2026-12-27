@@ -27,19 +27,55 @@
  * native unordered comparisons, edgeflag=1, vertex_id=0xffff, and
  * the return value reports whether any vertex needs clipping.
  *
- * Supported subset (lp_lgpu_vs_variant_supported): either exactly
+ * Supported subset (lp_lgpu_vs_variant_supported), two arms:
+ *
+ * GS/TES-feeding arm (key->has_gs_or_tes, VS widening
+ * 2026-12-26): the blanket has_gs_or_tes refusal is retired.
+ * Native draw_llvm_generate with GS/TES present bypasses the
+ * viewport transform (the scatter already mirrors that),
+ * disables the clip test (clipmask 0 -- the scatter now mirrors
+ * that too; a frustum mask here would clip vertices before
+ * TCS/GS ever see them), disables vertex-color clamping (the
+ * variant key already carries clamp_vertex_color=0), and
+ * forces the header edgeflag to 1, so user clip planes and an
+ * edgeflag output are not VS-stage facts in this arm and do
+ * not refuse. What the gate does refuse, censused LGPU-GATE
+ * stage=VS reason=<r> with the native JIT kept, is exactly
+ * what the carriage cannot express: more than
+ * LP_LGPU_VS_MAX_INPUT_SLOTS input slots or
+ * LP_LGPU_VS_MAX_SLOTS output slots, a non-float32 vertex
+ * element format, 16-bit/bool IO leaves, a 64-bit input leaf
+ * (the attribute record is f32 per channel; 64-bit outputs
+ * ride paired channels as before), clip/cull-distance writes,
+ * a dynamic IO deref index or IO deref cast (the translator
+ * declines dynamic/non-slot-aligned IO offsets), derivatives
+ * and other-stage intrinsics, and an output pairing the
+ * prepare() bridge cannot express. Instanced elements fetch
+ * at start_instance + instance_id / divisor, mirroring native.
+ * The widened records are scoped to this arm: the same VS
+ * shape feeding the rasterizer directly keeps the narrow arm
+ * below, whose downstream (interp carriage) this landing does
+ * not widen.
+ *
+ * Narrow arm (no GS/TES), unchanged admission: either exactly
  * two non-instanced float32 vertex elements (R32G32_FLOAT /
  * R32G32B32_FLOAT in any pairing, the S1/S2+M2 subset), or --
  * B-VSGLOBAL widening -- exactly one non-instanced float32
  * element (R32/R32G32/R32G32B32/R32G32B32A32_FLOAT) with no
- * vertex-color clamping and at most LP_LGPU_VS_MAX_SLOTS
- * outputs, or -- zero-element widening -- no vertex elements at
- * all under the same clamping/output bounds (the fullscreen-
- * triangle and gl_VertexIndex-sourced VS shapes; gl_Position
- * itself is optional in every branch -- see the no-position
- * prepare/scatter below); no GS/TES, no edgeflags, no
- * user clip planes in any branch. Translation success is an
- * additional gate. Every other variant keeps the native JIT.
+ * vertex-color clamping and at most
+ * LP_LGPU_VS_NARROW_MAX_SLOTS outputs, or -- zero-element
+ * widening -- no vertex elements at all under the same
+ * clamping/output bounds (the fullscreen-triangle and
+ * gl_VertexIndex-sourced VS shapes; gl_Position itself is
+ * optional in every branch -- see the no-position
+ * prepare/scatter below); no edgeflags, no user clip planes
+ * in any narrow branch. The two-element branch now carries
+ * the same output cap as the other narrow branches: past it
+ * prepare() poisoned the layout into a counted publish
+ * decline with native fallback, so refusing at the gate
+ * changes accounting only, never execution. Translation
+ * success is an additional gate in both arms. Every other
+ * variant keeps the native JIT.
  */
 
 #include <math.h>
@@ -67,7 +103,16 @@
 #include "lp_lgpu_tex.h"
 #include "lgpu_enc.h"
 
-#define LP_LGPU_VS_MAX_SLOTS 8
+/* Output record slots (translator slot space) the shim table
+ * carries; the GS/TES-feeding arm admits up to this many, the
+ * narrow arm keeps its historical 8. The translator's VS
+ * store_output cap mirrors LP_LGPU_VS_MAX_SLOTS. */
+#define LP_LGPU_VS_MAX_SLOTS 64
+#define LP_LGPU_VS_NARROW_MAX_SLOTS 8
+/* Attribute record slots; the translator's VS load_input cap
+ * mirrors this. PIPE_MAX_ATTRIBS bounds vertex elements, so
+ * 32 covers every element layout the draw key can carry. */
+#define LP_LGPU_VS_MAX_INPUT_SLOTS 32
 /* Per-lane stack, provisioned from the program's measured entry
  * frame (lp_lgpu_program.frame_size) as the CS shim provisions
  * its arena: the per-lane stride of a launch is
@@ -84,8 +129,9 @@
 struct lp_lgpu_vs_layout {
    bool valid;
    bool poison;             /**< prepare found an out-of-subset fact */
-   struct pipe_vertex_element elems[2];
-   unsigned nr_elems;       /**< valid entries in elems[] (<= 2) */
+   struct pipe_vertex_element elems[LP_LGPU_VS_MAX_INPUT_SLOTS];
+   unsigned nr_elems;       /**< valid entries in elems[] */
+   bool has_gs_or_tes;      /**< clip test off, viewport bypassed */
    int pos_slot;            /**< draw data[] slot of position */
    int pos_xlate_slot;      /**< translator slot of position */
    /** translator output slot -> draw data[] slot (-1 = unmapped) */
@@ -137,10 +183,203 @@ lp_lgpu_vs_csr_read(void *opaque, unsigned lane, uint32_t csr, uint64_t *value)
    }
 }
 
-bool
-lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
+static bool
+vs_gate_refuse(const char *reason)
 {
-   if (key->has_gs_or_tes || key->need_edgeflags || key->clip_user)
+   lp_lgpu_gate_refused("VS", reason);
+   return false;
+}
+
+/* IO leaf width check for the GS/TES-feeding arm, mirroring the
+ * translator: 32-bit leaves in both directions, 64-bit leaves on
+ * outputs only (paired record channels); 16-bit/bool leaves and
+ * 64-bit input leaves decline in the translator, so the gate
+ * refuses them first, by name. */
+static const char *
+vs_io_type_refusal(const struct glsl_type *type, bool is_input)
+{
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         const char *r =
+            vs_io_type_refusal(glsl_get_struct_field(type, i), is_input);
+         if (r)
+            return r;
+      }
+      return NULL;
+   }
+   if (glsl_type_is_array(type))
+      return vs_io_type_refusal(glsl_get_array_element(type), is_input);
+   switch (glsl_get_base_type(type)) {
+   case GLSL_TYPE_FLOAT:
+   case GLSL_TYPE_INT:
+   case GLSL_TYPE_UINT:
+      return NULL;
+   case GLSL_TYPE_DOUBLE:
+   case GLSL_TYPE_INT64:
+   case GLSL_TYPE_UINT64:
+      return is_input ? "input-64bit" : NULL;
+   default:
+      return "io-width";
+   }
+}
+
+/* A deref of an IO variable with a non-constant array index
+ * lowers to a dynamic IO offset, which the VS translator
+ * declines (the attribute/output record slot is an immediate);
+ * refuse it at the gate. There is no vertex axis at VS. */
+static bool
+vs_deref_ok(nir_deref_instr *deref)
+{
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || (var->data.mode != nir_var_shader_in &&
+                var->data.mode != nir_var_shader_out))
+      return true;
+   for (nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (d->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(d->arr.index))
+         return vs_gate_refuse("dynamic-io-offset");
+      if (d->deref_type == nir_deref_type_cast)
+         return vs_gate_refuse("io-deref-cast");
+   }
+   return true;
+}
+
+/* GS/TES-feeding arm: admit every shape the widened carriage
+ * expresses, refuse the rest by census reason. The gate mirrors
+ * the translator subset and the prepare() pairing so an admitted
+ * variant neither declines in translation for an IO shape nor
+ * poisons in prepare into a counted publish decline. */
+static bool
+lp_lgpu_vs_gs_tes_supported(const struct draw_llvm_variant_key *key,
+                            const struct nir_shader *nir,
+                            const struct tgsi_shader_info *info)
+{
+   if (!nir || !info)
+      return vs_gate_refuse("no-nir");
+   if (info->num_written_clipdistance ||
+       info->num_written_culldistance)
+      return vs_gate_refuse("clip-cull-distance");
+   /* The key carries clamp_vertex_color=0 whenever GS/TES is
+    * present (draw_llvm_make_variant_key); refuse defensively --
+    * the shim has no clamp carriage. */
+   if (key->clamp_vertex_color)
+      return vs_gate_refuse("clamp-color");
+   if (key->num_outputs > LP_LGPU_VS_MAX_SLOTS ||
+       key->nr_vertex_elements > LP_LGPU_VS_MAX_INPUT_SLOTS)
+      return vs_gate_refuse("io-slot-cap");
+   for (unsigned i = 0; i < key->nr_vertex_elements; i++) {
+      const enum pipe_format f = key->vertex_element[i].src_format;
+      if (f != PIPE_FORMAT_R32_FLOAT &&
+          f != PIPE_FORMAT_R32G32_FLOAT &&
+          f != PIPE_FORMAT_R32G32B32_FLOAT &&
+          f != PIPE_FORMAT_R32G32B32A32_FLOAT)
+         return vs_gate_refuse("element-format");
+   }
+   nir_foreach_shader_in_variable(var, nir) {
+      const unsigned slots = nir_variable_count_slots(var, var->type);
+      if (var->data.driver_location + slots >
+          LP_LGPU_VS_MAX_INPUT_SLOTS)
+         return vs_gate_refuse("io-slot-cap");
+      const char *r = vs_io_type_refusal(var->type, true);
+      if (r)
+         return vs_gate_refuse(r);
+   }
+   /* Output pairing, mirroring prepare(): position pairs with
+    * the info position slot, distinct generic driver_locations
+    * pair with generic info indices in order (component-packed
+    * siblings share a slot and count once). A mismatch poisons
+    * prepare, so refuse it here instead. */
+   int pos_slot = -1;
+   unsigned n_generic_info = 0;
+   for (unsigned i = 0; i < info->num_outputs; i++) {
+      if (info->output_semantic_name[i] == TGSI_SEMANTIC_POSITION &&
+          pos_slot < 0)
+         pos_slot = (int)i;
+      else
+         n_generic_info++;
+   }
+   bool claimed[LP_LGPU_VS_MAX_SLOTS] = { false };
+   bool have_pos_var = false;
+   unsigned n_generic_nir = 0;
+   nir_foreach_shader_out_variable(var, nir) {
+      const unsigned dl = var->data.driver_location;
+      const unsigned slots = nir_variable_count_slots(var, var->type);
+      if (slots == 0 || dl + slots > LP_LGPU_VS_MAX_SLOTS)
+         return vs_gate_refuse("io-slot-cap");
+      const char *r = vs_io_type_refusal(var->type, false);
+      if (r)
+         return vs_gate_refuse(r);
+      if (var->data.location == VARYING_SLOT_POS) {
+         if (slots != 1)
+            return vs_gate_refuse("io-pairing");
+         have_pos_var = true;
+         claimed[dl] = true;
+      } else {
+         for (unsigned k = 0; k < slots; k++) {
+            if (claimed[dl + k])
+               continue;
+            claimed[dl + k] = true;
+            n_generic_nir++;
+         }
+      }
+   }
+   if ((pos_slot < 0) != !have_pos_var ||
+       n_generic_nir != n_generic_info)
+      return vs_gate_refuse("io-pairing");
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
+      (void)var;
+      return vs_gate_refuse("shared-memory");
+   }
+   nir_function_impl *impl = nir_shader_get_entrypoint(
+      (nir_shader *)nir);
+   if (!impl)
+      return vs_gate_refuse("no-entrypoint");
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_deref) {
+            if (!vs_deref_ok(nir_instr_as_deref(instr)))
+               return false;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+         switch (ii->intrinsic) {
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddy_coarse:
+         case nir_intrinsic_ddy_fine:
+            return vs_gate_refuse("derivative");
+         /* Other-stage IO forms have no VS carriage; the
+          * translator declines them by name, so refuse here. */
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_store_per_vertex_output:
+         case nir_intrinsic_load_per_vertex_output:
+         case nir_intrinsic_store_per_primitive_output:
+         case nir_intrinsic_load_per_primitive_output:
+         case nir_intrinsic_emit_vertex:
+         case nir_intrinsic_end_primitive:
+         case nir_intrinsic_set_vertex_and_primitive_count:
+         case nir_intrinsic_launch_mesh_workgroups:
+            return vs_gate_refuse("stage-intrinsic");
+         default:
+            break;
+         }
+      }
+   }
+   return true;
+}
+
+bool
+lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key,
+                             const struct nir_shader *nir,
+                             const struct tgsi_shader_info *info)
+{
+   if (key->has_gs_or_tes)
+      return lp_lgpu_vs_gs_tes_supported(key, nir, info);
+   if (key->need_edgeflags || key->clip_user)
       return false;
    /* Zero-element widening (general, ex-M3 capture-only): a
     * zero-element VS sources everything from system values
@@ -168,7 +407,7 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
     * which is why declines in this population must stay 0. */
    if (key->nr_vertex_elements == 0)
       return !key->clamp_vertex_color &&
-             key->num_outputs <= LP_LGPU_VS_MAX_SLOTS;
+             key->num_outputs <= LP_LGPU_VS_NARROW_MAX_SLOTS;
    /* B-VSGLOBAL widening: a single non-instanced float32
     * element (the atomic *_reference vertex pipelines: one
     * R32G32_FLOAT GENERIC0 element feeding a vec4 shader input,
@@ -196,7 +435,7 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
               e0->src_format == PIPE_FORMAT_R32G32B32_FLOAT ||
               e0->src_format == PIPE_FORMAT_R32G32B32A32_FLOAT) &&
              !key->clamp_vertex_color &&
-             key->num_outputs <= LP_LGPU_VS_MAX_SLOTS;
+             key->num_outputs <= LP_LGPU_VS_NARROW_MAX_SLOTS;
    }
    if (key->nr_vertex_elements != 2)
       return false;
@@ -213,7 +452,8 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key)
                        e0->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
    const bool e1_f32 = e1->src_format == PIPE_FORMAT_R32G32_FLOAT ||
                        e1->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
-   return e0_f32 && e1_f32;
+   return e0_f32 && e1_f32 &&
+          key->num_outputs <= LP_LGPU_VS_NARROW_MAX_SLOTS;
 }
 
 void
@@ -228,9 +468,12 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
    /* vertex_element[] is a trailing flexible array sized by
     * nr_vertex_elements; copy only the entries the key carries
     * (the one-element B-VSGLOBAL branch has no second entry --
-    * reading it would consume sampler-state bytes). */
-   layout->nr_elems = key->nr_vertex_elements < 2
-                         ? key->nr_vertex_elements : 2;
+    * reading it would consume sampler-state bytes), bounded by
+    * the attribute record the gate admitted. */
+   layout->nr_elems =
+      key->nr_vertex_elements < LP_LGPU_VS_MAX_INPUT_SLOTS
+         ? key->nr_vertex_elements : LP_LGPU_VS_MAX_INPUT_SLOTS;
+   layout->has_gs_or_tes = key->has_gs_or_tes;
    for (unsigned i = 0; i < layout->nr_elems; i++)
       layout->elems[i] = key->vertex_element[i];
    layout->pos_slot = (int)draw->vs.position_output;
@@ -241,8 +484,8 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
    layout->clip_z = key->clip_z;
    layout->clip_halfz = key->clip_halfz;
    /* Mirror native draw_llvm_generate exactly: the viewport
-    * transform is bypassed for GS/TES (gated off above, kept so
-    * the invariant is exact), key->bypass_viewport, and a VS
+    * transform is bypassed for GS/TES (the position crosses to
+    * TCS/GS in clip space), key->bypass_viewport, and a VS
     * writing gl_ViewportIndex -- in the last case the post-VS /
     * clip stages apply viewports[viewport_index], so applying
     * the transform here too would double-transform. */
@@ -467,7 +710,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
    const struct lp_lgpu_program *prog = layout->prog;
    const unsigned nr_in_slots = prog->nr_input_slots;
    const unsigned nr_out_slots = prog->nr_output_slots;
-   if (nr_in_slots > 2 || nr_out_slots > LP_LGPU_VS_MAX_SLOTS)
+   if (nr_in_slots > LP_LGPU_VS_MAX_INPUT_SLOTS ||
+       nr_out_slots > LP_LGPU_VS_MAX_SLOTS)
       return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
                                  stride, vertex_buffers, instance_id,
                                  vertex_id_offset, start_instance, fetch_elts,
@@ -567,7 +811,7 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
    for (unsigned base = 0; base < count; base += LP_LGPU_WARP_WIDTH) {
       const unsigned n = count - base < LP_LGPU_WARP_WIDTH
                             ? count - base : LP_LGPU_WARP_WIDTH;
-      float attrs[LP_LGPU_WARP_WIDTH][2 * 4];
+      float attrs[LP_LGPU_WARP_WIDTH][LP_LGPU_VS_MAX_INPUT_SLOTS * 4];
       float outs[LP_LGPU_WARP_WIDTH][LP_LGPU_VS_MAX_SLOTS * 4];
       struct lp_lgpu_vs_csr csr;
       struct lp_lgpu_warp_state w;
@@ -656,13 +900,23 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             if (vb_size >= blocksize - 1 &&
                 vb_size - (blocksize - 1) >= buf_off)
                adj = vb_size - (blocksize - 1) - buf_off;
-            if (map && (uint32_t)(vi * elem->src_stride) < adj)
+            /* Instanced elements fetch the instance index, not
+             * the vertex index, mirroring native draw_llvm:
+             * start_instance + instance_id / divisor. The
+             * robust bound applies to that index identically. */
+            const unsigned fetch_idx =
+               elem->instance_divisor
+                  ? start_instance + instance_id / elem->instance_divisor
+                  : vi;
+            if (map &&
+                (uint64_t)fetch_idx * elem->src_stride < adj)
                memcpy(rec, map + buf_off +
-                      (size_t)vi * elem->src_stride,
+                      (size_t)fetch_idx * elem->src_stride,
                       ncomp * sizeof(float));
          }
          w.x[i][10] = params_gpu; /* a0 */
-         w.x[i][11] = attrs_gpu + (uint32_t)i * 2 * 4 * 4; /* a1 */
+         w.x[i][11] = attrs_gpu +
+                      (uint32_t)i * LP_LGPU_VS_MAX_INPUT_SLOTS * 4 * 4; /* a1 */
          w.x[i][12] = outs_gpu +
                       (uint32_t)i * LP_LGPU_VS_MAX_SLOTS * 4 * 4; /* a2 */
          w.x[i][13] = 16; /* a3: output slot stride (one vec4, ISA S9) */
@@ -717,7 +971,14 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          unsigned mask = 0;
          if (layout->pos_xlate_slot >= 0) {
             const float *pos = &outs[i][layout->pos_xlate_slot * 4];
-            mask = lp_lgpu_clipmask(layout, pos);
+            /* Native disables the clip test when GS/TES follows
+             * (enable_cliptest in draw_llvm_generate): the
+             * header clipmask is 0 and the return value reports
+             * no clipping, whatever the clip-space position --
+             * clipping here would drop vertices before TCS/GS.
+             * clip_pos still carries the position verbatim. */
+            mask = layout->has_gs_or_tes
+                      ? 0 : lp_lgpu_clipmask(layout, pos);
             memcpy(vh->clip_pos, pos, 4 * sizeof(float));
             float *dpos = vh->data[layout->pos_slot];
             if (layout->bypass_viewport) {

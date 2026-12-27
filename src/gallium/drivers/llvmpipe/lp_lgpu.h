@@ -81,7 +81,9 @@ void lp_lgpu_frag_func_edge(const struct lp_jit_context *context,
  * llvmpipe-side translation units; the draw-module call sites in
  * auxiliary/draw declare them locally because libgallium cannot
  * include llvmpipe driver headers. */
-bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key);
+bool lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key,
+                                  const struct nir_shader *nir,
+                                  const struct tgsi_shader_info *info);
 
 /* Install-site hook (draw_llvm.c): retain the variant's native
  * JIT vertex function in the translated program before the
