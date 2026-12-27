@@ -419,4 +419,12 @@
 #define LGPU_SETRECON_BREAK_FAR_FUNCT7 0x0Bu
 #define LGPU_SETRECON_CONTINUE_FAR_FUNCT7 0x0Cu
 
+/* setrecon.xfar trio (D-ISA-14 amendment, pinned 2026-12-27):
+ * third reach tier, .far layout with the 18-bit field a signed
+ * WORD offset (byte offset >> 2), range -524288..524284 step 4.
+ * Encoders choose near, then .far, then .xfar. */
+#define LGPU_SETRECON_XFAR_FUNCT7 0x0Du
+#define LGPU_SETRECON_BREAK_XFAR_FUNCT7 0x0Eu
+#define LGPU_SETRECON_CONTINUE_XFAR_FUNCT7 0x0Fu
+
 #endif /* LGPU_ENC_H */

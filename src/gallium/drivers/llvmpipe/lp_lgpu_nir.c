@@ -12764,6 +12764,7 @@ codegen(struct lgpu_xlate *x)
       }
       bool ok = nr_recon_addrs == nr_labels;
       int64_t fail_off = 0;
+      unsigned fail_f7 = 0;
       for (unsigned wi = 0; ok && wi < prog->n_words; wi++) {
          const uint32_t w = prog->words[wi];
          const uint32_t f7 = (w >> 25) & 0x7F;
@@ -12781,16 +12782,18 @@ codegen(struct lgpu_xlate *x)
          const int64_t off = addr - (int64_t)wi * 4;
          if (addr < 0 || (off & 3) != 0 ||
              !((off >= -4096 && off <= 4094) ||
-               (off >= -131072 && off <= 131068))) {
+               (off >= -131072 && off <= 131068) ||
+               (off >= -524288 && off <= 524284))) {
             ok = false;
             fail_off = off;
+            fail_f7 = f7;
             break;
          }
          if (off >= -4096 && off <= 4094) {
             prog->words[wi] = (f7 << 25) |
                               ((uint32_t)(off & 0x1FFF) << 12) |
                               LGPU_OP_CUSTOM0;
-         } else {
+         } else if (off >= -131072 && off <= 131068) {
             /* setrecon.far (pinned, spec D-ISA-14):
              * funct7 = LGPU_SETRECON_FAR_FUNCT7, signed byte offset
              * split imm[12:0] -> bits [24:12], imm[17:13] -> bits
@@ -12812,6 +12815,22 @@ codegen(struct lgpu_xlate *x)
                               ((imm & 0x1FFF) << 12) |
                               (((imm >> 13) & 0x1F) << 7) |
                               LGPU_OP_CUSTOM0;
+         } else {
+            /* setrecon.xfar (D-ISA-14 amendment, 2026-12-27):
+             * .far layout, 18-bit field a signed word offset
+             * (byte offset >> 2), range +-512 KiB.  Only when
+             * .far cannot reach; near/.far encodings unchanged. */
+            const uint32_t imm = (uint32_t)((off >> 2) & 0x3FFFF);
+            const uint32_t xfar_f7 =
+               f7 == LGPU_SETRECON_BREAK_FUNCT7
+                  ? LGPU_SETRECON_BREAK_XFAR_FUNCT7
+               : f7 == LGPU_SETRECON_CONTINUE_FUNCT7
+                  ? LGPU_SETRECON_CONTINUE_XFAR_FUNCT7
+                  : LGPU_SETRECON_XFAR_FUNCT7;
+            prog->words[wi] = (xfar_f7 << 25) |
+                              ((imm & 0x1FFF) << 12) |
+                              (((imm >> 13) & 0x1F) << 7) |
+                              LGPU_OP_CUSTOM0;
          }
       }
       if (!ok || found != nr_placeholders) {
@@ -12819,10 +12838,10 @@ codegen(struct lgpu_xlate *x)
             fprintf(stderr, "lp_lgpu: setrecon fixup failed "
                     "(sites %u, labels %u, setrecons %u, "
                     "placeholders %u, text_words %u, "
-                    "fail_off %lld)\n",
+                    "fail_off %lld, fail_f7 0x%02x)\n",
                     x->nr_recon_sites, nr_recon_addrs, found,
                     nr_placeholders, prog->n_words,
-                    (long long)fail_off);
+                    (long long)fail_off, fail_f7);
          free(prog->words);
          free(prog);
          prog = NULL;

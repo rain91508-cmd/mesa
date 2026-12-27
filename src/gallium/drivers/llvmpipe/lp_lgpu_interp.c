@@ -66,6 +66,9 @@
 #define SETRECON_CONTINUE_FUNCT7 LGPU_SETRECON_CONTINUE_FUNCT7
 #define SETRECON_BREAK_FAR_FUNCT7 LGPU_SETRECON_BREAK_FAR_FUNCT7
 #define SETRECON_CONTINUE_FAR_FUNCT7 LGPU_SETRECON_CONTINUE_FAR_FUNCT7
+#define SETRECON_XFAR_FUNCT7 LGPU_SETRECON_XFAR_FUNCT7
+#define SETRECON_BREAK_XFAR_FUNCT7 LGPU_SETRECON_BREAK_XFAR_FUNCT7
+#define SETRECON_CONTINUE_XFAR_FUNCT7 LGPU_SETRECON_CONTINUE_XFAR_FUNCT7
 /* Hang guard, not a contract: the S5 fractal FS runs up to ~200k
  * warp steps per stamp in the worst (long-march) case, times the
  * serialization of divergent sides, so the S1-era 1M bound faults
@@ -2025,18 +2028,28 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       case OP_CUSTOM0: {
          if (f7 == LGPU_SETRECON_FAR_FUNCT7 ||
              f7 == SETRECON_BREAK_FAR_FUNCT7 ||
-             f7 == SETRECON_CONTINUE_FAR_FUNCT7) {
+             f7 == SETRECON_CONTINUE_FAR_FUNCT7 ||
+             f7 == SETRECON_XFAR_FUNCT7 ||
+             f7 == SETRECON_BREAK_XFAR_FUNCT7 ||
+             f7 == SETRECON_CONTINUE_XFAR_FUNCT7) {
             /* setrecon.far (pinned, spec D-ISA-14; see lgpu_enc.h):
              * 18-bit signed byte offset, imm[12:0] in bits [24:12],
              * imm[17:13] in bits [11:7].  The .break/.continue
-             * companions (pinned 2026-12-25) share the layout. */
+             * companions (pinned 2026-12-25) share the layout.  The
+             * .xfar trio (D-ISA-14 amendment, 2026-12-27) shares it
+             * too, with the field a signed word offset (byte
+             * offset >> 2, range +-512 KiB). */
+            const bool xfar = f7 >= SETRECON_XFAR_FUNCT7;
             const int64_t off = sext((((insn >> 12) & 0x1FFF)) |
-                                     (((insn >> 7) & 0x1F) << 13), 18);
-            if (f7 == LGPU_SETRECON_FAR_FUNCT7) {
+                                     (((insn >> 7) & 0x1F) << 13), 18)
+                                << (xfar ? 2 : 0);
+            if (f7 == LGPU_SETRECON_FAR_FUNCT7 ||
+                f7 == SETRECON_XFAR_FUNCT7) {
                pending_recon = (uint32_t)(pc + off);
                pending_break = RECON_NONE;
                pending_continue = RECON_NONE;
-            } else if (f7 == SETRECON_BREAK_FAR_FUNCT7)
+            } else if (f7 == SETRECON_BREAK_FAR_FUNCT7 ||
+                       f7 == SETRECON_BREAK_XFAR_FUNCT7)
                pending_break = (uint32_t)(pc + off);
             else
                pending_continue = (uint32_t)(pc + off);
