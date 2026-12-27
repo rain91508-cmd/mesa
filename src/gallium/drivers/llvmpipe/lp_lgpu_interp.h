@@ -70,8 +70,9 @@ struct lp_lgpu_warp_state;
  * (sparse tex/image forms; pinned 2026-12-07), LGPU_DQUERY_FUNCT5
  * for the descriptor-query group (Landing 2).
  *
- * Landing 2 bank operand model (docs/LGPU_SPR_RV32_Design.md
- * section 2.1, docs/LGPU_SPR_Slot_Table.md): for tex/stex/iatom,
+ * Landing 2 bank operand model
+ * (docs/spec/top/LGPU_SPR_RV32_Design.md section 2.1,
+ * docs/spec/top/LGPU_SPR_Slot_Table.md): for tex/stex/iatom,
  * dst_bank is the rd field (destination SPR bank), src_bank is
  * the rs2 field (source SPR bank), aux is the raw funct7 aux
  * (second-bank flags for the tex/stex forms with a free aux,

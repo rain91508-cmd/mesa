@@ -1545,7 +1545,8 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
     * image load is a texel fetch at an explicit lod against the
     * level-0 entry. Landing 2: operands are read from the SOURCE
     * SPR bank and results written to the DESTINATION SPR bank,
-    * at the slot-table positions (docs/LGPU_SPR_Slot_Table.md):
+    * at the slot-table positions
+    * (docs/spec/top/LGPU_SPR_Slot_Table.md):
     * spatial coords first, then the array layer, then the
     * lod/bias or level/sample-index scalar, then the shadow
     * comparator, then the min-lod (sampled forms, per the aux

@@ -10,7 +10,8 @@
  * from the header contracts, the surviving callers, the defect
  * records and the disassembly of the pre-loss build, and the
  * reconstruction was re-verified against the full close-out
- * gates. See the Landing 1 record under tests/cts/runs/.
+ * gates. See the Landing 1 record under docs/records/ in the
+ * lgpu repo.
  */
 
 #include "lp_lgpu.h"

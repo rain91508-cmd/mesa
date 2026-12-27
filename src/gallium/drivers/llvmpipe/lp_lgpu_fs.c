@@ -1044,7 +1044,7 @@ lp_lgpu_srgb_manual_class(const struct util_format_description *desc)
 /* convert_from_blend_type (lp_state_fs.c); util_format_pack_rgba     */
 /* applies the exact per-channel rule instead. A dense value census   */
 /* over every cbuf format in the CTS population (record               */
-/* tests/cts/runs/pack-substrate-2026-12-18.md in the lgpu repo)      */
+/* docs/records/pack-substrate-2026-12-18.md in the lgpu repo)        */
 /* shows the two disagree for exactly the classes transcribed here:   */
 /*                                                                    */
 /* - arithmetic UNORM formats (channel widths differ from the blend   */

@@ -970,8 +970,9 @@ emit_endpgm(struct lgpu_xlate *x)
 }
 
 /* Tex (S3), Landing 2 bank operand model, Landing 3 staging
- * (docs/LGPU_SPR_RV32_Design.md section 2, docs/LGPU_SPR_Slot_
- * Table.md): operands are staged into SPR banks through the
+ * (docs/spec/top/LGPU_SPR_RV32_Design.md section 2,
+ * docs/spec/top/LGPU_SPR_Slot_Table.md): operands are staged
+ * into SPR banks through the
  * mapped window and results read back the same way. The bank
  * assignment is the translator's convention: source bank 3
  * (and bank 4 when the slot layout crosses slot 7, flagged in
@@ -12576,7 +12577,8 @@ codegen(struct lgpu_xlate *x)
          fprintf(stderr, "lp_lgpu: no RISC-V target: %s\n", err);
       return NULL;
    }
-   /* M5: the ISA base (isa/LGPU_Shader_ISA_Spec.md) is
+   /* M5: the ISA base (docs/spec/isa/LGPU_Shader_ISA_Spec.md)
+    * is
     * rv64imafd_..._zfh; without +zfh the backend lowers half->float
     * conversion (the BVH leaf kernel's f16 vertex format path) to a
     * __extendhfsf2 libcall, whose relocation codegen must reject.

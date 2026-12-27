@@ -123,7 +123,7 @@
  * lp_lgpu_program.frame_size (lp_lgpu_nir.h). A fixed 64 KiB alone
  * was not enough: the cooperative-matrix family's compiled frames
  * are 83,936-84,816 B, and their lanes silently overwrote each
- * other's frames (diagnosed 2026-12-06, tests/cts/runs/
+ * other's frames (diagnosed 2026-12-06, docs/records/
  * coop-matrix-diagnosis-2026-12-06.md in the lgpu repo). The
  * translator declines frames past LP_LGPU_FRAME_MAX, so the arena
  * allocated below is bounded by 1024 lanes x 256 KiB. */
