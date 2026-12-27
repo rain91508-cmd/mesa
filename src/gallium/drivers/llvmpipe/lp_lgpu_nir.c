@@ -3164,11 +3164,21 @@ emit_txd_lod(struct lgpu_xlate *x, nir_tex_instr *t,
  * channel in the pair), bias/lod/min-lod/offset/gradient
  * operands (the native sample key would consume them; the
  * lodq word has no staging for them), and dimensions with no
- * lod to query (buffer / multisample / rect). */
+ * lod to query (buffer / multisample / rect). Workgroup stages
+ * (CS/mesh/task) with a derivative group are admitted (deferred
+ * batch, 2026-12-27): LINEAR groups are consecutive invocation
+ * indices and QUADS programs get the native tid permutation in
+ * the CS shim, so warp lanes are quad-ordered exactly as the
+ * tex service's SoA packing assumes -- the same implicit-rho
+ * path lod_op.sample already executes through. VS/TES/TCS/GS
+ * lane order is not a quad; derivative_group NONE has no quad
+ * semantics to query. Both keep declining by name. */
 static void
 xlate_tex_lodq(struct lgpu_xlate *x, nir_tex_instr *t)
 {
-   if (x->stage != MESA_SHADER_FRAGMENT) {
+   if (x->stage != MESA_SHADER_FRAGMENT &&
+       !(lgpu_stage_workgroup(x->stage) &&
+         x->nir->info.derivative_group != DERIVATIVE_GROUP_NONE)) {
       xlate_fail(x, "tex lod query outside FS subset");
       return;
    }
@@ -8312,11 +8322,18 @@ xlate_vote(struct lgpu_xlate *x, nir_intrinsic_instr *instr)
 static void
 xlate_deriv(struct lgpu_xlate *x, nir_intrinsic_instr *instr, bool is_y)
 {
-   /* Derivatives are a fragment concept (quad lane order); at
-    * TES the lanes are domain points and a quad shuffle would
-    * silently compute garbage -- decline by name (the TES gate
-    * refuses the shape first, so this is the backstop). */
-   if (x->stage != MESA_SHADER_FRAGMENT) {
+   /* Derivatives need quad lane order: FS stamps have it, and
+    * workgroup stages with a derivative group have it (LINEAR
+    * consecutive invocations; QUADS via the CS shim tid
+    * permutation -- deferred batch, 2026-12-27, restoring the
+    * CS derivative execution the TES backstop gate had also
+    * refused). At TES the lanes are domain points and a quad
+    * shuffle would silently compute garbage -- decline by name
+    * (the TES gate refuses the shape first, so this is the
+    * backstop). */
+   if (x->stage != MESA_SHADER_FRAGMENT &&
+       !(lgpu_stage_workgroup(x->stage) &&
+         x->nir->info.derivative_group != DERIVATIVE_GROUP_NONE)) {
       xlate_fail(x, "derivative outside FS subset");
       return;
    }
@@ -11829,15 +11846,23 @@ emit_setrecon(struct lgpu_xlate *x, struct lgpu_recon_site *site)
     * range), so no assembler expression is involved.  The merge
     * setrecon comes first (it clears any escape points armed for
     * an earlier branch), then the escape companions. */
+   /* Label numbers split imm13 + rd-field bits 17:13 (the far
+    * layout; rd is zero in placeholders today and only reused
+    * after patching), so labels reach 262144. Labels < 8192
+    * encode exactly as before. */
    emit_word_asm(x, (LGPU_SETRECON_FUNCT7 << 25) |
-                    ((site->label & 0x1FFF) << 12) | LGPU_OP_CUSTOM0);
+                    ((site->label & 0x1FFF) << 12) |
+                    (((site->label >> 13) & 0x1F) << 7) |
+                    LGPU_OP_CUSTOM0);
    if (site->break_label)
       emit_word_asm(x, (LGPU_SETRECON_BREAK_FUNCT7 << 25) |
                        ((site->break_label & 0x1FFF) << 12) |
+                       (((site->break_label >> 13) & 0x1F) << 7) |
                        LGPU_OP_CUSTOM0);
    if (site->continue_label)
       emit_word_asm(x, (LGPU_SETRECON_CONTINUE_FUNCT7 << 25) |
                        ((site->continue_label & 0x1FFF) << 12) |
+                       (((site->continue_label >> 13) & 0x1F) << 7) |
                        LGPU_OP_CUSTOM0);
 }
 
@@ -11907,14 +11932,22 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
        * an architectural nop (x0 discards the result) that both
        * interpreters execute as such, but its encoding differs
        * per label, so no two label blocks are fold-identical.
-       * Label numbers are bounded by the 12-bit immediate. */
-      if (label >= 2048) {
+       * Labels past the addi 12-bit immediate use lui x0, label
+       * (deferred batch, 2026-12-27): still one word, unique
+       * encoding, architectural nop. The placeholder split
+       * bounds labels to 262144. */
+      if (label >= 262144) {
          xlate_fail(x, "recon label count outside M5 subset");
          return;
       }
-      snprintf(asm_text, sizeof(asm_text),
-               "lgpu_recon_%u:\n\taddi x0, x0, %u",
-               label, label);
+      if (label < 2048)
+         snprintf(asm_text, sizeof(asm_text),
+                  "lgpu_recon_%u:\n\taddi x0, x0, %u",
+                  label, label);
+      else
+         snprintf(asm_text, sizeof(asm_text),
+                  "lgpu_recon_%u:\n\tlui x0, %u",
+                  label, label);
       LLVMTypeRef asm_ty =
          LLVMFunctionType(LLVMVoidTypeInContext(x->ctx), NULL, 0, false);
       LLVMValueRef asm_val = LLVMGetInlineAsm(asm_ty, asm_text,
@@ -12670,12 +12703,17 @@ codegen(struct lgpu_xlate *x)
       LLVMDisposeSectionIterator(rs);
    }
 
-   /* Host-side collection tables only; the encoding bound is the
-    * label number itself (< 2048, checked in begin_block).  The
-    * giant tensor-layout programs carry up to ~640 sites. */
-   uint64_t recon_addrs[2048];
-   unsigned recon_labels[2048];
+   /* Host-side collection tables only, sized from the label
+    * count (bound 262144, checked in begin_block). */
+   const unsigned recon_cap = x->next_label + 1;
+   uint64_t *recon_addrs = malloc(recon_cap * sizeof(*recon_addrs));
+   unsigned *recon_labels = malloc(recon_cap * sizeof(*recon_labels));
    unsigned nr_recon_addrs = 0;
+   if (!recon_addrs || !recon_labels) {
+      free(recon_addrs);
+      free(recon_labels);
+      goto next_attempt;
+   }
    LLVMSectionIteratorRef sec = LLVMGetSections(of);
    for (; !LLVMIsSectionIteratorAtEnd(of, sec); LLVMMoveToNextSection(sec)) {
       const char *name = LLVMGetSectionName(sec);
@@ -12706,7 +12744,7 @@ codegen(struct lgpu_xlate *x)
          if (strcmp(sname, "lgpu_entry") == 0)
             entry_at_zero = LLVMGetSymbolAddress(sym) == 0;
          else if (strncmp(sname, "lgpu_recon_", 11) == 0 &&
-                  nr_recon_addrs < 2048) {
+                  nr_recon_addrs < recon_cap) {
             recon_labels[nr_recon_addrs] = atoi(sname + 11);
             recon_addrs[nr_recon_addrs] = LLVMGetSymbolAddress(sym);
             nr_recon_addrs++;
@@ -12774,7 +12812,8 @@ codegen(struct lgpu_xlate *x)
               f7 != LGPU_SETRECON_CONTINUE_FUNCT7))
             continue;
          found++;
-         const unsigned label = (w >> 12) & 0x1FFF;
+         const unsigned label = ((w >> 12) & 0x1FFF) |
+                                (((w >> 7) & 0x1F) << 13);
          int64_t addr = -1;
          for (unsigned li = 0; li < nr_recon_addrs; li++)
             if (recon_labels[li] == label)
@@ -12848,6 +12887,8 @@ codegen(struct lgpu_xlate *x)
       }
    }
 
+   free(recon_addrs);
+   free(recon_labels);
    if (prog)
       lgpu_sprmap_eliminate(prog->words, prog->n_words);
 
@@ -12869,6 +12910,7 @@ codegen(struct lgpu_xlate *x)
                  x->stage == MESA_SHADER_TESS_CTRL
             ? LP_LGPU_VS_FRAME_MAX
          : x_stage_workgroup(x) ? LP_LGPU_CS_FRAME_MAX
+         : x->stage == MESA_SHADER_FRAGMENT ? LP_LGPU_FS_FRAME_MAX
                                 : LP_LGPU_FRAME_MAX;
       if (!measured || frame > bound) {
          if (lp_lgpu_debug_enabled())

@@ -187,7 +187,16 @@ struct lp_lgpu_as_slot {
  * as any stage: its frame would alias a neighbouring lane. */
 #define LP_LGPU_FRAME_MAX (256 * 1024)
 #define LP_LGPU_CS_FRAME_MAX (512 * 1024)
-#define LP_LGPU_VS_FRAME_MAX LP_LGPU_FRAME_MAX
+/* FS/VS caps raised to the CS bound (deferred batch, 2026-12-27):
+ * the FS shim provisions its stack arena from the measured frame
+ * (256 KiB floor) and the VS/TES/TCS/GS arena already grows to
+ * need, so the 256 KiB cap was the only bound refusing the
+ * descriptor-buffer multiple frag/vert frames (309008/374832)
+ * and the spirv matrix-frag frames (346592/377312). Worst
+ * retained arena 32 lanes x 512 KiB = 16 MiB per thread, only on
+ * threads that run such a program. */
+#define LP_LGPU_FS_FRAME_MAX (512 * 1024)
+#define LP_LGPU_VS_FRAME_MAX (512 * 1024)
 
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */

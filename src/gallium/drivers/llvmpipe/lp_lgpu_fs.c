@@ -67,25 +67,25 @@
 
 /* Per-lane stack for translated code (SSA slots / spills). The
  * buffer is registered in each launch's region table and the
- * shader addresses it by its GPU address. S5: the fractal FS demotes thousands of SSA defs to stack
- * slots, so its per-lane frame is tens of KiB -- the S2-era 2 KiB
- * per lane overflowed the buffer and segfaulted the host. 256 KiB
- * per lane, heap-allocated once per rasterizer thread. */
+ * shader addresses it by its GPU address. S5: the fractal FS
+ * demotes thousands of SSA defs to stack slots, so its per-lane
+ * frame is tens of KiB -- the S2-era 2 KiB per lane overflowed
+ * the buffer and segfaulted the host. Provisioned from the
+ * program's measured entry frame (deferred batch, 2026-12-27,
+ * as VS/CS provision theirs): per-lane stride
+ * max(256 KiB floor, align16(frame_size)), arena the shared
+ * stage arena (retained at high-water, replaced arenas retired
+ * never freed). The floor keeps ordinary programs' stack layout
+ * bit-for-bit. Allocation failure refuses the launch to native
+ * fallback instead of aborting. */
 #define LP_LGPU_STACK_PER_LANE (256 * 1024)
-static _Thread_local uint8_t *lp_lgpu_fs_stack;
 
-static uint8_t *
-lp_lgpu_fs_stack_base(void)
+static size_t
+lp_lgpu_fs_stack_stride(const struct lp_lgpu_program *prog)
 {
-   if (!lp_lgpu_fs_stack) {
-      lp_lgpu_fs_stack = aligned_alloc(
-         16, LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE);
-      if (!lp_lgpu_fs_stack) {
-         fprintf(stderr, "lp_lgpu: FS stack allocation failed\n");
-         abort();
-      }
-   }
-   return lp_lgpu_fs_stack;
+   return prog->frame_size > LP_LGPU_STACK_PER_LANE
+             ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
+             : (size_t)LP_LGPU_STACK_PER_LANE;
 }
 
 /* The current variant's program, set by lp_lgpu_fs_prepare() on the
@@ -3004,9 +3004,16 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
       }
    }
    /* The stack arena and the param block itself join the table. */
+   const size_t stack_stride = lp_lgpu_fs_stack_stride(prog);
+   uint8_t *stack_arena = prog->frame_size > LP_LGPU_FS_FRAME_MAX
+                             ? NULL
+                             : lp_lgpu_stage_stack_arena(
+                                  stack_stride, LP_LGPU_STACK_PER_LANE);
    const uint32_t stack_gpu =
-      lp_lgpu_launch_add(lr, lp_lgpu_fs_stack_base(),
-                         LP_LGPU_WARP_WIDTH * LP_LGPU_STACK_PER_LANE);
+      stack_arena
+         ? lp_lgpu_launch_add(lr, stack_arena,
+                              LP_LGPU_WARP_WIDTH * stack_stride)
+         : 0;
    const uint32_t params_gpu =
       lp_lgpu_launch_add(lr, params, sizeof(params));
    if (!stack_gpu || !params_gpu)
@@ -3396,7 +3403,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
       w.nr_regions = lr->n;
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
-      w.stack_stride = LP_LGPU_STACK_PER_LANE;
+      w.stack_stride = (uint32_t)stack_stride;
       w.interp_a0 = coef_a0;
       w.interp_dadx = coef_dadx;
       w.interp_dady = coef_dady;
@@ -3410,7 +3417,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
          w.interp_pix_y[i] = csr.pix_y[i];
          w.x[i][10] = params_gpu; /* a0 */
          w.x[i][2] = stack_gpu +
-                     (uint32_t)(i + 1) * LP_LGPU_STACK_PER_LANE; /* sp */
+                     (uint32_t)(i + 1) * (uint32_t)stack_stride; /* sp */
       }
       /* AT_SAMPLE delta: the iteration sample's absolute
        * in-pixel position (pinned convention above); zero at
