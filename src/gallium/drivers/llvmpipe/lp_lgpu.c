@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static uint64_t lp_lgpu_resolve_bvh_addr(uint64_t addr);
 
@@ -78,6 +79,55 @@ static struct lgpu_reg_entry *lgpu_reg;
 static unsigned lgpu_reg_n;
 static unsigned lgpu_reg_cap;
 static uint32_t lgpu_reg_next = LP_LGPU_GPU_SPACE_BASE;
+
+/* Address-stable mirror of the registry in warp region form,
+ * one entry per registry entry in the same (GPU-base-sorted)
+ * order. Warps binary-search it directly: lp_lgpu_launch_add_all
+ * snapshots it by reference (base pointer + count under the
+ * lock), so a launch's table costs O(1) however large the
+ * registry grows -- whole-array descriptor publishes and
+ * long processes grow it past any fixed launch table, and
+ * copying it per launch was quadratic in launches x registry
+ * size (diverged-79).
+ * Virtual space is reserved for the most entries the GPU space
+ * can hold (3 GiB / 256 B align ~= 12.5M); pages commit on
+ * first write. Entries are written under lgpu_reg_lock before
+ * the count that publishes them is visible to a snapshot, and
+ * never move or change afterwards except the tail entry's
+ * size, which only grows over the same host range (a warp
+ * reading the old or new size is byte-correct for every
+ * address valid under either). Reservation failure leaves the
+ * mirror NULL and add_all falls back to copying into the
+ * launch append table, with its cap. */
+#define LGPU_REG_REGIONS_MAX (16u << 20)
+static struct lp_lgpu_region *lgpu_reg_regions;
+static bool lgpu_reg_regions_failed;
+
+/* Caller holds lgpu_reg_lock. */
+static bool
+lgpu_reg_regions_ensure(void)
+{
+   if (lgpu_reg_regions)
+      return true;
+   if (lgpu_reg_regions_failed)
+      return false;
+   void *p = mmap(NULL,
+                  (size_t)LGPU_REG_REGIONS_MAX *
+                     sizeof(struct lp_lgpu_region),
+                  PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS
+#ifdef MAP_NORESERVE
+                     | MAP_NORESERVE
+#endif
+                  ,
+                  -1, 0);
+   if (p == MAP_FAILED) {
+      lgpu_reg_regions_failed = true;
+      return false;
+   }
+   lgpu_reg_regions = p;
+   return true;
+}
 
 /* Host-page hash over the registry (handle-chain admission,
  * 2026-12-24): a whole-array dynamic run publishes thousands of
@@ -321,6 +371,8 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
                   LGPU_REG_PAGE_SHIFT;
             e->size = (uint32_t)(off + size);
             e->span = grown;
+            if (lgpu_reg_regions)
+               lgpu_reg_regions[e - lgpu_reg].size = e->size;
             lgpu_reg_next = e->gpu + grown;
             const uintptr_t new_last =
                ((uintptr_t)e->host + e->size - 1) >>
@@ -373,11 +425,20 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
       lgpu_reg = grown;
       lgpu_reg_cap = cap;
    }
+   (void)lgpu_reg_regions_ensure();
    e = &lgpu_reg[lgpu_reg_n++];
    e->host = host;
    e->size = (uint32_t)size;
    e->span = span;
    e->gpu = gpu;
+   if (lgpu_reg_regions &&
+       (unsigned)(e - lgpu_reg) < LGPU_REG_REGIONS_MAX) {
+      struct lp_lgpu_region *r =
+         &lgpu_reg_regions[e - lgpu_reg];
+      r->base = gpu;
+      r->size = (uint32_t)size;
+      r->host = host;
+   }
    lgpu_reg_next = gpu + span;
    lgpu_reg_index_entry((uint32_t)(e - lgpu_reg));
    if (out_host)
@@ -1177,6 +1238,23 @@ lp_lgpu_ptr_struct_note_for(const void *base, size_t size,
 
 static __thread struct lp_lgpu_launch_regions lgpu_launch;
 
+/* Copy-publish arena for fresh small constant-buffer slices
+ * (lp_lgpu_launch_add_const): one registered allocation per
+ * thread, bump-allocated per launch and reset at
+ * lp_lgpu_launch_begin. Growth retires (leaks) the previous
+ * arena instead of freeing it -- copies already published
+ * this launch name the old arena's registry entry, and a
+ * stored GPU address may name it past the launch; the leak
+ * is bounded by the doubling series, as with the stage stack
+ * arena. */
+#define LP_LGPU_CONST_COPY_MAX 4096
+static __thread uint8_t *lgpu_const_arena;
+static __thread size_t lgpu_const_arena_cap;
+static __thread size_t lgpu_const_arena_used;
+static __thread uint32_t lgpu_const_arena_gpu;
+static __thread const uint8_t *lgpu_const_arena_reg_host;
+static __thread uint32_t lgpu_const_arena_reg_size;
+
 /* Dedupe set for lgpu_launch_append, generation-tagged so a
  * launch reset is O(1): the linear dedupe scan was the second
  * quadratic in whole-array publication (thousands of distinct
@@ -1190,8 +1268,11 @@ static __thread uint32_t lgpu_launch_gen;
 struct lp_lgpu_launch_regions *
 lp_lgpu_launch_begin(void)
 {
+   lgpu_launch.append_n = 0;
+   lgpu_launch.e = lgpu_launch.append;
    lgpu_launch.n = 0;
    lgpu_launch.overflow = false;
+   lgpu_const_arena_used = 0;
    if (++lgpu_launch_gen == 0) {
       memset(lgpu_launch_dedupe_gen, 0,
              sizeof(lgpu_launch_dedupe_gen));
@@ -1200,8 +1281,12 @@ lp_lgpu_launch_begin(void)
    return &lgpu_launch;
 }
 
-/* Append one region to the launch table, deduplicated by GPU base.
- * Returns false (and sets overflow) when the table is full. */
+/* Append one region to the launch's append table, deduplicated
+ * by GPU base. Every appended region is a registry entry, so
+ * after lp_lgpu_launch_add_all has pointed the launch at the
+ * registry mirror, an append only refreshes the snapshot count
+ * to cover the entry. Returns false (and sets overflow) when
+ * the append table is full. */
 static bool
 lgpu_launch_append(struct lp_lgpu_launch_regions *lr,
                    uint32_t gpu, const uint8_t *host, uint32_t size)
@@ -1209,20 +1294,33 @@ lgpu_launch_append(struct lp_lgpu_launch_regions *lr,
    unsigned h = (gpu * 0x9E3779B1u) >>
                 (32 - LGPU_LAUNCH_DEDUPE_BITS);
    while (lgpu_launch_dedupe_gen[h] == lgpu_launch_gen) {
-      if (lgpu_launch_dedupe_key[h] == gpu)
+      if (lgpu_launch_dedupe_key[h] == gpu) {
+         if (lr->e != lr->append) {
+            simple_mtx_lock(&lgpu_reg_lock);
+            lr->n = lgpu_reg_n;
+            simple_mtx_unlock(&lgpu_reg_lock);
+         }
          return true;
+      }
       h = (h + 1) & (LGPU_LAUNCH_DEDUPE_SIZE - 1);
    }
-   if (lr->n >= LP_LGPU_LAUNCH_MAX_REGIONS) {
+   if (lr->append_n >= LP_LGPU_LAUNCH_MAX_REGIONS) {
       lr->overflow = true;
       return false;
    }
    lgpu_launch_dedupe_gen[h] = lgpu_launch_gen;
    lgpu_launch_dedupe_key[h] = gpu;
-   lr->e[lr->n].base = gpu;
-   lr->e[lr->n].size = size;
-   lr->e[lr->n].host = host;
-   lr->n++;
+   lr->append[lr->append_n].base = gpu;
+   lr->append[lr->append_n].size = size;
+   lr->append[lr->append_n].host = host;
+   lr->append_n++;
+   if (lr->e == lr->append) {
+      lr->n = lr->append_n;
+   } else {
+      simple_mtx_lock(&lgpu_reg_lock);
+      lr->n = lgpu_reg_n;
+      simple_mtx_unlock(&lgpu_reg_lock);
+   }
    return true;
 }
 
@@ -1306,23 +1404,102 @@ lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
    return gpu;
 }
 
+uint32_t
+lp_lgpu_launch_add_const(struct lp_lgpu_launch_regions *lr,
+                         const void *host_, size_t size)
+{
+   const uint8_t *host = (const uint8_t *)host_;
+   if (!host || size == 0 || lr->overflow)
+      return 0;
+   if (size > LP_LGPU_CONST_COPY_MAX)
+      return lp_lgpu_launch_add(lr, host, size);
+   /* Already covered: publish the range itself, keeping its
+    * stable GPU address and adding no registry entry. */
+   simple_mtx_lock(&lgpu_reg_lock);
+   const bool covered = lgpu_reg_find_range(host, size) != NULL;
+   simple_mtx_unlock(&lgpu_reg_lock);
+   if (covered)
+      return lp_lgpu_launch_add(lr, host, size);
+   /* Fresh small slice: copy it into the per-thread arena.
+    * Any allocation/registration failure falls back to
+    * registering the host range, preserving execution at the
+    * cost of one registry entry. */
+   const size_t off = (lgpu_const_arena_used + 15) & ~(size_t)15;
+   if (off + size > lgpu_const_arena_cap) {
+      size_t cap = lgpu_const_arena_cap
+         ? lgpu_const_arena_cap * 2 : 65536;
+      while (cap < off + size)
+         cap *= 2;
+      uint8_t *arena = malloc(cap);
+      if (!arena)
+         return lp_lgpu_launch_add(lr, host, size);
+      if (lgpu_const_arena_used)
+         memcpy(arena, lgpu_const_arena, lgpu_const_arena_used);
+      const uint8_t *reg_host = NULL;
+      uint32_t reg_size = 0;
+      const uint32_t gpu =
+         lgpu_reg_assign(arena, cap, &reg_host, &reg_size);
+      if (!gpu || !reg_host) {
+         free(arena);
+         return lp_lgpu_launch_add(lr, host, size);
+      }
+      /* Previous arena retired, not freed (see arena comment). */
+      lgpu_const_arena = arena;
+      lgpu_const_arena_cap = cap;
+      lgpu_const_arena_gpu = gpu;
+      lgpu_const_arena_reg_host = reg_host;
+      lgpu_const_arena_reg_size = reg_size;
+   }
+   memcpy(lgpu_const_arena + off, host, size);
+   lgpu_const_arena_used = off + size;
+   if (!lgpu_launch_append(
+          lr,
+          lgpu_const_arena_gpu -
+             (uint32_t)(lgpu_const_arena -
+                        lgpu_const_arena_reg_host),
+          lgpu_const_arena_reg_host, lgpu_const_arena_reg_size))
+      return 0;
+   return lgpu_const_arena_gpu + (uint32_t)off;
+}
+
 void
 lp_lgpu_launch_add_all(struct lp_lgpu_launch_regions *lr)
 {
    simple_mtx_lock(&lgpu_reg_lock);
+   const bool had_mirror = lgpu_reg_regions != NULL;
+   if (lgpu_reg_regions_ensure()) {
+      if (!had_mirror) {
+         /* Mirror reserved after entries already existed
+          * (not reachable while assign ensures it first):
+          * backfill before publishing the count. */
+         for (unsigned i = 0; i < lgpu_reg_n; i++) {
+            lgpu_reg_regions[i].base = lgpu_reg[i].gpu;
+            lgpu_reg_regions[i].size = lgpu_reg[i].size;
+            lgpu_reg_regions[i].host = lgpu_reg[i].host;
+         }
+      }
+      /* Registry entries are appended in bump-allocation
+       * order, so the mirror is sorted by GPU base (the
+       * interpreter's translate() binary-searches it). */
+      lr->e = lgpu_reg_regions;
+      lr->n = lgpu_reg_n;
+      simple_mtx_unlock(&lgpu_reg_lock);
+      return;
+   }
+   /* Mirror reservation failed: copy into the append table,
+    * with its cap, as before. */
    if (lgpu_reg_n > LP_LGPU_LAUNCH_MAX_REGIONS) {
       lr->overflow = true;
       simple_mtx_unlock(&lgpu_reg_lock);
       return;
    }
-   /* Registry entries are appended in bump-allocation order, so
-    * the snapshot is sorted by GPU base (the interpreter's
-    * translate() binary-searches it). */
    for (unsigned i = 0; i < lgpu_reg_n; i++) {
-      lr->e[i].base = lgpu_reg[i].gpu;
-      lr->e[i].size = lgpu_reg[i].size;
-      lr->e[i].host = lgpu_reg[i].host;
+      lr->append[i].base = lgpu_reg[i].gpu;
+      lr->append[i].size = lgpu_reg[i].size;
+      lr->append[i].host = lgpu_reg[i].host;
    }
+   lr->e = lr->append;
+   lr->append_n = lgpu_reg_n;
    lr->n = lgpu_reg_n;
    simple_mtx_unlock(&lgpu_reg_lock);
 }

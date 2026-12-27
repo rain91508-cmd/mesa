@@ -200,12 +200,16 @@ lp_lgpu_prog_is_task(const struct lp_lgpu_program *prog)
    return prog->stage == MESA_SHADER_TASK;
 }
 
-/* Mesh/task pre-execution refusal: accounted once; native
- * fallback only when defect-8-safe, else zero output counts
- * (mesh) / zero launch grid (task) (the draw-stage rule -- a
- * native run would dereference app GPU-form addresses as host
- * pointers). Returns the value lp_lgpu_cs_func returns: false
- * = run native, true = handled. */
+/* Mesh/task/plain-CS pre-execution refusal: accounted once;
+ * native fallback only when defect-8-safe, else zero output
+ * counts (mesh) / zero launch grid (task) / skip the
+ * workgroup (plain CS) (the draw-stage rule -- a native run
+ * would dereference app GPU-form addresses as host pointers;
+ * the AS-build leaf kernel's push constants hold registry
+ * GPU-form scratch addresses, and the plain-CS fallthrough
+ * to native segfaulted on them when publish declined,
+ * diverged-79). Returns the value lp_lgpu_cs_func returns:
+ * false = run native, true = handled. */
 static bool
 lp_lgpu_stage_refuse(struct lp_lgpu_program *prog,
                      const char *stage_name,
@@ -422,7 +426,10 @@ lp_lgpu_cs_func(const void *prog_,
              * host values as GPU addresses. */
             gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &heap_copy);
          if (!gpu && !publish_failed)
-            gpu = lp_lgpu_launch_add(lr, host, bytes);
+            /* Copy-publish fresh small slices (push constants,
+             * driver args): registering each dispatch's slice
+             * grew the registry ~1 entry/launch to overflow. */
+            gpu = lp_lgpu_launch_add_const(lr, host, bytes);
          if (!gpu)
             publish_failed = true;
       }
@@ -438,19 +445,12 @@ lp_lgpu_cs_func(const void *prog_,
          resources->constants[i].num_elements;
    }
    if (publish_failed) {
-      /* Refuse the launch (native fallback), accounted like the
-       * tex publish refusal below. */
-      if (!prog->publish_declined_reported) {
-         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
-            true;
-         lp_lgpu_acct_declined(stage_name, "publish");
-      }
+      /* Refuse the launch, accounted; native fallback only
+       * when defect-8-safe (lp_lgpu_stage_refuse). */
       free(heap_copy); free(rt_copy);
-      if (is_mesh || is_task)
-         return lp_lgpu_stage_refuse(
-            (struct lp_lgpu_program *)prog, stage_name, io,
-            thread_data->payload);
-      return false;
+      return lp_lgpu_stage_refuse(
+         (struct lp_lgpu_program *)prog, stage_name, io,
+         thread_data->payload);
    }
 
    /* Handle area (section 9 amendment, 2026-12-07): when the
@@ -484,21 +484,13 @@ lp_lgpu_cs_func(const void *prog_,
                                      img_table, samp_table, lr)) {
          fprintf(stderr, "lp_lgpu: %s tex table build failed\n",
                  stage_name);
-         /* Refuse the launch: the caller runs this workgroup
-          * through the native JIT function instead. The publish
-          * decline is accounted once per program (the refusal is
-          * a property of the program's slots, not of the launch). */
-         if (!prog->publish_declined_reported) {
-            ((struct lp_lgpu_program *)prog)->publish_declined_reported =
-               true;
-            lp_lgpu_acct_declined(stage_name, "publish");
-         }
+         /* Refuse the launch, accounted once per program (the
+          * refusal is a property of the program's slots, not of
+          * the launch); native only when defect-8-safe. */
          free(heap_copy); free(rt_copy);
-         if (is_mesh || is_task)
-            return lp_lgpu_stage_refuse(
-               (struct lp_lgpu_program *)prog, stage_name, io,
-               thread_data->payload);
-         return false;
+         return lp_lgpu_stage_refuse(
+            (struct lp_lgpu_program *)prog, stage_name, io,
+            thread_data->payload);
       }
    }
 
@@ -514,11 +506,9 @@ lp_lgpu_cs_func(const void *prog_,
       fprintf(stderr, "lp_lgpu: %s shim SLM alloc failed\n",
               stage_name);
       free(heap_copy); free(rt_copy);
-      if (is_mesh || is_task)
-         return lp_lgpu_stage_refuse(
-            (struct lp_lgpu_program *)prog, stage_name, io,
-            thread_data->payload);
-      return false;
+      return lp_lgpu_stage_refuse(
+         (struct lp_lgpu_program *)prog, stage_name, io,
+         thread_data->payload);
    }
 
    /* Mesh output array + mesh/task state record (landings
@@ -568,11 +558,9 @@ lp_lgpu_cs_func(const void *prog_,
       free(mesh_out);
       free(mesh_state);
       free(heap_copy); free(rt_copy);
-      if (is_mesh || is_task)
-         return lp_lgpu_stage_refuse(
-            (struct lp_lgpu_program *)prog, stage_name, io,
-            thread_data->payload);
-      return false;
+      return lp_lgpu_stage_refuse(
+         (struct lp_lgpu_program *)prog, stage_name, io,
+         thread_data->payload);
    }
    /* The stack arena and the param block join the region table. */
    const uint32_t stacks_gpu =
@@ -629,11 +617,6 @@ lp_lgpu_cs_func(const void *prog_,
        (is_mesh && !mesh_out_gpu) ||
        ((is_mesh || is_task) &&
         (!mesh_state_gpu || !payload_gpu))) {
-      if (!prog->publish_declined_reported) {
-         ((struct lp_lgpu_program *)prog)->publish_declined_reported =
-            true;
-         lp_lgpu_acct_declined(stage_name, "publish");
-      }
       free(warps);
       free(csrs);
       free(arrivals);
@@ -642,11 +625,9 @@ lp_lgpu_cs_func(const void *prog_,
       free(mesh_out);
       free(mesh_state);
       free(heap_copy); free(rt_copy);
-      if (is_mesh || is_task)
-         return lp_lgpu_stage_refuse(
-            (struct lp_lgpu_program *)prog, stage_name, io,
-            thread_data->payload);
-      return false;
+      return lp_lgpu_stage_refuse(
+         (struct lp_lgpu_program *)prog, stage_name, io,
+         thread_data->payload);
    }
 
    for (uint32_t wi = 0; wi < n_warps; wi++) {

@@ -517,11 +517,19 @@ bool lp_lgpu_ptr_struct_note_for(const void *base, size_t size,
 /* Per-launch region-table builder. The struct lives in thread-local
  * storage inside lp_lgpu.c; lp_lgpu_launch_begin() resets and
  * returns it. A shim fills it for one launch and points every warp
- * state of the launch at launch->e / launch->n. */
+ * state of the launch at launch->e / launch->n. Publishes append
+ * to the embedded append table (bounded by
+ * LP_LGPU_LAUNCH_MAX_REGIONS appends per launch);
+ * lp_lgpu_launch_add_all then points e/n at the registry's
+ * address-stable region mirror by reference, so the warp table
+ * covers the whole registry with no per-launch copy and no cap
+ * on registry size. */
 #define LP_LGPU_LAUNCH_MAX_REGIONS 65536
 struct lp_lgpu_launch_regions {
-   struct lp_lgpu_region e[LP_LGPU_LAUNCH_MAX_REGIONS];
-   unsigned n;
+   struct lp_lgpu_region append[LP_LGPU_LAUNCH_MAX_REGIONS];
+   struct lp_lgpu_region *e; /**< current table: append, then mirror */
+   unsigned n;               /**< entries in e */
+   unsigned append_n;        /**< entries appended this launch */
    bool overflow; /**< a region did not fit; the launch must refuse */
 };
 struct lp_lgpu_launch_regions *lp_lgpu_launch_begin(void);
@@ -532,6 +540,36 @@ struct lp_lgpu_launch_regions *lp_lgpu_launch_begin(void);
  * range or table overflow; launch->overflow is set). */
 uint32_t lp_lgpu_launch_add(struct lp_lgpu_launch_regions *lr,
                             const void *host, size_t size);
+
+/* Publish a constant-buffer range for one launch. A range an
+ * existing registry entry already covers publishes through
+ * lp_lgpu_launch_add (stable address, no registry growth). A
+ * fresh small range (push-constant slices and driver args
+ * structs, whose host address advances through an upload
+ * allocation per dispatch) is instead copied into a reused
+ * per-thread arena registered once, so per-dispatch slices
+ * consume no permanent registry entry: registering each fresh
+ * slice grew the append-only registry by ~1 entry per launch
+ * until the launch region table overflowed permanently for
+ * the process (diverged-79: DGC many_sequences_131072 and the
+ * AS-build leaf dispatches poisoned every later launch in the
+ * chunk). Constants are read-only to the shader and the copy
+ * is launch-local (the arena bump resets at
+ * lp_lgpu_launch_begin, launches are synchronous in the
+ * shims); descriptor-set shadows and the CB1 heap copy claim
+ * their ranges before this path and never reach it. The
+ * residual hazard is address escape: a CB base GPU address a
+ * shader stores and a later launch dereferences names the
+ * reused arena, not the original slice -- the same aliasing
+ * class the registry documents for host reuse, and the
+ * original slice is itself upload staging with no lifetime
+ * past the submit. Larger fresh ranges keep registering the
+ * host range (stable buffer-backed ranges dedupe by
+ * containment). Returns the GPU address of the published
+ * bytes, or 0 on failure (overflow set when the table is
+ * full). */
+uint32_t lp_lgpu_launch_add_const(struct lp_lgpu_launch_regions *lr,
+                                  const void *host, size_t size);
 
 /* If host is the base of a noted descriptor set, build (or reuse)
  * its shadow, append the shadow's region and every descriptor
@@ -568,16 +606,21 @@ uint32_t lp_lgpu_launch_add_heap(struct lp_lgpu_launch_regions *lr,
                                  const void *host, size_t size,
                                  void **out_copy);
 
-/* Replace the launch table with a snapshot of the whole registry.
+/* Point the launch table at the whole registry, by reference.
  * The GPU address space is flat and global: a shader may
  * dereference any address it is handed as a value (a BDA stored
  * in a buffer, a pointer field inside an args struct), not just
  * the bases its own descriptors publish, so the warp's region
  * table must cover every registered object, not only this
  * launch's. Call after the launch's own publishes (which register
- * the launch-local ranges) and before the warps run. Sets
- * overflow (launch must refuse) when the registry outgrows the
- * table. */
+ * the launch-local ranges) and before the warps run. The mirror
+ * is address-stable and entries are immutable once published
+ * (the tail entry's size only grows), so this is O(1) at any
+ * registry size; the previous copy snapshot was quadratic in
+ * launches x registry size and overflowed permanently past
+ * 65536 entries (diverged-79). Overflow is set only when the
+ * mirror could not be reserved and the registry outgrows the
+ * append table. */
 void lp_lgpu_launch_add_all(struct lp_lgpu_launch_regions *lr);
 
 bool lp_lgpu_cs_func(const void *prog,

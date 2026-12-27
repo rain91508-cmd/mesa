@@ -2825,13 +2825,29 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
             if (sparse) {
                const struct util_format_description *fdesc =
                   util_format_description(st->format);
+               /* Mirror the native dimensions switch
+                * (lp_texture.c) exactly: 2 only for
+                * 2D/CUBE/RECT/2D_ARRAY, 3 for 3D, else 1.
+                * The previous 1D-exclusion form put
+                * PIPE_BUFFER (storage texel buffers) in the
+                * 2D arm, publishing a {128,64,1} tile for a
+                * 1D {8192,1,1} layout -- wrong offsets and an
+                * out-of-bounds residency bitmap read
+                * (diverged-79 sparse r64ui pair). */
                unsigned res_dims = 1;
-               if (st->res_target == PIPE_TEXTURE_3D) {
+               switch (st->res_target) {
+               case PIPE_TEXTURE_2D:
+               case PIPE_TEXTURE_CUBE:
+               case PIPE_TEXTURE_RECT:
+               case PIPE_TEXTURE_2D_ARRAY:
+                  res_dims = 2;
+                  break;
+               case PIPE_TEXTURE_3D:
                   res_dims = 3;
                   sparse_3d = true;
-               } else if (st->res_target != PIPE_TEXTURE_1D &&
-                          st->res_target != PIPE_TEXTURE_1D_ARRAY) {
-                  res_dims = 2;
+                  break;
+               default:
+                  break;
                }
                const unsigned samples =
                   ji->num_samples > 1 ? ji->num_samples : 1;

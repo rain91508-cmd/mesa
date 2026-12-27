@@ -1414,8 +1414,15 @@ generate_variant(struct llvmpipe_context *lp,
    if (lp_lgpu_sim_enabled() && sh_type == MESA_SHADER_COMPUTE) {
       struct lp_lgpu_program *prog =
          lp_lgpu_translate_nir(nir, MESA_SHADER_COMPUTE);
-      if (prog)
+      if (prog) {
+         /* Retain the native JIT so the shim's defect-8 gate
+          * (lp_lgpu_stage_native_fallback_safe) can tell a
+          * safe native fallback from a workgroup it must
+          * skip, as mesh/task already do. */
+         lp_lgpu_program_set_native_jit(prog,
+                                        variant->jit_function);
          variant->lgpu_prog = prog;
+      }
    } else if (lp_lgpu_sim_enabled() && sh_type == MESA_SHADER_MESH &&
               lp_lgpu_mesh_variant_supported(nir)) {
       struct lp_lgpu_program *prog =

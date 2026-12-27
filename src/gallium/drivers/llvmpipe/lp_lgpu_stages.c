@@ -219,7 +219,9 @@ lp_lgpu_stage_publish_params(const struct lp_lgpu_program *prog,
              * values as GPU addresses. */
             gpu = lp_lgpu_launch_add_heap(lr, host, bytes, &pub->heap_copy);
          if (!gpu && !publish_failed)
-            gpu = lp_lgpu_launch_add(lr, host, bytes);
+            /* Copy-publish fresh small slices, as in the CS
+             * shim: no per-dispatch registry growth. */
+            gpu = lp_lgpu_launch_add_const(lr, host, bytes);
          if (!gpu)
             publish_failed = true;
       }
@@ -772,6 +774,20 @@ lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
                                   tess_coord_y, tess_outer, tess_inner,
                                   patch_vertices_in, view_id);
    }
+   /* Overflow floor, before any batch executes (diverged-79):
+    * a registry grown past the launch table by earlier work
+    * in the process routes the whole patch through the
+    * accounted native fallback, as TCS/GS already do, never
+    * zero output silently. */
+   lp_lgpu_launch_add_all(lr);
+   if (lr->overflow) {
+      free(pub.heap_copy);
+      free(pub.rt_copy);
+      return lp_lgpu_tes_fallback(resources, prog, inputs, io, prim_id,
+                                  num_tess_coord, tess_coord_x,
+                                  tess_coord_y, tess_outer, tess_inner,
+                                  patch_vertices_in, view_id);
+   }
 
    static __thread float outs[LP_LGPU_WARP_WIDTH][LP_LGPU_TES_MAX_SLOTS][4];
    const unsigned stride = lp_lgpu_tes_vertex_stride(prog);
@@ -785,21 +801,25 @@ lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
       const uint32_t outs_gpu =
          lp_lgpu_launch_add(lr, outs, sizeof(outs));
       if (!outs_gpu) {
-         lp_lgpu_tes_zero_output(
-            prog,
-            (struct vertex_header *)((uint8_t *)io +
-                                     (size_t)base * stride),
-            n);
-         continue;
+         /* Accounted whole-patch fallback, never silent zero
+          * output; a native rerun overwrites io in full. */
+         free(pub.heap_copy);
+         free(pub.rt_copy);
+         return lp_lgpu_tes_fallback(resources, prog, inputs, io,
+                                     prim_id, num_tess_coord,
+                                     tess_coord_x, tess_coord_y,
+                                     tess_outer, tess_inner,
+                                     patch_vertices_in, view_id);
       }
       lp_lgpu_launch_add_all(lr);
       if (lr->overflow) {
-         lp_lgpu_tes_zero_output(
-            prog,
-            (struct vertex_header *)((uint8_t *)io +
-                                     (size_t)base * stride),
-            n);
-         continue;
+         free(pub.heap_copy);
+         free(pub.rt_copy);
+         return lp_lgpu_tes_fallback(resources, prog, inputs, io,
+                                     prim_id, num_tess_coord,
+                                     tess_coord_x, tess_coord_y,
+                                     tess_outer, tess_inner,
+                                     patch_vertices_in, view_id);
       }
 
       struct lp_lgpu_tes_csr csr;

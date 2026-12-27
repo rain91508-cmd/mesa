@@ -2936,7 +2936,9 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
                gpu = lp_lgpu_launch_add_heap(lr, host, bytes,
                                              &heap_copy);
             if (!gpu && !publish_failed)
-               gpu = lp_lgpu_launch_add(lr, host, bytes);
+               /* Copy-publish fresh small slices, as in the CS
+                * shim: no per-dispatch registry growth. */
+               gpu = lp_lgpu_launch_add_const(lr, host, bytes);
             if (!gpu)
                publish_failed = true;
          }

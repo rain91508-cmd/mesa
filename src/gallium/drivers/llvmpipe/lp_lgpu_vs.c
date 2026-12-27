@@ -806,6 +806,20 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                                  vertex_id_offset, start_instance, fetch_elts,
                                  draw_id, view_id);
    }
+   /* Overflow floor, before any batch executes (diverged-79):
+    * a registry grown past the launch table by earlier work
+    * in the process routes the whole draw through the
+    * accounted native fallback, as TCS/GS already do, never
+    * clip-all silently. */
+   lp_lgpu_launch_add_all(lr);
+   if (lr->overflow) {
+      free(heap_copy);
+      free(rt_copy);
+      return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
+                                 stride, vertex_buffers, instance_id,
+                                 vertex_id_offset, start_instance, fetch_elts,
+                                 draw_id, view_id);
+   }
 
    bool any_clip = false;
    for (unsigned base = 0; base < count; base += LP_LGPU_WARP_WIDTH) {
@@ -823,19 +837,25 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       const uint32_t outs_gpu =
          lp_lgpu_launch_add(lr, outs, sizeof(outs));
       if (!attrs_gpu || !outs_gpu) {
-         lp_lgpu_vs_clip_all(
-            (struct vertex_header *)((uint8_t *)io + (size_t)base * stride),
-            n, stride);
-         any_clip = true;
-         continue;
+         /* Accounted whole-draw fallback, never silent
+          * clip-all; a native rerun overwrites io in full. */
+         free(heap_copy);
+         free(rt_copy);
+         return lp_lgpu_vs_fallback(context, resources, io, vbuffers,
+                                    count, start, stride,
+                                    vertex_buffers, instance_id,
+                                    vertex_id_offset, start_instance,
+                                    fetch_elts, draw_id, view_id);
       }
       lp_lgpu_launch_add_all(lr);
       if (lr->overflow) {
-         lp_lgpu_vs_clip_all(
-            (struct vertex_header *)((uint8_t *)io + (size_t)base * stride),
-            n, stride);
-         any_clip = true;
-         continue;
+         free(heap_copy);
+         free(rt_copy);
+         return lp_lgpu_vs_fallback(context, resources, io, vbuffers,
+                                    count, start, stride,
+                                    vertex_buffers, instance_id,
+                                    vertex_id_offset, start_instance,
+                                    fetch_elts, draw_id, view_id);
       }
       csr.instance_id = instance_id;
       csr.base_instance = start_instance;
