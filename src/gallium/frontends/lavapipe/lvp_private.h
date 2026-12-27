@@ -342,6 +342,16 @@ struct lvp_descriptor_set_binding_layout {
    uint32_t uniform_block_offset;
    uint32_t uniform_block_size;
 
+   /* LGPU: for VK_DESCRIPTOR_TYPE_MUTABLE_EXT bindings, the
+    * allowed-type set from VkMutableDescriptorTypeCreateInfoEXT:
+    * bit (1u << type) for core types 0..10, plus a flag for any
+    * other type. A descriptor-buffer set has no per-element type
+    * record (app-written bytes), so noting can only proceed when
+    * the layout alone determines the carriage: a singleton set,
+    * or the uniform+storage buffer pair (same slot layout). */
+   uint32_t mutable_type_mask;
+   bool mutable_type_other;
+
    /* Immutable samplers (or NULL if no immutable samplers) */
    struct lp_sampler_descriptor *immutable_samplers;
    struct vk_ycbcr_conversion_state *immutable_ycbcr;

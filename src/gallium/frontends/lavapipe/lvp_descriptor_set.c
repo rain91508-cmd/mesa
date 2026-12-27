@@ -208,10 +208,32 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_CreateDescriptorSetLayout(
 
       uint32_t descriptor_size = lvp_get_descriptor_size(binding->descriptorType);
       if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT && mutable_info) {
-         descriptor_size = 0;
-         const VkMutableDescriptorTypeListEXT *type_list = &mutable_info->pMutableDescriptorTypeLists[j];
-         for (uint32_t k = 0; k < type_list->descriptorTypeCount; k++)
-            descriptor_size = MAX2(descriptor_size, lvp_get_descriptor_size(type_list->pDescriptorTypes[k]));
+         /* pMutableDescriptorTypeLists is indexed by the original
+          * pBindings order, not the sorted order iterated here:
+          * look the list up by binding number. */
+         const VkMutableDescriptorTypeListEXT *type_list = NULL;
+         for (uint32_t k = 0; k < pCreateInfo->bindingCount &&
+              k < mutable_info->mutableDescriptorTypeListCount; k++) {
+            if (pCreateInfo->pBindings[k].binding == b) {
+               type_list = &mutable_info->pMutableDescriptorTypeLists[k];
+               break;
+            }
+         }
+         if (type_list) {
+            descriptor_size = 0;
+            for (uint32_t k = 0; k < type_list->descriptorTypeCount; k++) {
+               const VkDescriptorType t = type_list->pDescriptorTypes[k];
+               descriptor_size = MAX2(descriptor_size, lvp_get_descriptor_size(t));
+               if (t <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+                  set_layout->binding[b].mutable_type_mask |= 1u << t;
+               else
+                  set_layout->binding[b].mutable_type_other = true;
+            }
+         } else {
+            set_layout->binding[b].mutable_type_other = true;
+         }
+      } else if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         set_layout->binding[b].mutable_type_other = true;
       }
 
       set_layout->binding[b].stride = max_plane_count * descriptor_size;
@@ -576,6 +598,59 @@ lvp_lgpu_extent_kind(VkDescriptorType type)
    }
 }
 
+/* The type a descriptor-buffer binding's elements are noted as,
+ * from the layout alone (set == NULL path): the layout type for
+ * non-mutable bindings; for mutable bindings the singleton
+ * allowed type, or UNIFORM_BUFFER as the representative of the
+ * uniform+storage pair (identical slot layout; the note size is
+ * handled separately). VK_DESCRIPTOR_TYPE_MUTABLE_EXT when the
+ * layout does not determine the carriage -- the caller refuses
+ * the set. Combined/dynamic/AS/inline singletons are refused:
+ * their carriage is not the plain slot noting below. */
+static VkDescriptorType
+lvp_lgpu_descbuf_effective_type(
+   const struct lvp_descriptor_set_binding_layout *bind)
+{
+   if (bind->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+      return bind->type;
+   if (bind->mutable_type_other || !bind->mutable_type_mask)
+      return VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+   if (bind->mutable_type_mask ==
+       ((1u << VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) |
+        (1u << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)))
+      return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+   if (bind->mutable_type_mask & (bind->mutable_type_mask - 1))
+      return VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+   VkDescriptorType type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+   for (uint32_t t = 0; t <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT; t++)
+      if (bind->mutable_type_mask == (1u << t))
+         type = (VkDescriptorType)t;
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return type;
+   default:
+      return VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+   }
+}
+
+static bool
+lvp_lgpu_descbuf_buffer_pair(
+   const struct lvp_descriptor_set_binding_layout *bind)
+{
+   return bind->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+          !bind->mutable_type_other &&
+          bind->mutable_type_mask ==
+             ((1u << VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) |
+              (1u << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
+}
+
 /* The shared re-note core: note every buffer/AS slot and image
  * extent of the set at base, from the layout and the descriptor
  * bytes themselves. set is the legacy descriptor set when there
@@ -633,13 +708,14 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
             while (j < bind->array_size) {
                const int kind = lvp_lgpu_extent_kind(
                   set ? lvp_effective_descriptor_type(set, i, j)
-                      : bind->type);
+                      : lvp_lgpu_descbuf_effective_type(bind));
                uint32_t run = 1;
                while (j + run < bind->array_size &&
                       lvp_lgpu_extent_kind(
                          set ? lvp_effective_descriptor_type(
                                   set, i, j + run)
-                             : bind->type) == kind)
+                             : lvp_lgpu_descbuf_effective_type(bind))
+                         == kind)
                   run++;
                if (kind >= 0) {
                   extents[n_extents].offset =
@@ -680,8 +756,10 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
          &layout->binding[i];
       if (!set || bind->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
          bool is_const;
-         if (lvp_lgpu_type_is_buffer(bind->type, &is_const) ||
-             bind->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+         const VkDescriptorType type =
+            set ? bind->type : lvp_lgpu_descbuf_effective_type(bind);
+         if (lvp_lgpu_type_is_buffer(type, &is_const) ||
+             type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
             total += bind->array_size;
          continue;
       }
@@ -706,7 +784,7 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
       for (uint32_t j = 0; j < bind->array_size; j++) {
          const VkDescriptorType type =
             set ? lvp_effective_descriptor_type(set, i, j)
-                : bind->type;
+                : lvp_lgpu_descbuf_effective_type(bind);
          bool is_const;
          if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
             /* An AS descriptor is a bare u64 device address in set
@@ -758,9 +836,25 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
          notes[n].slot_off = (uint32_t)((uint8_t *)&desc->jit - base);
          notes[n].data = is_const ? (const void *)desc->jit.f
                                   : (const void *)desc->jit.u;
-         notes[n].size = (uint32_t)(is_const
-                                       ? (size_t)desc->jit.num_elements * 4
-                                       : (size_t)desc->jit.num_elements);
+         if (!set && lvp_lgpu_descbuf_buffer_pair(bind)) {
+            /* Uniform+storage mutable pair: num_elements means
+             * elements x4 for uniform, bytes for storage, and the
+             * element's current type is unrecorded. The shadow
+             * keeps num_elements verbatim (the shader-declared
+             * type's robust bound stays correct); the note size
+             * only has to name a containing registered range, so
+             * use the range remaining at the data pointer (0 for
+             * the null/fake-const descriptor, as today). */
+            notes[n].size = desc->jit.num_elements
+               ? (uint32_t)MIN2(
+                    lp_lgpu_registered_range_remaining(notes[n].data),
+                    (size_t)UINT32_MAX)
+               : 0;
+         } else {
+            notes[n].size = (uint32_t)(is_const
+                                          ? (size_t)desc->jit.num_elements * 4
+                                          : (size_t)desc->jit.num_elements);
+         }
          n++;
       }
    }
@@ -789,11 +883,14 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
  *
  * Refusal predicates (accounted publish decline to native
  * fallback, never a crash, never a raw publish):
- *  - a layout carrying a VK_DESCRIPTOR_TYPE_MUTABLE_EXT binding:
- *    the current type of each mutable element is recorded
- *    nowhere for app-written bytes, so noting cannot know
- *    whether a slot holds a buffer (rewrite), an image (leave),
- *    or an AS;
+ *  - a mutable binding whose allowed-type set does not determine
+ *    the carriage from the layout alone: the current type of
+ *    each mutable element is recorded nowhere for app-written
+ *    bytes (vkGetDescriptorEXT + copy, aliasing views), so
+ *    noting cannot know whether a slot holds a buffer (rewrite)
+ *    or an image (leave). Singleton allowed sets and the
+ *    uniform+storage buffer pair are determined and noted
+ *    (lvp_lgpu_descbuf_effective_type);
  *  - an extent not backed by the allocation the base names
  *    (no registered range contains it, or the layout extent
  *    runs past the registered range: sparse holes inside the
@@ -810,7 +907,8 @@ lvp_lgpu_renote_descriptor_buffer(
    for (uint32_t i = 0; i < layout->binding_count; i++) {
       size += layout->binding[i].uniform_block_size;
       if (layout->binding[i].valid &&
-          layout->binding[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+          lvp_lgpu_descbuf_effective_type(&layout->binding[i]) ==
+             VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
          mutable_layout = true;
    }
    if (mutable_layout ||
