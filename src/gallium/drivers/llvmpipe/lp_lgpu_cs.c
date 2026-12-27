@@ -91,6 +91,7 @@
  * abandoned rather than hanging like hardware would.
  */
 
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -756,7 +757,15 @@ lp_lgpu_cs_func(const void *prog_,
          const int rc =
             lp_lgpu_warp_run_slice(w, prog->words, prog->n_words);
          progress = true;
-         if (rc == LP_LGPU_RUN_BARRIER) {
+         if (rc == LP_LGPU_RUN_YIELD) {
+            /* The warp may be spinning on a device-scope counter
+             * whose producer is a peer workgroup on another pool
+             * thread (BVH global-sync build phases). Yield the
+             * host thread so the producer can run; sibling warps
+             * of this workgroup also get their slices in the
+             * scheduler rotation below. */
+            sched_yield();
+         } else if (rc == LP_LGPU_RUN_BARRIER) {
             arrivals[wi]++;
          } else if (rc == 0) {
             n_done++;
@@ -771,8 +780,11 @@ lp_lgpu_cs_func(const void *prog_,
                           w->fault_addr);
                else
                   fprintf(stderr, "lp_lgpu: %s interpreter fault at "
-                          "pc=%u word=0x%08x\n",
-                          stage_name, w->fault_pc, w->fault_word);
+                          "pc=%u word=0x%08x reason=%u steps=%u "
+                          "prog_words=%u wg=(%u,%u,%u) warp=%u\n",
+                          stage_name, w->fault_pc, w->fault_word,
+                          w->fault_reason, w->exec_steps,
+                          prog->n_words, grid_x, grid_y, grid_z, wi);
             }
             faulted = true;
             n_done++;

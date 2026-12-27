@@ -402,17 +402,24 @@ struct lp_lgpu_warp_state {
    uint32_t fault_word;
    uint32_t fault_addr;
    unsigned fault_access;
+   unsigned fault_reason; /* LP_LGPU_FAULT_REASON_* */
 };
+
+/* Non-memory fault reasons recorded in fault_reason. */
+#define LP_LGPU_FAULT_REASON_INSTRUCTION 0
+#define LP_LGPU_FAULT_REASON_STEP_CAP    1
+#define LP_LGPU_FAULT_REASON_MASK_STACK  2
 
 /* Run codes for lp_lgpu_warp_run_slice. */
 #define LP_LGPU_RUN_DONE    0   /* warp finished                    */
 #define LP_LGPU_RUN_BARRIER 1   /* warp suspended at bar.wg         */
+#define LP_LGPU_RUN_YIELD   3   /* slice quantum expired; resumable */
 
-/* Run one warp until it finishes, faults, or hits bar.wg.
- * Returns LP_LGPU_RUN_DONE (0) on completion, LP_LGPU_RUN_BARRIER
- * when the warp suspended at a bar.wg with its full execution
- * state saved in the warp state (call again to resume it past the
- * barrier once the workgroup scheduler releases it), or -1 on
+/* Run one warp until it finishes, faults, hits bar.wg, or its
+ * slice quantum expires. Returns LP_LGPU_RUN_DONE (0) on
+ * completion, LP_LGPU_RUN_BARRIER when the warp suspended at a
+ * bar.wg, LP_LGPU_RUN_YIELD when the quantum expired (both with
+ * full execution state saved; call again to resume), or -1 on
  * fault, with fault_pc / fault_word set. The first call starts
  * from the launch state in the fields above; later calls resume.
  * A warp is finished when exec_done is set. The caller owns the
