@@ -305,6 +305,17 @@ struct lgpu_xlate {
    bool in_is_double[LGPU_MAX_SLOTS];
    bool out_is_float[LGPU_MAX_SLOTS];
    bool out_is_double[LGPU_MAX_SLOTS];
+   /* Compact scalar-array IO (tessellation levels, clip/cull
+    * distances): channels per array element at the var's base
+    * slot, 0 = not compact. nir_lower_io scales a dynamic
+    * compact index by type_size(element) = 4 channels (the
+    * vec4-slot stride every other array element carries), but
+    * a compact element strides one channel (two for double);
+    * patch_io_chan rescales the dynamic offset by this. The
+    * constant-index form needs no rescale: nir_lower_io folds
+    * it into component + slot offset itself. */
+   uint8_t in_compact_chans[LGPU_MAX_SLOTS];
+   uint8_t out_compact_chans[LGPU_MAX_SLOTS];
    unsigned interp_channels;
    unsigned nr_input_slots;
    unsigned nr_output_slots;
@@ -4577,7 +4588,7 @@ const_eval_u64(nir_def *def, unsigned depth, uint64_t *out)
  * or NULL when the offset folded. */
 static bool
 patch_io_chan(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
-              unsigned base, unsigned comp0,
+              unsigned base, unsigned comp0, bool is_out,
               unsigned *chan_const, LLVMValueRef *dyn_chan)
 {
    nir_src *io_off = nir_get_io_offset_src(instr);
@@ -4602,6 +4613,25 @@ patch_io_chan(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       dyn = LLVMBuildTrunc(x->bld, dyn, int_type(x, 32), "");
    else if (w < 32)
       dyn = LLVMBuildZExt(x->bld, dyn, int_type(x, 32), "");
+   /* Compact scalar array (see in/out_compact_chans): the
+    * dynamic offset nir_lower_io built is index * 4 channels;
+    * the element stride is chans channels, so rescale. The
+    * offset is an exact multiple of 4 by construction (the
+    * index tree times type_size(element) = 4); an arithmetic
+    * shift keeps a (undefined-behaviour) negative index
+    * negative so the region check still faults it. */
+   const unsigned chans = base < LGPU_MAX_SLOTS
+      ? (is_out ? x->out_compact_chans[base]
+                : x->in_compact_chans[base])
+      : 0;
+   if (chans && chans != 4) {
+      dyn = LLVMBuildAShr(x->bld, dyn,
+                          LLVMConstInt(int_type(x, 32), 2, false), "");
+      if (chans != 1)
+         dyn = LLVMBuildMul(x->bld, dyn,
+                            LLVMConstInt(int_type(x, 32), chans, false),
+                            "");
+   }
    *dyn_chan = dyn;
    return true;
 }
@@ -4651,7 +4681,7 @@ xlate_patch_load_input(struct lgpu_xlate *x,
    }
    unsigned chan_const;
    LLVMValueRef dyn_chan;
-   if (!patch_io_chan(x, instr, base, comp0, &chan_const, &dyn_chan))
+   if (!patch_io_chan(x, instr, base, comp0, false, &chan_const, &dyn_chan))
       return;
    const unsigned chan_step = instr->def.bit_size == 64 ? 2 : 1;
    if (!dyn_chan &&
@@ -5151,7 +5181,7 @@ record_output_chan(struct lgpu_xlate *x, nir_intrinsic_instr *instr,
       xlate_fail(x, "record output slot beyond declared outputs");
       return false;
    }
-   if (!patch_io_chan(x, instr, base, comp0, chan_const, dyn_chan))
+   if (!patch_io_chan(x, instr, base, comp0, true, chan_const, dyn_chan))
       return false;
    if (!*dyn_chan &&
        *chan_const + chan_span > x->declared_output_slots * 4) {
@@ -11410,6 +11440,26 @@ collect_io_walk(struct lgpu_xlate *x, nir_variable *var,
       collect_io_leaf(x, var, slot + i, bt, is_in);
 }
 
+/* Record a compact scalar-array var's element channel stride
+ * at its base slot (see in/out_compact_chans). */
+static void
+collect_compact(struct lgpu_xlate *x, nir_variable *var,
+                unsigned slot, bool is_in)
+{
+   if (!var->data.compact || slot >= LGPU_MAX_SLOTS ||
+       !glsl_type_is_array(var->type))
+      return;
+   const struct glsl_type *et = glsl_get_array_element(var->type);
+   if (!glsl_type_is_scalar(et))
+      return;
+   const unsigned chans =
+      glsl_get_base_type(et) == GLSL_TYPE_DOUBLE ? 2 : 1;
+   if (is_in)
+      x->in_compact_chans[slot] = chans;
+   else
+      x->out_compact_chans[slot] = chans;
+}
+
 static void
 collect_io_info(struct lgpu_xlate *x)
 {
@@ -11432,6 +11482,7 @@ collect_io_info(struct lgpu_xlate *x)
          continue;
       for (unsigned k = 0; k < slots && slot + k < LGPU_MAX_SLOTS; k++)
          x->in_is_patch[slot + k] = var->data.patch;
+      collect_compact(x, var, slot, true);
       if (x->stage == MESA_SHADER_FRAGMENT &&
           var->data.location == VARYING_SLOT_POS) {
          x->in_is_float[slot] = true;
@@ -11457,6 +11508,7 @@ collect_io_info(struct lgpu_xlate *x)
          x->declared_output_slots = slot + slots;
       if (slot >= LGPU_MAX_SLOTS)
          continue;
+      collect_compact(x, var, slot, false);
       collect_io_walk(x, var, type, slot, false);
    }
 }

@@ -540,13 +540,39 @@ lvp_build_ray_traversal(nir_builder *b, const struct lvp_ray_traversal_args *arg
 
       nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
 
+      nir_def *node_type = nir_iand_imm(b, bvh_node, 3);
+
+      /* Prefetch the node words the node type actually carries:
+       * an AABB leaf is 32 bytes and a triangle leaf 48, so the
+       * unconditional 56-byte prefetch reads past the end of the
+       * acceleration-structure allocation when such a leaf is
+       * the last node in memory (the size query's 56-byte
+       * alignment of the node area does not leave 56 bytes
+       * after a 32/48-byte leaf).  Native gallivm dereferences
+       * the overrun into adjacent host memory and discards the
+       * words; the LGPU interpreter region-checks every load
+       * and faults the warp, losing the whole stamp.  Words
+       * beyond the node type's size load from the node base
+       * instead -- in bounds for every valid node, and the
+       * value is discarded by construction (the cases below
+       * read only their own node's fields). */
       nir_def *node_data[LVP_BVH_NODE_PREFETCH_SIZE / 4];
-      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
-         node_data[i] = nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4));
+      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++) {
+         nir_def *addr = nir_iadd_imm(b, node_addr, i * 4);
+         if (i * 4 >= sizeof(struct lvp_bvh_aabb_node)) {
+            nir_def *needed =
+               i * 4 >= sizeof(struct lvp_bvh_triangle_node)
+                  ? nir_ior(b, nir_ieq_imm(b, node_type,
+                                           lvp_bvh_node_internal),
+                            nir_ieq_imm(b, node_type,
+                                        lvp_bvh_node_instance))
+                  : nir_ine_imm(b, node_type, lvp_bvh_node_aabb);
+            addr = nir_bcsel(b, needed, addr, node_addr);
+         }
+         node_data[i] = nir_load_global(b, 1, 32, addr);
+      }
 
       nir_def *tmax = nir_load_deref(b, args->vars.tmax);
-
-      nir_def *node_type = nir_iand_imm(b, bvh_node, 3);
       nir_push_if(b, nir_uge_imm(b, node_type, lvp_bvh_node_internal));
       {
          nir_push_if(b, nir_uge_imm(b, node_type, lvp_bvh_node_instance));
