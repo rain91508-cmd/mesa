@@ -735,7 +735,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_VS_STACK_FLOOR;
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_VS_STACK_FLOOR);
+                                              LP_LGPU_VS_STACK_FLOOR,
+                                              LP_LGPU_WARP_WIDTH);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: VS stack arena allocation failed\n");
       return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,

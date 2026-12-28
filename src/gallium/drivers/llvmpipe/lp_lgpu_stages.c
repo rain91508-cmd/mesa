@@ -71,14 +71,15 @@ static _Thread_local uint8_t *lp_lgpu_stage_stack;
 static _Thread_local size_t lp_lgpu_stage_stack_cap; /* bytes */
 
 uint8_t *
-lp_lgpu_stage_stack_arena(size_t stack_per_lane, size_t floor_per_lane)
+lp_lgpu_stage_stack_arena(size_t stack_per_lane, size_t floor_per_lane,
+                          unsigned lanes)
 {
-   const size_t need = LP_LGPU_WARP_WIDTH * stack_per_lane;
+   const size_t need = (size_t)lanes * stack_per_lane;
    if (lp_lgpu_stage_stack && lp_lgpu_stage_stack_cap >= need)
       return lp_lgpu_stage_stack;
    size_t cap = lp_lgpu_stage_stack_cap
                    ? lp_lgpu_stage_stack_cap
-                   : LP_LGPU_WARP_WIDTH * floor_per_lane;
+                   : (size_t)lanes * floor_per_lane;
    while (cap < need)
       cap *= 2;
    uint8_t *arena = aligned_alloc(16, cap);
@@ -700,7 +701,8 @@ lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_TES_STACK_FLOOR;
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_TES_STACK_FLOOR);
+                                              LP_LGPU_TES_STACK_FLOOR,
+                                              LP_LGPU_WARP_WIDTH);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: TES stack arena allocation failed\n");
       return lp_lgpu_tes_fallback(resources, prog, inputs, io, prim_id,
@@ -1294,7 +1296,8 @@ lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_TCS_STACK_FLOOR;
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_TCS_STACK_FLOOR);
+                                              LP_LGPU_TCS_STACK_FLOOR,
+                                              LP_LGPU_WARP_WIDTH);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: TCS stack arena allocation failed\n");
       return lp_lgpu_tcs_fallback(resources, prog, inputs, outputs,
@@ -1881,7 +1884,7 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
                     unsigned view_id)
 {
    const struct lp_lgpu_program *prog = lp_lgpu_gs_prog;
-   if (!prog || prog->frame_size > LP_LGPU_VS_FRAME_MAX ||
+   if (!prog || prog->frame_size > LP_LGPU_GS_FRAME_MAX ||
        prog->nr_input_slots > LP_LGPU_GS_MAX_SLOTS ||
        prog->nr_output_slots > LP_LGPU_GS_MAX_SLOTS ||
        prog->gs_max_output_vertices == 0 ||
@@ -1907,7 +1910,8 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_GS_STACK_FLOOR;
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_GS_STACK_FLOOR);
+                                              LP_LGPU_GS_STACK_FLOOR,
+                                              LP_LGPU_GS_LANES);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: GS stack arena allocation failed\n");
       return lp_lgpu_gs_fallback(context, resources, prog, inputs,
@@ -2003,7 +2007,7 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
    const uint32_t params_gpu =
       lp_lgpu_launch_add(lr, params, sizeof(params));
    const uint32_t stack_gpu = lp_lgpu_launch_add(
-      lr, stack, LP_LGPU_WARP_WIDTH * stack_per_lane);
+      lr, stack, LP_LGPU_GS_LANES * stack_per_lane);
    const uint32_t buf_gpu =
       lp_lgpu_launch_add(lr, buf, LP_LGPU_GS_LANES * lane_bytes);
    if (!params_gpu || !stack_gpu || !buf_gpu) {

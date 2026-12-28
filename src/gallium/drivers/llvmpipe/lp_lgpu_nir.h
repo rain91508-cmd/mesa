@@ -87,6 +87,24 @@ struct lp_lgpu_tex_slot {
    bool is_dynamic;
    uint32_t dyn_stride;
    uint32_t dyn_count;
+   /* Canonical wide dynamic slot (binding_model task family):
+    * allocated only when the program's exact dynamic/static
+    * handle identities exceed the param-area slot cap.  Several
+    * count==0 dynamic chains of one (cbuf, kind, storage form,
+    * stride) whose constant offsets differ by whole strides --
+    * the descriptorset_random shape, one shifted chain per
+    * descriptor access -- merge into one slot whose offset is
+    * the shared residue (offset % stride); each handle def
+    * carries its constant element bias (offset / stride) into
+    * the index arithmetic, so the published run is addressed
+    * exactly as the shader's address arithmetic addresses the
+    * set.  The builder resolves the run wide: every compatible
+    * extent of the set clusters into the guard bound, gap and
+    * other-kind positions publish the null entry, and kind
+    * validation still gates every dereference.  Declared-count
+    * chains never merge: their guard is the declared array
+    * size, which a shifted bias would falsify. */
+   bool dyn_wide;
    /* Index-keyed slot (gates item 9, ruling A, 2026-12-16): the
     * slot names a texture / sampler UNIT of the launch's bound
     * state, not a descriptor in a constant buffer.  Allocated
@@ -197,6 +215,19 @@ struct lp_lgpu_as_slot {
  * threads that run such a program. */
 #define LP_LGPU_FS_FRAME_MAX (512 * 1024)
 #define LP_LGPU_VS_FRAME_MAX (512 * 1024)
+/* GS frame cap (binding_model fallback family, 2026-12-27):
+ * the descriptor-buffer multiple/push geometry programs
+ * measure 607-1076 KiB frames (the same unrolled descriptor
+ * access the frag/vert forms measure at ~310-375 KiB, widened
+ * by per-vertex input carriage and the giant-block FastISel
+ * form's uncoalesced cross-block slots), past the 512 KiB
+ * record-graphics bound. The GS shim provisions its stack
+ * arena from the measured frame for its 4 lanes only
+ * (lp_lgpu_stages.c), so a 2 MiB cap retains at most
+ * 4 x 2 MiB = 8 MiB per thread, only on threads running such
+ * a program -- less than the FS/VS worst case above. VS/TES/
+ * TCS keep the 512 KiB bound: their arenas are warp-wide. */
+#define LP_LGPU_GS_FRAME_MAX (2 * 1024 * 1024)
 
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
