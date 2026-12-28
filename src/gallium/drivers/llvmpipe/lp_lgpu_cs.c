@@ -674,6 +674,11 @@ lp_lgpu_cs_func(const void *prog_,
       w->stack_gpu_base = stacks_gpu + (uint32_t)wi *
                           LP_LGPU_WARP_WIDTH * (uint32_t)stack_per_lane;
       w->stack_stride = (uint32_t)stack_per_lane;
+      w->local_stack_addr = w->stack_gpu_base;
+      w->local_stack_host = stacks + (size_t)wi *
+                             LP_LGPU_WARP_WIDTH * stack_per_lane;
+      w->local_stack_size =
+         (uint32_t)(LP_LGPU_WARP_WIDTH * stack_per_lane);
       w->csr_read = lp_lgpu_cs_csr_read;
       w->csr_opaque = c;
       w->atomic_op = lp_lgpu_host_atomic;

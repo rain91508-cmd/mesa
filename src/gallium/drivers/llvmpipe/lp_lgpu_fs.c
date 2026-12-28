@@ -3382,10 +3382,20 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
        * mask are born dead (helpers): they run data flow (interp,
        * tex — quad derivatives need their true coords) but have
        * no side effects. The commit loop below still gates on the
-       * iteration mask. */
-      w.initial_mask = 0xFFFF;
-      w.initial_dead = (~iter_mask) & 0xFFFF;
-      w.group_include_dead = prog->fs_require_full_quads;
+       * iteration mask. A helper-free program (translator scan:
+       * no live lane can observe a helper) launches only the
+       * coverage lanes: the commit, invocation count and ZS
+       * masks are all iteration-mask based, so the unlaunched
+       * lanes' absence is unobservable by construction. */
+      if (prog->fs_helper_free) {
+         w.initial_mask = iter_mask;
+         w.initial_dead = 0;
+         w.group_include_dead = false;
+      } else {
+         w.initial_mask = 0xFFFF;
+         w.initial_dead = (~iter_mask) & 0xFFFF;
+         w.group_include_dead = prog->fs_require_full_quads;
+      }
       w.trace_op = lp_lgpu_fs_trace_op;
       w.trace_opaque = NULL;
       if (prog->uses_textures) {
@@ -3407,6 +3417,10 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
       w.stack_stride = (uint32_t)stack_stride;
+      w.local_stack_addr = stack_gpu;
+      w.local_stack_host = stack_arena;
+      w.local_stack_size =
+         (uint32_t)(LP_LGPU_WARP_WIDTH * stack_stride);
       w.interp_a0 = coef_a0;
       w.interp_dadx = coef_dadx;
       w.interp_dady = coef_dady;

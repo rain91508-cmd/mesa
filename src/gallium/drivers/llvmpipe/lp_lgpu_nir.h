@@ -284,6 +284,14 @@ struct lp_lgpu_program {
     * group_op_mask_vec returns the helper-inclusive mask), so
     * the FS shim launches the warp in group-include-dead mode. */
    bool fs_require_full_quads;
+   /* FS: no live lane can observe a helper lane (translator scan,
+    * lgpu_fs_helper_free_scan): no subgroup/quad/derivative op, no
+    * memory write, atomic, barrier or interlock, and every
+    * implicit-derivative tex form's coordinates are convergent or
+    * flat-derived (zero quad derivative either way). The FS shim
+    * launches only the coverage lanes for such a program instead
+    * of the full 16-lane stamp with born-dead helpers. */
+   bool fs_helper_free;
    /* Set by a shim the first time it refuses to publish this
     * program for a launch (kind=publish accounting emitted once). */
    bool publish_declined_reported;

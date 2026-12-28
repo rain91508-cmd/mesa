@@ -1023,6 +1023,10 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
       w.stack_stride = (uint32_t)stack_per_lane;
+      w.local_stack_addr = stack_gpu;
+      w.local_stack_host = stack;
+      w.local_stack_size =
+         (uint32_t)(LP_LGPU_WARP_WIDTH * stack_per_lane);
       if (prog->uses_textures) {
          w.tex_op = lp_lgpu_tex_op;
          w.tex_opaque = tex_ctx;

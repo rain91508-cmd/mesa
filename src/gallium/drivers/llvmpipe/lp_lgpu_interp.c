@@ -118,20 +118,40 @@ sext(uint64_t v, unsigned bits)
  * maps to the shim's scratch buffer; any other address must fall
  * inside one registered region. Returns NULL for an unmapped
  * address (the caller records the clean fault). */
-static const uint8_t *
+static inline const uint8_t *
 translate(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size)
 {
+   if (w->local_stack_size) {
+      const uint32_t off = addr - w->local_stack_addr;
+      if (off < w->local_stack_size &&
+          size <= w->local_stack_size - off)
+         return w->local_stack_host + off;
+   }
    if (addr >= LP_LGPU_SLM_APERTURE_BASE && w->slm) {
       const uint32_t off = addr - LP_LGPU_SLM_APERTURE_BASE;
       if (off < w->slm_size && size <= w->slm_size - off)
          return w->slm + off;
       return NULL;
    }
-   if (w->region_cache >= 0 && (unsigned)w->region_cache < w->nr_regions) {
-      const struct lp_lgpu_region *r = &w->regions[w->region_cache];
-      const uint32_t off = addr - r->base;
-      if (off < r->size && size <= r->size - off)
-         return r->host + off;
+   {
+      const int cache[4] = { w->region_cache, w->region_cache2[0],
+                             w->region_cache2[1], w->region_cache2[2] };
+      for (unsigned ci = 0; ci < 4; ci++) {
+         if (cache[ci] < 0 || (unsigned)cache[ci] >= w->nr_regions)
+            continue;
+         const struct lp_lgpu_region *r = &w->regions[cache[ci]];
+         const uint32_t off = addr - r->base;
+         if (off < r->size && size <= r->size - off) {
+            if (ci) {
+               /* Promote to the head slot, shifting the rest. */
+               w->region_cache2[2] = w->region_cache2[1];
+               w->region_cache2[1] = w->region_cache2[0];
+               w->region_cache2[0] = w->region_cache;
+               w->region_cache = cache[ci];
+            }
+            return r->host + off;
+         }
+      }
    }
    /* The table is sorted by base (the registry appends in
     * bump-allocation order): binary-search for the last region
@@ -148,6 +168,9 @@ translate(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size)
       const struct lp_lgpu_region *r = &w->regions[lo - 1];
       const uint32_t off = addr - r->base;
       if (off < r->size && size <= r->size - off) {
+         w->region_cache2[2] = w->region_cache2[1];
+         w->region_cache2[1] = w->region_cache2[0];
+         w->region_cache2[0] = w->region_cache;
          w->region_cache = (int)(lo - 1);
          return r->host + off;
       }
@@ -161,6 +184,9 @@ translate(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size)
       const struct lp_lgpu_region *r = &w->regions[i];
       const uint32_t off = addr - r->base;
       if (off < r->size && size <= r->size - off) {
+         w->region_cache2[2] = w->region_cache2[1];
+         w->region_cache2[1] = w->region_cache2[0];
+         w->region_cache2[0] = w->region_cache;
          w->region_cache = (int)i;
          return r->host + off;
       }
@@ -188,7 +214,7 @@ mem_check(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
    return false;
 }
 
-static bool
+static inline bool
 load_mem(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
          bool sign_extend, bool lane_dead, uint32_t *out)
 {
@@ -226,7 +252,7 @@ load_mem(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
    return true;
 }
 
-static bool
+static inline bool
 store_mem(struct lp_lgpu_warp_state *w, uint32_t addr, uint32_t v,
           unsigned size)
 {
@@ -250,7 +276,7 @@ store_mem(struct lp_lgpu_warp_state *w, uint32_t addr, uint32_t v,
  * gate defect: born-dead helper lanes computed on stale stack
  * slots). The geometry comes from the warp state -- whatever
  * arena the shim provisioned -- never a hard-coded size. */
-static bool
+static inline bool
 in_own_stack(struct lp_lgpu_warp_state *w, unsigned lane,
              uint32_t addr, unsigned size)
 {
@@ -1121,19 +1147,28 @@ spr_load_lane(struct lp_lgpu_warp_state *w, unsigned l)
       w->x[l][8 + i] = w->spr[l][b * 8 + i];
 }
 
+/* Flush/sync cover the active lanes only (RFI cut): an inactive
+ * lane's x window is untouched while it is inactive and its spr
+ * banks are written only for participating lanes, so its cache
+ * stays the mapped banks' value and the stale spr copy is
+ * reconciled by the flush at the first tex/push/pop point after
+ * it reactivates. Warp-wide forms copied 32 lanes x 24 words on
+ * every tex op of a one-live-lane stamp. */
 static void
-spr_flush_warp(struct lp_lgpu_warp_state *w)
+spr_flush_warp(struct lp_lgpu_warp_state *w, uint32_t active)
 {
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++)
-      spr_flush_lane(w, l);
+   for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+      spr_flush_lane(w, __builtin_ctz(lane_m));
 }
 
 static void
-spr_sync_bank(struct lp_lgpu_warp_state *w, unsigned bank)
+spr_sync_bank(struct lp_lgpu_warp_state *w, unsigned bank,
+              uint32_t active)
 {
    if (bank >= LP_LGPU_SPR_BANKS)
       return;
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
+   for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+      const unsigned l = __builtin_ctz(lane_m);
       const unsigned b = w->spr_base[l];
       if (bank < b || bank > b + 2)
          continue;
@@ -1210,7 +1245,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
        * merge, loop-exit or loop-header point named by the stack
        * (process_arrival switches sides, parks escaped lanes, or
        * releases parked lanes; re-check at the resulting PC). */
-      {
+      if (sp) {
          const int arrived = process_arrival(stack, &sp, &active,
                                              exited, &pc);
          if (arrived < 0) {
@@ -1251,8 +1286,6 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       }
 
       const uint32_t insn = prog[pc / 4];
-      w->exec_pc = pc;
-      w->fault_word = insn;
       const uint32_t opcode = insn & 0x7F;
       const unsigned rd = (insn >> 7) & 0x1F;
       const unsigned f3 = (insn >> 12) & 0x7;
@@ -1263,23 +1296,20 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
 
       switch (opcode) {
       case 0x37: /* LUI */
-         for (unsigned l = 0; l < 32; l++)
-            if (active & (1u << l))
-               w->x[l][rd] = insn & 0xFFFFF000u;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+               w->x[__builtin_ctz(lane_m)][rd] = insn & 0xFFFFF000u;
          break;
       case 0x17: /* AUIPC */
-         for (unsigned l = 0; l < 32; l++)
-            if (active & (1u << l))
-               w->x[l][rd] = pc + (insn & 0xFFFFF000u);
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+               w->x[__builtin_ctz(lane_m)][rd] = pc + (insn & 0xFFFFF000u);
          break;
       case 0x6F: { /* JAL */
          const int64_t off = sext((((insn >> 31) & 1) << 20) |
                                   (((insn >> 12) & 0xFF) << 12) |
                                   (((insn >> 20) & 1) << 11) |
                                   (((insn >> 21) & 0x3FF) << 1), 21);
-         for (unsigned l = 0; l < 32; l++)
-            if (active & (1u << l))
-               w->x[l][rd] = pc + 4;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+               w->x[__builtin_ctz(lane_m)][rd] = pc + 4;
          next_pc = (uint32_t)(pc + off);
          /* Helper-only loop continuation ends the loop: native
           * gallivm's loop-end condition is (exec mask AND
@@ -1301,9 +1331,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          const int64_t imm = sext(insn >> 20, 12);
          uint32_t target = 0;
          bool first = true;
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             const uint32_t t = (w->x[l][rs1] + (uint32_t)imm) & ~1u;
             if (first) {
                target = t;
@@ -1312,17 +1341,15 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                FAULT(); /* divergent indirect jump: not in the S1 subset */
             }
          }
-         for (unsigned l = 0; l < 32; l++)
-            if (active & (1u << l))
-               w->x[l][rd] = pc + 4;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+               w->x[__builtin_ctz(lane_m)][rd] = pc + 4;
          next_pc = target;
          break;
       }
       case 0x63: { /* conditional branches */
          uint32_t taken = 0;
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             const uint32_t a = w->x[l][rs1], b = w->x[l][rs2];
             bool cond;
             switch (f3) {
@@ -1420,9 +1447,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          case 6: size = 4; sign = false; break;
          default: FAULT();
          }
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             uint32_t v;
             if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, size, sign,
                           (dead >> l) & 1, &v))
@@ -1440,9 +1466,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          case 2: size = 4; break;
          default: FAULT();
          }
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
             if (!(killed & (1u << l)) || in_own_stack(w, l, addr, size))
                if (!store_mem(w, addr, w->x[l][rs2], size))
@@ -1455,9 +1480,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                     * an even-odd pair) */
          const int64_t imm = sext(insn >> 20, 12);
          if (f3 == 1) {
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                uint32_t v;
                if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 2, false,
                              (dead >> l) & 1, &v))
@@ -1465,9 +1489,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                w->x[l][rd] = 0xFFFF0000u | v;
             }
          } else if (f3 == 2) {
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                uint32_t v;
                if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false,
                              (dead >> l) & 1, &v))
@@ -1477,9 +1500,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          } else if (f3 == 3) {
             if (rd & 1)
                FAULT(); /* Zdinx pair base must be even */
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                uint32_t lo, hi;
                if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false,
                              (dead >> l) & 1, &lo) ||
@@ -1498,9 +1520,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          const int64_t imm = sext(((insn >> 25) << 5) | ((insn >> 7) & 0x1F), 12);
          if (f3 == 1 || f3 == 2) {
             const unsigned size = f3 == 1 ? 2 : 4;
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
                if (!(killed & (1u << l)) || in_own_stack(w, l, addr, size))
                   if (!store_mem(w, addr, w->x[l][rs2], size))
@@ -1509,9 +1530,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          } else if (f3 == 3) {
             if (rs2 & 1)
                FAULT();
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
                if (!(killed & (1u << l)) || in_own_stack(w, l, addr, 8)) {
                   if (!store_mem(w, addr, w->x[l][rs2], 4) ||
@@ -1528,9 +1548,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          FAULT();
       case 0x13: { /* OP-IMM */
          const uint32_t imm = (uint32_t)sext(insn >> 20, 12);
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             const uint32_t a = w->x[l][rs1];
             uint32_t r;
             switch (f3) {
@@ -1565,9 +1584,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       case 0x3B: /* OP-32 does not exist on RV32 */
          FAULT();
       case 0x33: { /* OP */
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             const uint32_t a = w->x[l][rs1], b = w->x[l][rs2];
             uint32_t r;
             if (f7 == 0x01) { /* M extension */
@@ -1653,9 +1671,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             FAULT(); /* Zacas .D operands are even-odd pairs */
          if (!w->atomic_op)
             FAULT();
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             const uint32_t addr = w->x[l][rs1];
             uint64_t old;
             if (killed & (1u << l)) {
@@ -1710,9 +1727,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                     * cross-file forms do not exist under Zfinx (a
                     * bitcast is a register move) and fault. */
          const unsigned rs2f = (insn >> 20) & 0x1F;
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             const uint32_t xa = w->x[l][rs1], xb = w->x[l][rs2];
 #define LGPU_PAIR(r) (w->x[l][r] | ((uint64_t)w->x[l][(r) + 1] << 32))
 /* SETPAIR must evaluate v exactly once: several call sites pass
@@ -1952,9 +1968,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             FAULT();
          if (fmt == 1 && ((rd | rs1 | rs2 | rs3) & 1))
             FAULT();
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             if (fmt == 0) {
                const float a = ftz_s(f32_of(w->x[l][rs1]));
                const float b = ftz_s(f32_of(w->x[l][rs2]));
@@ -2009,9 +2024,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             FAULT();
          if (!w->csr_read)
             FAULT();
-         for (unsigned l = 0; l < 32; l++) {
-            if (!(active & (1u << l)))
-               continue;
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
             uint64_t v;
             if (csr == LGPU_CSR_SPRMAP) {
                /* Landing 3: the mapping CSR is warp state, not
@@ -2158,21 +2172,18 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (!w->group_include_dead)
                group &= ~dead;
             if (f3 == LGPU_MASK_F3_ACTIVEMASK) {
-               for (unsigned l = 0; l < 32; l++)
-                  if (active & (1u << l))
-                     w->x[l][rd] = active;
+               for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+                     w->x[__builtin_ctz(lane_m)][rd] = active;
             } else if (f3 == LGPU_MASK_F3_GROUPMASK) {
-               for (unsigned l = 0; l < 32; l++)
-                  if (active & (1u << l))
-                     w->x[l][rd] = group;
+               for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+                     w->x[__builtin_ctz(lane_m)][rd] = group;
             } else if (f3 == LGPU_MASK_F3_BALLOT) {
                uint32_t m = 0;
                for (unsigned l = 0; l < 32; l++)
                   if ((group & (1u << l)) && w->x[l][rs1] != 0)
                      m |= 1u << l;
-               for (unsigned l = 0; l < 32; l++)
-                  if (active & (1u << l))
-                     w->x[l][rd] = m;
+               for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+                     w->x[__builtin_ctz(lane_m)][rd] = m;
             } else if (f3 == LGPU_MASK_F3_VOTE_ALL ||
                        f3 == LGPU_MASK_F3_VOTE_ANY ||
                        f3 == LGPU_MASK_F3_VOTE_UNI) {
@@ -2187,9 +2198,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                      : (f3 == LGPU_MASK_F3_VOTE_ANY)
                            ? (uint64_t)any_t
                            : (uint64_t)!(any_t && any_f);
-               for (unsigned l = 0; l < 32; l++)
-                  if (active & (1u << l))
-                     w->x[l][rd] = r;
+               for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+                     w->x[__builtin_ctz(lane_m)][rd] = r;
             } else {
                FAULT();
             }
@@ -2205,9 +2215,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             uint32_t snap[32];
             for (unsigned l = 0; l < 32; l++)
                snap[l] = w->x[l][rs1];
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                const uint32_t sel = w->x[l][rs2];
                unsigned src;
                if (f7 == LGPU_SHFL_IDX_FUNCT7) {
@@ -2229,9 +2238,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * dead (killed) lanes still evaluate. */
             if (f3 != 0 || rs2 != 0)
                FAULT();
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                const float a = f32_of(w->x[l][rs1]);
                float r;
                switch (f7) {
@@ -2282,9 +2290,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                  (mode & LGPU_INTERP_MODE_CENTROID)) ||
                 attr >= w->interp_channels || !w->interp_a0)
                FAULT();
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                float v;
                if (mode & LGPU_INTERP_MODE_FLAT) {
                   v = w->interp_a0[attr];
@@ -2386,9 +2393,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             if (aux & LGPU_SPRS_AUX_WAIT)
                for (unsigned b = base; b < base + 3; b++)
                   w->spr_busy &= ~(1u << b);
-            for (unsigned l = 0; l < 32; l++) {
-               if (!(active & (1u << l)))
-                  continue;
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                spr_flush_lane(w, l);
                w->spr_base[l] = (uint8_t)base;
                spr_load_lane(w, l);
@@ -2416,9 +2422,10 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * overwrites it; reconcile the window caches on
              * both sides (flush warp-wide, reload the
              * participating lanes). */
-            spr_flush_warp(w);
+            spr_flush_warp(w, active);
             const uint32_t part = active & ~dead & ~exited;
-            for (unsigned l = 0; l < 32; l++) {
+            for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                if (!(part & (1u << l)))
                   continue;
                uint32_t sp = w->x[l][2];
@@ -2443,7 +2450,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                   w->x[l][2] = sp + 32 * nbanks;
                }
             }
-            for (unsigned l = 0; l < 32; l++) {
+            for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                if (!(part & (1u << l)))
                   continue;
                spr_load_lane(w, l);
@@ -2494,12 +2502,12 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * (its dst_bank field carries the result register
              * number, not a bank), and a bank sync could
              * overwrite a just-written result pair. */
-            spr_flush_warp(w);
+            spr_flush_warp(w, active);
             if (!w->tex_op(w->tex_opaque, w, &op))
                FAULT();
             if (op.group != LGPU_DQUERY_FUNCT5) {
-               spr_sync_bank(w, op.dst_bank);
-               spr_sync_bank(w, op.dst_bank + 1);
+               spr_sync_bank(w, op.dst_bank, active);
+               spr_sync_bank(w, op.dst_bank + 1, active);
             }
             break;
          }
@@ -2526,7 +2534,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             const unsigned fb = rd; /* x-register base in the rd field */
             if (fb + 3 > 31)
                FAULT();
-            for (unsigned l = 0; l < 32; l++) {
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                if (!(active & (1u << l)) || (dead & (1u << l)))
                   continue;
                const uint32_t rt = w->x[l][rs1];
@@ -2539,7 +2548,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                w->rt_written[rt] |= 1u << l;
             }
          } else if (f3 == ZWRITE_FUNCT3) {
-            for (unsigned l = 0; l < 32; l++) {
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                if (!(active & (1u << l)) || (dead & (1u << l)))
                   continue;
                const uint32_t bits = w->x[l][rd];
@@ -2553,7 +2563,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * as the reference for both faces. The recorded value
              * is masked to 8 bits -- the S8 max mask the native
              * path ANDs the shader value with (lp_state_fs.c). */
-            for (unsigned l = 0; l < 32; l++) {
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                if (!(active & (1u << l)) || (dead & (1u << l)))
                   continue;
                w->stencil_value[l] = w->x[l][rd] & 0xFFu;
@@ -2568,7 +2579,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
              * word; the FS shim ANDs the recorded words into the
              * commit coverage. An out-of-range word index faults,
              * as an out-of-range rtwrite target does. */
-            for (unsigned l = 0; l < 32; l++) {
+            for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
                if (!(active & (1u << l)) || (dead & (1u << l)))
                   continue;
                const uint32_t word = w->x[l][rs1];
@@ -2607,9 +2619,15 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          FAULT();
       }
 
-      /* x0 is hardwired to zero. */
-      for (unsigned l = 0; l < 32; l++)
-         w->x[l][0] = 0;
+      /* x0 is hardwired to zero. Active lanes only, and only
+       * when the form names rd = x0 (RFI cut): every write path
+       * in this loop writes participating lanes through the rd
+       * field (the spr window is x8..x31), and the warp state
+       * starts zeroed, so no other lane's x0 can be nonzero.
+       * The warp-wide form wrote 32 words on every step. */
+      if (rd == 0)
+         for (uint32_t lane_m = active; lane_m; lane_m &= lane_m - 1)
+            w->x[__builtin_ctz(lane_m)][0] = 0;
       pc = next_pc;
    }
 #undef FAULT

@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "compiler/shader_enums.h"
 #include "util/format/u_format.h"
 #include "util/os_misc.h"
 #include "util/u_pointer.h"
@@ -56,6 +57,12 @@ struct lp_lgpu_tex_entry {
    lp_lgpu_sample_fn fn;
    struct gallivm_state *gallivm; /* kept alive for the JIT code */
    uint64_t last_use;
+   /* Held references (RFI cut): an entry with refs > 0 is never
+    * evicted, so a fn cached by a launch ctx stays alive for the
+    * launch. in_cache is false for a heap entry built when every
+    * cache slot was referenced; its last put destroys it. */
+   unsigned refs;
+   bool in_cache;
 };
 
 static pthread_mutex_t lp_lgpu_tex_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -335,50 +342,93 @@ lp_lgpu_tex_build(const struct lp_static_texture_state *tex_state,
 }
 
 lp_lgpu_sample_fn
-lp_lgpu_tex_get_fn(const struct lp_static_texture_state *tex_state,
-                   const struct lp_static_sampler_state *samp_state,
-                   unsigned sample_key, unsigned tex_unit, unsigned samp_unit)
+lp_lgpu_tex_get_fn_ref(const struct lp_static_texture_state *tex_state,
+                       const struct lp_static_sampler_state *samp_state,
+                       unsigned sample_key, unsigned tex_unit,
+                       unsigned samp_unit, void **ref_out)
 {
+   *ref_out = NULL;
    pthread_mutex_lock(&lp_lgpu_tex_lock);
    for (unsigned i = 0; i < lp_lgpu_tex_cache_nr; i++) {
       struct lp_lgpu_tex_entry *e = &lp_lgpu_tex_cache[i];
-      if (e->sample_key == sample_key && e->tex_unit == tex_unit &&
-          e->samp_unit == samp_unit &&
+      if (e->fn && e->sample_key == sample_key &&
+          e->tex_unit == tex_unit && e->samp_unit == samp_unit &&
           !memcmp(&e->tex_state, tex_state, sizeof(*tex_state)) &&
           !memcmp(&e->samp_state, samp_state, sizeof(*samp_state))) {
-         lp_lgpu_sample_fn fn = e->fn;
+         e->refs++;
          e->last_use = ++lp_lgpu_tex_tick;
+         *ref_out = e;
+         lp_lgpu_sample_fn fn = e->fn;
          pthread_mutex_unlock(&lp_lgpu_tex_lock);
          return fn;
       }
    }
-   struct lp_lgpu_tex_entry *slot;
-   if (lp_lgpu_tex_cache_nr >= LP_LGPU_TEX_CACHE_SIZE) {
-      slot = &lp_lgpu_tex_cache[0];
-      for (unsigned i = 1; i < lp_lgpu_tex_cache_nr; i++)
-         if (lp_lgpu_tex_cache[i].last_use < slot->last_use)
-            slot = &lp_lgpu_tex_cache[i];
-      gallivm_destroy(slot->gallivm);
-   } else {
+   struct lp_lgpu_tex_entry *slot = NULL;
+   bool fresh_slot = false;
+   if (lp_lgpu_tex_cache_nr < LP_LGPU_TEX_CACHE_SIZE) {
       slot = &lp_lgpu_tex_cache[lp_lgpu_tex_cache_nr++];
+      fresh_slot = true;
+   } else {
+      for (unsigned i = 0; i < lp_lgpu_tex_cache_nr; i++) {
+         struct lp_lgpu_tex_entry *e = &lp_lgpu_tex_cache[i];
+         if (!e->refs && (!slot || e->last_use < slot->last_use))
+            slot = e;
+      }
+      if (slot)
+         gallivm_destroy(slot->gallivm);
+      else
+         slot = calloc(1, sizeof(*slot));
+   }
+   if (!slot) {
+      pthread_mutex_unlock(&lp_lgpu_tex_lock);
+      return NULL;
    }
    struct gallivm_state *gallivm = NULL;
    lp_lgpu_sample_fn fn =
       lp_lgpu_tex_build(tex_state, samp_state, sample_key, tex_unit,
                         samp_unit, &gallivm);
-   if (fn) {
-      struct lp_lgpu_tex_entry *e = slot;
-      e->tex_state = *tex_state;
-      e->samp_state = *samp_state;
-      e->sample_key = sample_key;
-      e->tex_unit = tex_unit;
-      e->samp_unit = samp_unit;
-      e->fn = fn;
-      e->gallivm = gallivm;
-      e->last_use = ++lp_lgpu_tex_tick;
+   if (!fn) {
+      if (fresh_slot)
+         lp_lgpu_tex_cache_nr--;
+      else if (slot->in_cache) {
+         slot->fn = NULL;
+         slot->gallivm = NULL;
+      } else
+         free(slot);
+      pthread_mutex_unlock(&lp_lgpu_tex_lock);
+      return NULL;
    }
+   slot->tex_state = *tex_state;
+   slot->samp_state = *samp_state;
+   slot->sample_key = sample_key;
+   slot->tex_unit = tex_unit;
+   slot->samp_unit = samp_unit;
+   slot->fn = fn;
+   slot->gallivm = gallivm;
+   slot->last_use = ++lp_lgpu_tex_tick;
+   slot->refs = 1;
+   slot->in_cache = fresh_slot || slot->in_cache ||
+                    (slot >= lp_lgpu_tex_cache &&
+                     slot < lp_lgpu_tex_cache + LP_LGPU_TEX_CACHE_SIZE);
+   *ref_out = slot;
    pthread_mutex_unlock(&lp_lgpu_tex_lock);
    return fn;
+}
+
+void
+lp_lgpu_tex_put_fn_ref(void *ref)
+{
+   if (!ref)
+      return;
+   struct lp_lgpu_tex_entry *e = ref;
+   pthread_mutex_lock(&lp_lgpu_tex_lock);
+   if (e->refs)
+      e->refs--;
+   if (!e->refs && !e->in_cache) {
+      gallivm_destroy(e->gallivm);
+      free(e);
+   }
+   pthread_mutex_unlock(&lp_lgpu_tex_lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -623,11 +673,11 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
                   struct lp_lgpu_warp_state *w,
                   const struct lp_lgpu_tex_op *op)
 {
+   memset(ctx->memo, 0, sizeof(ctx->memo));
    const unsigned bank = op->src_bank;
    const uint32_t part = op->active & ~op->dead & ~op->exited;
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
-      if (!(part & (1u << l)))
-         continue;
+   for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+      const unsigned l = __builtin_ctz(lane_m);
       const uint64_t img_h = w->x[l][op->rs1];
       if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
           img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
@@ -740,9 +790,8 @@ lp_lgpu_tex_fb_fetch(struct lp_lgpu_tex_ctx *ctx,
     * values feed the quad's data flow. Inactive and exited lanes
     * do not. */
    const uint32_t part = op->active & ~op->exited;
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
-      if (!(part & (1u << l)))
-         continue;
+   for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+      const unsigned l = __builtin_ctz(lane_m);
       const uint64_t img_h = w->x[l][op->rs1];
       if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
           img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
@@ -1090,6 +1139,7 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
                   struct lp_lgpu_warp_state *w,
                   const struct lp_lgpu_tex_op *op)
 {
+   memset(ctx->memo, 0, sizeof(ctx->memo));
    const unsigned bank = op->src_bank;
    const unsigned dbank = op->dst_bank;
    switch (op->funct3) {
@@ -1124,9 +1174,8 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
    }
    const uint32_t part = op->active & ~op->exited;
    const uint32_t writers = part & ~op->dead;
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
-      if (!(part & (1u << l)))
-         continue;
+   for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+      const unsigned l = __builtin_ctz(lane_m);
       uint64_t old_bits = 0;
       bool old_is64 = false;
       if (writers & (1u << l)) {
@@ -1283,9 +1332,8 @@ lp_lgpu_tex_load64(struct lp_lgpu_tex_ctx *ctx,
    const unsigned dbank = op->dst_bank;
    const bool sparse = op->group == LGPU_STEX_FUNCT5;
    const uint32_t part = op->active & ~op->exited;
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
-      if (!(part & (1u << l)))
-         continue;
+   for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+      const unsigned l = __builtin_ctz(lane_m);
       const uint64_t img_h = w->x[l][op->rs1];
       if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
           img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
@@ -1304,9 +1352,8 @@ lp_lgpu_tex_load64(struct lp_lgpu_tex_ctx *ctx,
          return true; /* not a 64-bit load: the sample path's op */
    }
    *serviced = true;
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
-      if (!(part & (1u << l)))
-         continue;
+   for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+      const unsigned l = __builtin_ctz(lane_m);
       const uint64_t img_h0 = w->x[l][op->rs1];
       const uint32_t entry0 = (uint32_t)(img_h0 / LGPU_IMG_DESC_SIZE);
       const struct lp_lgpu_img_desc *desc0 =
@@ -1466,9 +1513,8 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
        * past 65535 texels. aux must be 0 outside size32. */
       if (op->aux != 0 && f3 != LGPU_DQUERY_F3_SIZE32)
          return false;
-      for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
-         if (!(part & (1u << l)))
-            continue;
+      for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+         const unsigned l = __builtin_ctz(lane_m);
          const uint64_t img_h = w->x[l][op->rs1];
          if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
              img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
@@ -1648,11 +1694,13 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
       unsigned cmp_slot; /* SPR slot of the shadow comparator */
       unsigned minlod_slot; /* SPR slot of the min-lod operand */
       unsigned off_slot; /* SPR slot of offset component 0 */
+      uint32_t gkey;     /* resolved sample key (memo key) */
+      int memo_idx;      /* pending memo slot, -1 = none */
+      uint32_t memo_slots[12];
    } groups[LP_LGPU_WARP_WIDTH];
    unsigned nr_groups = 0;
-   for (unsigned l = 0; l < LP_LGPU_WARP_WIDTH; l++) {
-      if (!(part & (1u << l)))
-         continue;
+   for (uint32_t lane_m = part; lane_m; lane_m &= lane_m - 1) {
+      const unsigned l = __builtin_ctz(lane_m);
       const uint64_t img_h = w->x[l][op->rs1];
       if (img_h % LGPU_IMG_DESC_SIZE != 0 ||
           img_h + LGPU_IMG_DESC_SIZE > w->tex_img_table_bytes)
@@ -1842,19 +1890,113 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
          gkey |= LP_SAMPLER_MIN_LOD;
       if (is_lodq && groups[g].is_array)
          gkey |= LP_SAMPLER_HAS_LAYER;
-      groups[g].fn = lp_lgpu_tex_get_fn(
-         &funcs->state.static_state,
-         is_fetch ? &zero_samp_state
-                  : &ctx->samp_entry_static[groups[g].samp_entry],
-         gkey, 0, 0);
-      if (!groups[g].fn)
-         return false;
-      memset(&groups[g].local_res, 0, sizeof(groups[g].local_res));
+      groups[g].gkey = gkey;
+      groups[g].memo_idx = -1;
+      {
+         /* Per-launch fn cache (RFI cut): entry indices name this
+          * launch's descriptors, so (img, samp, key) identifies
+          * the static states exactly until the next table build
+          * clears the cache. A hit takes no global lock; the held
+          * reference keeps the JIT code alive across eviction. */
+         struct lp_lgpu_tex_fn_cache_entry *fc =
+            &ctx->fn_cache[(groups[g].img_entry * 2654435761u ^
+                            groups[g].samp_entry * 40503u ^ gkey) &
+                           (LP_LGPU_TEX_FN_CACHE - 1)];
+         if (fc->valid && fc->img_entry == groups[g].img_entry &&
+             fc->samp_entry == groups[g].samp_entry &&
+             fc->gkey == gkey) {
+            groups[g].fn = fc->fn;
+         } else {
+            void *ref = NULL;
+            groups[g].fn = lp_lgpu_tex_get_fn_ref(
+               &funcs->state.static_state,
+               is_fetch ? &zero_samp_state
+                        : &ctx->samp_entry_static[groups[g].samp_entry],
+               gkey, 0, 0, &ref);
+            if (!groups[g].fn)
+               return false;
+            if (fc->valid)
+               lp_lgpu_tex_put_fn_ref(fc->ref);
+            fc->img_entry = groups[g].img_entry;
+            fc->samp_entry = groups[g].samp_entry;
+            fc->gkey = gkey;
+            fc->fn = groups[g].fn;
+            fc->ref = ref;
+            fc->valid = true;
+         }
+      }
+      /* No whole-struct memset (RFI cut): lp_jit_resources is
+       * ~14 KiB of unit arrays and the wrapper is compiled for
+       * unit 0 only, so the service function reads exactly
+       * textures[0] and samplers[0] -- both assigned below. The
+       * memset was the largest single staging cost per tex op. */
       groups[g].local_res.textures[0] =
          ctx->img_entry_dyn[groups[g].img_entry];
       if (!is_fetch)
          groups[g].local_res.samplers[0] =
             ctx->samp_entry_jit[groups[g].samp_entry];
+   }
+
+   /* FS sample memo (see lp_lgpu_tex.h): uniform-operand groups
+    * only, so the recorded result is every lane's result and the
+    * implicit-derivative lod (zero derivative) is the same on a
+    * hit. A hit writes the destination bank exactly as the
+    * sample writeback would and empties the group. */
+   const bool memo_ok = !is_lodq && ctx->prog &&
+                        ctx->prog->stage == MESA_SHADER_FRAGMENT;
+   if (memo_ok) {
+      for (unsigned g = 0; g < nr_groups; g++) {
+         const unsigned nslots = groups[g].off_slot + 3;
+         if (nslots > 12 || !groups[g].lanes)
+            continue;
+         const unsigned first = __builtin_ctz(groups[g].lanes);
+         bool uniform = true;
+         for (uint32_t lane_m = groups[g].lanes & ~(1u << first);
+              lane_m && uniform; lane_m &= lane_m - 1) {
+            const unsigned l = __builtin_ctz(lane_m);
+            for (unsigned s2 = 0; s2 < nslots; s2++)
+               if (lp_lgpu_spr_rd(w, l, bank, s2) !=
+                   lp_lgpu_spr_rd(w, first, bank, s2)) {
+                  uniform = false;
+                  break;
+               }
+         }
+         if (!uniform)
+            continue;
+         uint32_t hash = groups[g].img_entry * 2654435761u ^
+                         groups[g].samp_entry * 40503u ^
+                         groups[g].gkey * 2246822519u;
+         for (unsigned s2 = 0; s2 < 12; s2++) {
+            groups[g].memo_slots[s2] = s2 < nslots
+               ? lp_lgpu_spr_rd(w, first, bank, s2) : 0;
+            hash ^= groups[g].memo_slots[s2] * 3266489917u;
+            hash = (hash << 13) | (hash >> 19);
+         }
+         const unsigned mi = hash & (LP_LGPU_TEX_MEMO - 1);
+         const uint32_t f3aux = (uint32_t)f3 |
+                                ((uint32_t)op->aux << 8) |
+                                ((uint32_t)sparse << 16) |
+                                ((uint32_t)is_fetch << 17);
+         if (ctx->memo[mi].valid &&
+             ctx->memo[mi].img_entry == groups[g].img_entry &&
+             ctx->memo[mi].samp_entry == groups[g].samp_entry &&
+             ctx->memo[mi].gkey == groups[g].gkey &&
+             ctx->memo[mi].f3aux == f3aux &&
+             !memcmp(ctx->memo[mi].slots, groups[g].memo_slots,
+                     sizeof(groups[g].memo_slots))) {
+            for (uint32_t lane_m = groups[g].lanes; lane_m;
+                 lane_m &= lane_m - 1) {
+               const unsigned l = __builtin_ctz(lane_m);
+               for (unsigned c = 0; c < 4; c++)
+                  lp_lgpu_spr_wr(w, l, dbank, c, ctx->memo[mi].out[c]);
+               if (sparse)
+                  lp_lgpu_spr_wr(w, l, dbank, 4, ctx->memo[mi].out[4]);
+            }
+            groups[g].lanes = 0;
+         } else {
+            groups[g].memo_idx = (int)mi;
+         }
+      }
    }
 
    /* Two blocks of 8 lanes; consecutive 4 lanes are one 2x2 quad in
@@ -1877,32 +2019,44 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
          _Alignas(32) int32_t offsets[3][8];
          _Alignas(32) int32_t ms_index[8];
          _Alignas(32) float out[5][8];
-         for (unsigned c = 0; c < 5; c++)
-            for (unsigned i = 0; i < 8; i++) {
-               const uint32_t bits = lp_lgpu_coord_row_bits(
-                  w, first, bank, c, groups[g].nspatial,
-                  groups[g].is_array, groups[g].layer_row,
-                  groups[g].shadow, groups[g].cmp_slot);
+         /* Replicate the first lane across the block (the
+          * derivative/gather neighbours), computing each scalar
+          * once (RFI cut: the replicated fill re-read the same
+          * spr slots 8x per row). Participating lanes overwrite
+          * their own column below. */
+         for (unsigned c = 0; c < 5; c++) {
+            const uint32_t bits = lp_lgpu_coord_row_bits(
+               w, first, bank, c, groups[g].nspatial,
+               groups[g].is_array, groups[g].layer_row,
+               groups[g].shadow, groups[g].cmp_slot);
+            for (unsigned i = 0; i < 8; i++)
                memcpy(&coords[c][i], &bits, 4);
-            }
-         for (unsigned i = 0; i < 8; i++) {
-            lod[i] = groups[g].ms || !has_lod
+         }
+         {
+            const float lod0 = groups[g].ms || !has_lod
                ? 0.0f
                : lp_lgpu_f32_from_bits(
                     lp_lgpu_spr_rd(w, first, bank, groups[g].lod_slot));
-            ms_index[i] = groups[g].ms
+            const int32_t ms0 = groups[g].ms
                ? (int32_t)lp_lgpu_spr_rd(w, first, bank,
                                          groups[g].lod_slot)
                : 0;
-            min_lod[i] = has_minlod
+            const float min_lod0 = has_minlod
                ? lp_lgpu_f32_from_bits(
                     lp_lgpu_spr_rd(w, first, bank,
                                    groups[g].minlod_slot))
                : 0.0f;
+            int32_t off0[3];
             for (unsigned c = 0; c < 3; c++)
-               offsets[c][i] =
-                  (int32_t)lp_lgpu_spr_rd(w, first, bank,
-                                          groups[g].off_slot + c);
+               off0[c] = (int32_t)lp_lgpu_spr_rd(
+                  w, first, bank, groups[g].off_slot + c);
+            for (unsigned i = 0; i < 8; i++) {
+               lod[i] = lod0;
+               ms_index[i] = ms0;
+               min_lod[i] = min_lod0;
+               for (unsigned c = 0; c < 3; c++)
+                  offsets[c][i] = off0[c];
+            }
          }
          for (unsigned i = 0; i < 8; i++) {
             if (!(block_lanes & (1u << i)))
@@ -1998,6 +2152,27 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
                }
             }
          }
+      }
+   }
+   if (memo_ok) {
+      for (unsigned g = 0; g < nr_groups; g++) {
+         if (groups[g].memo_idx < 0 || !groups[g].lanes)
+            continue;
+         const unsigned first = __builtin_ctz(groups[g].lanes);
+         const unsigned mi = (unsigned)groups[g].memo_idx;
+         ctx->memo[mi].img_entry = groups[g].img_entry;
+         ctx->memo[mi].samp_entry = groups[g].samp_entry;
+         ctx->memo[mi].gkey = groups[g].gkey;
+         ctx->memo[mi].f3aux = (uint32_t)f3 |
+                               ((uint32_t)op->aux << 8) |
+                               ((uint32_t)sparse << 16) |
+                               ((uint32_t)is_fetch << 17);
+         memcpy(ctx->memo[mi].slots, groups[g].memo_slots,
+                sizeof(groups[g].memo_slots));
+         for (unsigned c = 0; c < 5; c++)
+            ctx->memo[mi].out[c] =
+               lp_lgpu_spr_rd(w, first, dbank, c);
+         ctx->memo[mi].valid = true;
       }
    }
    return true;
@@ -2207,8 +2382,16 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          uint8_t *img_table, uint8_t *samp_table,
                          struct lp_lgpu_launch_regions *lr)
 {
-   memset(img_table, 0, LP_LGPU_TEX_IMG_TABLE_BYTES);
-   memset(samp_table, 0, LP_LGPU_TEX_SAMP_TABLE_BYTES);
+   memset(img_table, 0,
+          ctx->prev_img_table == img_table
+             ? (size_t)ctx->prev_nr_img_entries * LGPU_IMG_DESC_SIZE
+             : LP_LGPU_TEX_IMG_TABLE_BYTES);
+   memset(samp_table, 0,
+          ctx->prev_samp_table == samp_table
+             ? (size_t)ctx->prev_nr_samp_entries * LGPU_SAMP_DESC_SIZE
+             : LP_LGPU_TEX_SAMP_TABLE_BYTES);
+   ctx->prev_img_table = img_table;
+   ctx->prev_samp_table = samp_table;
    /* The ctx is thread-local reusable storage in the shims
     * (handle-chain admission: at 8192-entry capacity a fresh
     * calloc per launch/stamp dominates dispatch cost and a
@@ -2217,12 +2400,29 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
     * not unconditionally write. */
    ctx->nr_img_entries = 0;
    ctx->nr_samp_entries = 0;
+   memset(ctx->memo, 0, sizeof(ctx->memo));
+   for (unsigned i = 0; i < LP_LGPU_TEX_FN_CACHE; i++) {
+      if (ctx->fn_cache[i].valid) {
+         lp_lgpu_tex_put_fn_ref(ctx->fn_cache[i].ref);
+         ctx->fn_cache[i].valid = false;
+         ctx->fn_cache[i].ref = NULL;
+         ctx->fn_cache[i].fn = NULL;
+      }
+   }
    memset(ctx->img_entry_sparse_residency, 0,
-          sizeof(ctx->img_entry_sparse_residency));
+          ctx->prev_nr_img_entries *
+             sizeof(ctx->img_entry_sparse_residency[0]));
    memset(ctx->img_entry_sparse_3d, 0,
-          sizeof(ctx->img_entry_sparse_3d));
+          ctx->prev_nr_img_entries *
+             sizeof(ctx->img_entry_sparse_3d[0]));
    memset(ctx->img_entry_is_fetch, 0,
-          sizeof(ctx->img_entry_is_fetch));
+          ctx->prev_nr_img_entries *
+             sizeof(ctx->img_entry_is_fetch[0]));
+   /* Until this build succeeds, the recorded extent is the
+    * capacity: a failed build may have written any prefix, and
+    * the next build must zero all of it. */
+   ctx->prev_nr_img_entries = LP_LGPU_MAX_IMG_ENTRIES;
+   ctx->prev_nr_samp_entries = LP_LGPU_MAX_SAMP_ENTRIES;
    ctx->prog = prog;
    const uint32_t img_table_gpu =
       lp_lgpu_launch_add(lr, img_table, LP_LGPU_TEX_IMG_TABLE_BYTES);
@@ -3457,6 +3657,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
       samp_table_gpu;
    params[table_base_w + LGPU_PARAM_SAMP_TABLE_BYTES_W] =
       (uint32_t)ctx->nr_samp_entries * LGPU_SAMP_DESC_SIZE;
+   ctx->prev_nr_img_entries = ctx->nr_img_entries;
+   ctx->prev_nr_samp_entries = ctx->nr_samp_entries;
    if (lp_lgpu_debug_enabled()) {
       static bool tex_once;
       if (!tex_once) {

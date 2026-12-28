@@ -38,6 +38,7 @@
 #include <llvm-c/Target.h>
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Support.h>
+#include <llvm-c/Transforms/PassBuilder.h>
 
 /* Per-target init entry points (extern "C" in libLLVM). */
 void LLVMInitializeRISCVTargetInfo(void);
@@ -463,6 +464,14 @@ struct lgpu_xlate {
     * read_first_invocation step-cost bound reads it. */
    unsigned loop_depth;
    bool have_divergence;
+   /* FS helper-free launch bound (lgpu_fs_helper_free_scan). */
+   bool fs_helper_free;
+   /* The clone carried a collapsed nested RFI loop: the program
+    * is in the admission class the step-cost gate declined, so
+    * the cost-form passes scoped to that class (LICM of the
+    * loop-invariant access, mem2reg of the cross-block slots)
+    * apply. Programs outside the class keep their exact form. */
+   bool rfi_collapsed;
 
    /* FS color outputs collected from store_output, per
     * render-target slot (FRAG_RESULT_DATA0 + slot).  S5: the
@@ -4330,6 +4339,514 @@ dyn_stride_kind_ok(bool is_image, uint64_t stride, unsigned cbuf)
    if (cbuf < 1 || cbuf > 3 || (stride & 7))
       return false;
    return stride >= (is_image ? 64 : 32);
+}
+
+/* ------------------------------------------------------------------ */
+/* RFI-loop collapse (descriptor_indexing in_loop, 2026-12-27):       */
+/* nir_lower_non_uniform_access wraps a non-uniform read in           */
+/*   loop { if (read_first_invocation(idx) == idx) { access; break; } } */
+/* so the access runs once per distinct index in the subgroup.  The  */
+/* LGPU tex/image/ubo services already take the index per lane        */
+/* (dynamic tex slots read the traced index def at the use site,      */
+/* load_ubo computes its address per lane, a dead lane's load miss    */
+/* returns zero under ruling A), so for a read-only access the loop   */
+/* is pure overhead: executing the access once with each lane's own   */
+/* index yields exactly the value the loop's break delivered to that  */
+/* lane.  Nested inside a user loop in FS that overhead is the whole  */
+/* cost (measured gate-disabled: minutes per descriptor_indexing      */
+/* in_loop case against ~1 s native), which is why the translator     */
+/* declines the nested form; collapsing the loop on the clone         */
+/* retires the shape instead of declining it.                         */
+/*                                                                    */
+/* The collapse is bounded to the generated shape, read-only forms,   */
+/* FS, nested inside a user loop (the gated population; a top-level   */
+/* RFI loop keeps its existing program words):                        */
+/*  - body is exactly [RFI/ieq head block, if, empty tail block],     */
+/*    then-list one block ending in break, else-list one empty block; */
+/*  - head carries only read_first_invocation + ieq/iand compares;    */
+/*  - then-block carries only tex, read-only intrinsics (load_ubo,    */
+/*    image load/query family, load_const_buf_base_addr_lvp), alu     */
+/*    and load_const -- no store, atomic, barrier or jump but break;  */
+/*  - every RFI operand is convergent or flat-input-derived, so a     */
+/*    helper/demoted lane's index equals a live lane's in its quad    */
+/*    and cannot select a descriptor no live lane selected (the tex   */
+/*    service faults a bad handle on a dead lane; it does not forgive */
+/*    it the way load_mem does).  A divergent interpolated index      */
+/*    keeps the loop, and the nested-loop gate declines it as today.  */
+/* Anything outside the bound is left untouched.                      */
+/* ------------------------------------------------------------------ */
+
+static bool
+lgpu_rfi_readonly_intrinsic(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_const_buf_base_addr_lvp:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_levels:
+   case nir_intrinsic_bindless_image_samples:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load:
+   case nir_intrinsic_image_heap_size:
+   case nir_intrinsic_image_heap_levels:
+   case nir_intrinsic_image_heap_samples:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* An RFI operand whose per-lane value cannot select a descriptor no
+ * live lane selected: convergent (one value for the subgroup), or
+ * arithmetic over flat fragment inputs and constants (one value per
+ * quad, helper lanes included). */
+static bool
+lgpu_rfi_operand_bounded(struct lgpu_xlate *x, nir_def *def,
+                         unsigned depth)
+{
+   if (!def || depth > 16)
+      return false;
+   if (!def->divergent)
+      return true;
+   nir_instr *instr = nir_def_instr(def);
+   if (!instr)
+      return false;
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      return true;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned n = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < n; i++)
+         if (!lgpu_rfi_operand_bounded(x, alu->src[i].src.ssa,
+                                       depth + 1))
+            return false;
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+      if (ii->intrinsic != nir_intrinsic_load_input)
+         return false;
+      nir_src *io_off = nir_get_io_offset_src(ii);
+      if (!io_off || !nir_src_is_const(*io_off))
+         return false;
+      const unsigned slot = nir_intrinsic_base(ii) +
+                            (unsigned)nir_src_as_uint(*io_off) / 4;
+      return slot < LGPU_MAX_SLOTS &&
+             (x->in_interp_mode[slot] & LGPU_INTERP_MODE_FLAT) != 0;
+   }
+   default:
+      return false;
+   }
+}
+
+struct lgpu_rfi_src_chk {
+   nir_block *head;
+   nir_block *then_block;
+   nir_block *tail;
+   nir_block *else_block;
+   nir_def *rfi_defs[8];
+   nir_def *rfi_ops[8];
+   unsigned nr_rfi;
+   bool ok;
+};
+
+/* Every source of a then-block instruction must be defined in the
+ * then-block itself, outside the loop, or be an RFI result (rewritten
+ * to its operand by the caller). */
+static bool
+lgpu_rfi_then_src_cb(nir_src *src, void *state)
+{
+   struct lgpu_rfi_src_chk *chk = state;
+   nir_def *d = src->ssa;
+   if (!d)
+      return true;
+   for (unsigned i = 0; i < chk->nr_rfi; i++)
+      if (d == chk->rfi_defs[i])
+         return true;
+   nir_instr *di = nir_def_instr(d);
+   if (!di)
+      return true;
+   nir_block *db = di->block;
+   if (db == chk->head || db == chk->tail || db == chk->else_block)
+      chk->ok = false;
+   return true;
+}
+
+static bool
+lgpu_rfi_collapse_loop(struct lgpu_xlate *x, nir_loop *loop)
+{
+   if (nir_loop_has_continue_construct(loop))
+      return false;
+
+   /* Body: [head block, if, tail block]. */
+   nir_cf_node *n0 = NULL, *n1 = NULL, *n2 = NULL;
+   unsigned nbody = 0;
+   foreach_list_typed(nir_cf_node, node, node, &loop->body) {
+      if (nbody == 0) n0 = node;
+      else if (nbody == 1) n1 = node;
+      else if (nbody == 2) n2 = node;
+      nbody++;
+   }
+   if (nbody != 3 || n0->type != nir_cf_node_block ||
+       n1->type != nir_cf_node_if || n2->type != nir_cf_node_block)
+      return false;
+   nir_block *head = nir_cf_node_as_block(n0);
+   nir_if *nif = nir_cf_node_as_if(n1);
+   nir_block *tail = nir_cf_node_as_block(n2);
+   if (!exec_list_is_empty(&tail->instr_list) ||
+       !nir_cf_list_is_empty_block(&nif->else_list) ||
+       !exec_list_is_singular(&nif->then_list))
+      return false;
+   nir_block *then_block = nir_if_first_then_block(nif);
+   nir_block *else_block = nir_if_first_else_block(nif);
+
+   /* Insertion point: the block before the loop.  The block after
+    * the loop must carry no phis (deleting the break would orphan
+    * their sources). */
+   nir_cf_node *prev = nir_cf_node_prev(&loop->cf_node);
+   if (!prev || prev->type != nir_cf_node_block)
+      return false;
+   nir_block *prev_block = nir_cf_node_as_block(prev);
+   nir_cf_node *next = nir_cf_node_next(&loop->cf_node);
+   if (next && next->type == nir_cf_node_block) {
+      nir_foreach_instr(instr, nir_cf_node_as_block(next))
+         if (instr->type == nir_instr_type_phi)
+            return false;
+   }
+
+   /* Head: RFI + compares only; condition defined in the head. */
+   struct lgpu_rfi_src_chk chk = {
+      .head = head, .then_block = then_block, .tail = tail,
+      .else_block = else_block, .ok = true,
+   };
+   bool cond_in_head = false;
+   nir_foreach_instr(instr, head) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_read_first_invocation) {
+         nir_intrinsic_instr *ii = nir_instr_as_intrinsic(instr);
+         if (chk.nr_rfi >= ARRAY_SIZE(chk.rfi_defs))
+            return false;
+         nir_def *op = ii->src[0].ssa;
+         if (!op || op->num_components != ii->def.num_components ||
+             op->bit_size != ii->def.bit_size ||
+             !lgpu_rfi_operand_bounded(x, op, 0))
+            return false;
+         chk.rfi_defs[chk.nr_rfi] = &ii->def;
+         chk.rfi_ops[chk.nr_rfi] = op;
+         chk.nr_rfi++;
+      } else if (instr->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_ieq && alu->op != nir_op_iand &&
+             alu->op != nir_op_mov)
+            return false;
+      } else if (instr->type != nir_instr_type_load_const) {
+         return false;
+      }
+      nir_def *d = lgpu_instr_def_ptr(instr);
+      if (d && d == nif->condition.ssa)
+         cond_in_head = true;
+   }
+   if (!chk.nr_rfi || !cond_in_head)
+      return false;
+
+   /* Head defs may be used only in the head, the condition, and
+    * (RFI results only) the then-block. */
+   nir_foreach_instr(instr, head) {
+      nir_def *d = lgpu_instr_def_ptr(instr);
+      if (!d)
+         continue;
+      bool is_rfi = false;
+      for (unsigned i = 0; i < chk.nr_rfi; i++)
+         is_rfi |= d == chk.rfi_defs[i];
+      nir_foreach_use(use, d) {
+         if (nir_src_is_if(use))
+            continue;
+         nir_instr *user = nir_src_use_instr(use);
+         if (user->block == head)
+            continue;
+         if (is_rfi && user->block == then_block)
+            continue;
+         return false;
+      }
+   }
+
+   /* Then-block: read-only accesses + pure arithmetic, ending in
+    * the loop's only break. */
+   bool saw_access = false;
+   nir_instr *last = nir_block_last_instr(then_block);
+   if (!last || last->type != nir_instr_type_jump ||
+       nir_instr_as_jump(last)->type != nir_jump_break)
+      return false;
+   nir_foreach_instr(instr, then_block) {
+      if (instr == last)
+         continue;
+      switch (instr->type) {
+      case nir_instr_type_tex:
+         saw_access = true;
+         break;
+      case nir_instr_type_alu:
+      case nir_instr_type_load_const:
+         break;
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (!lgpu_rfi_readonly_intrinsic(op))
+            return false;
+         if (op != nir_intrinsic_load_const_buf_base_addr_lvp)
+            saw_access = true;
+         break;
+      }
+      default:
+         return false;
+      }
+      nir_foreach_src(instr, lgpu_rfi_then_src_cb, &chk);
+      if (!chk.ok)
+         return false;
+   }
+   if (!saw_access)
+      return false;
+
+   /* Rewrite RFI results to their per-lane operands, move the
+    * access block before the loop, delete the loop. */
+   nir_foreach_instr(instr, then_block) {
+      if (instr == last)
+         continue;
+      for (unsigned i = 0; i < chk.nr_rfi; i++) {
+         nir_foreach_use_safe(use, chk.rfi_defs[i]) {
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use)->block == then_block)
+               nir_src_rewrite(use, chk.rfi_ops[i]);
+         }
+      }
+   }
+   nir_builder b = nir_builder_create(
+      nir_cf_node_get_function(&loop->cf_node));
+   b.cursor = nir_after_block(prev_block);
+   nir_foreach_instr_safe(instr, then_block) {
+      if (instr == last)
+         continue;
+      nir_instr_remove(instr);
+      nir_builder_instr_insert(&b, instr);
+   }
+   nir_cf_node_remove(&loop->cf_node);
+   return true;
+}
+
+static bool
+lgpu_rfi_collapse_walk(struct lgpu_xlate *x, struct exec_list *cf_list,
+                       unsigned loop_depth)
+{
+   foreach_list_typed_safe(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (loop_depth >= 1 && lgpu_rfi_collapse_loop(x, loop))
+            return true;
+         if (lgpu_rfi_collapse_walk(x, &loop->body, loop_depth + 1))
+            return true;
+         if (nir_loop_has_continue_construct(loop) &&
+             lgpu_rfi_collapse_walk(x, &loop->continue_list,
+                                    loop_depth + 1))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (lgpu_rfi_collapse_walk(x, &nif->then_list, loop_depth) ||
+             lgpu_rfi_collapse_walk(x, &nif->else_list, loop_depth))
+            return true;
+      }
+   }
+   return false;
+}
+
+/* Collapse every bounded nested RFI loop in the FS clone; returns
+ * true when the clone changed (metadata must be refreshed). */
+static bool
+lgpu_collapse_rfi_loops(struct lgpu_xlate *x, nir_function_impl *impl)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT)
+      return false;
+   bool changed = false;
+   while (lgpu_rfi_collapse_walk(x, &impl->body, 0))
+      changed = true;
+   return changed;
+}
+
+/* LICM filter for the collapsed class: pure forms hoist freely;
+ * a read-only access (tex or the collapse bound's intrinsic set)
+ * hoists only from a block that dominates the loop exit -- it
+ * then executes at least once whenever the loop is entered, so
+ * hoisting speculates no new access -- and an implicit-
+ * derivative tex additionally needs convergent or flat-derived
+ * coordinates, the helper-free bound, so its lod is the same
+ * outside the loop. The xlate pointer rides a thread-local
+ * because the NIR filter callback carries no userdata. */
+static _Thread_local struct lgpu_xlate *lgpu_licm_x;
+
+static bool
+lgpu_rfi_licm_filter(nir_instr *instr, nir_loop *loop,
+                     bool current_block_dominates_exit)
+{
+   (void)loop;
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_deref:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_tex: {
+      if (!current_block_dominates_exit)
+         return false;
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (!nir_tex_instr_has_implicit_derivative(tex))
+         return true;
+      const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      return ci >= 0 && lgpu_licm_x &&
+             lgpu_rfi_operand_bounded(lgpu_licm_x,
+                                      tex->src[ci].src.ssa, 0);
+   }
+   case nir_instr_type_intrinsic:
+      return current_block_dominates_exit &&
+             lgpu_rfi_readonly_intrinsic(
+                nir_instr_as_intrinsic(instr)->intrinsic);
+   default:
+      return false;
+   }
+}
+
+static void
+lgpu_rfi_licm(struct lgpu_xlate *x)
+{
+   lgpu_licm_x = x;
+   NIR_PASS(_, x->nir, nir_opt_licm, lgpu_rfi_licm_filter);
+   lgpu_licm_x = NULL;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* FS helper-free launch bound (RFI cut, 2026-12-27): a stamp is     */
+/* 16 lanes but a point stamp covers one pixel -- the other 15 lanes */
+/* are born-dead helpers executing data flow only so derivatives    */
+/* and subgroup ops can observe them. When no live lane can observe */
+/* a helper, the shim launches only the coverage lanes and the      */
+/* interpreter's per-step lane work falls by the coverage ratio.    */
+/* The scan is a whitelist over the translated clone: pure ALU,     */
+/* constants, phis and jumps; per-lane IO and read-only memory      */
+/* intrinsics; read-only image loads/queries (the collapse bound's  */
+/* set); demote (output suppression for the demoted lane itself).   */
+/* Anything else -- subgroup/quad ops, derivative intrinsics,       */
+/* memory writes, atomics, barriers, interlock, ray queries, an     */
+/* unlisted intrinsic -- keeps the full-stamp launch. A tex form    */
+/* with implicit derivatives additionally needs convergent or       */
+/* flat-derived coordinates (lgpu_rfi_operand_bounded): its quad    */
+/* derivative is then zero with or without helper lanes, and the    */
+/* tex service's replicated-coordinate staging computes the same    */
+/* lod the full stamp computed. Explicit-lod/fetch/gather forms     */
+/* read only their own lane's staged operands.                      */
+/* ------------------------------------------------------------------ */
+
+static bool
+lgpu_fs_helper_free_intrinsic(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_get_ubo_size:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_const_buf_base_addr_lvp:
+   case nir_intrinsic_load_scratch:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_decl_reg:
+   case nir_intrinsic_load_reg:
+   case nir_intrinsic_store_reg:
+   case nir_intrinsic_load_reg_indirect:
+   case nir_intrinsic_store_reg_indirect:
+   case nir_intrinsic_load_front_face:
+   case nir_intrinsic_load_helper_invocation:
+   case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_sample_mask_in:
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_primitive_id:
+   case nir_intrinsic_load_layer_id:
+   case nir_intrinsic_load_view_index:
+   case nir_intrinsic_load_frag_coord:
+   case nir_intrinsic_load_point_coord:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+   case nir_intrinsic_interp_deref_at_centroid:
+   case nir_intrinsic_interp_deref_at_sample:
+   case nir_intrinsic_interp_deref_at_offset:
+   case nir_intrinsic_demote:
+      return true;
+   default:
+      return lgpu_rfi_readonly_intrinsic(op);
+   }
+}
+
+static bool
+lgpu_fs_helper_free_scan(struct lgpu_xlate *x)
+{
+   if (x->stage != MESA_SHADER_FRAGMENT ||
+       x->nir->info.fs.require_full_quads ||
+       x->nir->info.writes_memory)
+      return false;
+   nir_foreach_function(func, x->nir) {
+      if (!func->impl)
+         continue;
+      nir_foreach_block(block, func->impl) {
+         nir_foreach_instr(instr, block) {
+            switch (instr->type) {
+            case nir_instr_type_alu:
+            case nir_instr_type_load_const:
+            case nir_instr_type_phi:
+            case nir_instr_type_jump:
+            case nir_instr_type_undef:
+            case nir_instr_type_deref:
+               break;
+            case nir_instr_type_tex: {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (nir_tex_instr_has_implicit_derivative(tex)) {
+                  const int ci = nir_tex_instr_src_index(
+                     tex, nir_tex_src_coord);
+                  if (ci < 0 ||
+                      !lgpu_rfi_operand_bounded(
+                         x, tex->src[ci].src.ssa, 0))
+                     return false;
+               }
+               break;
+            }
+            case nir_instr_type_intrinsic:
+               if (!lgpu_fs_helper_free_intrinsic(
+                      nir_instr_as_intrinsic(instr)->intrinsic))
+                  return false;
+               break;
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   return true;
 }
 
 /* Pre-pass: compute the bindless-handle plumbing set — the SSA defs
@@ -12971,6 +13488,21 @@ codegen(struct lgpu_xlate *x)
     * in both). The object buffer is independent of the
     * module, so the clone dies with the emit. */
    LLVMModuleRef amod = LLVMCloneModule(x->mod);
+   if (x->rfi_collapsed) {
+      /* Admission-class codegen form: promote the cross-block
+       * SSA slots to registers. The slot load/store traffic is
+       * the majority of the loop body's steps; outside the
+       * collapsed class programs keep their exact words. */
+      LLVMPassBuilderOptionsRef pbo = LLVMCreatePassBuilderOptions();
+      LLVMErrorRef perr = LLVMRunPasses(
+         amod, "mem2reg,instcombine,simplifycfg", tm, pbo);
+      if (perr) {
+         char *msg = LLVMGetErrorMessage(perr);
+         fprintf(stderr, "lp_lgpu: mem2reg failed: %s\n", msg);
+         LLVMDisposeErrorMessage(msg);
+      }
+      LLVMDisposePassBuilderOptions(pbo);
+   }
    const bool emit_failed =
       LLVMTargetMachineEmitToMemoryBuffer(tm, amod, LLVMObjectFile,
                                           &err, &obj) != 0;
@@ -13669,6 +14201,36 @@ lgpu_translate_once(struct nir_shader *nir, unsigned stage,
       }
    }
 
+   /* RFI-loop collapse on the clone (see lgpu_collapse_rfi_loops):
+    * divergence first (the operand bound reads it), then refresh
+    * indices and divergence for the rewritten CF. */
+   nir_divergence_analysis(x->nir);
+   x->have_divergence = true;
+   if (lgpu_collapse_rfi_loops(x, impl)) {
+      x->rfi_collapsed = true;
+      nir_index_ssa_defs(impl);
+      nir_index_blocks(impl);
+      nir_divergence_analysis(x->nir);
+      /* Hoist the loop-invariant access out of the user loop
+       * (the flat-index access repeats identically every
+       * iteration). Scoped to the collapsed class; the filter
+       * keeps speculation exact. */
+      lgpu_rfi_licm(x);
+      /* Admission-class NIR cleanup: the loop body carries the
+       * non-uniform-access lowering's residue; standard scalar
+       * opts shrink it before scalarization. Scoped to the
+       * collapsed class like the codegen form. */
+      NIR_PASS(_, x->nir, nir_opt_constant_folding);
+      NIR_PASS(_, x->nir, nir_opt_algebraic);
+      NIR_PASS(_, x->nir, nir_opt_copy_prop);
+      NIR_PASS(_, x->nir, nir_opt_cse);
+      NIR_PASS(_, x->nir, nir_opt_dce);
+      nir_index_ssa_defs(impl);
+      nir_index_blocks(impl);
+      nir_divergence_analysis(x->nir);
+   }
+   x->fs_helper_free = lgpu_fs_helper_free_scan(x);
+
    {
       nir_function_impl *eimpl = nir_shader_get_entrypoint(x->nir);
       if (eimpl)
@@ -13826,6 +14388,7 @@ out:
          nir->info.fs.uses_discard ||
          (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
       prog->fs_require_full_quads = nir->info.fs.require_full_quads;
+      prog->fs_helper_free = x->fs_helper_free;
    }
    LLVMDisposeBuilder(x->bld);
    LLVMDisposeModule(x->mod);

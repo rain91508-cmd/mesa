@@ -289,6 +289,12 @@ struct lp_lgpu_warp_state {
    const struct lp_lgpu_region *regions;
    unsigned nr_regions;
    int region_cache;
+   /* Second/third/fourth last-hit regions (RFI cut): a loop body
+    * alternates stack, param/descriptor and buffer regions every
+    * few instructions, and a single-entry cache binary-searches
+    * the launch table (thousands of entries for a dynamic
+    * descriptor run) on every alternation. */
+   int region_cache2[3];
 
    /* Per-lane stack window: the shim binds the GPU base of this
     * warp's slice of its stack arena (a registered region) and the
@@ -303,6 +309,16 @@ struct lp_lgpu_warp_state {
     * AMOs stay gated. */
    uint32_t stack_gpu_base;
    uint32_t stack_stride;
+   /* Direct stack window (RFI cut; same fields the block
+    * interpreter's bus seam declares): the host backing of this
+    * warp's stack arena slice, so the translator's stack-slot
+    * traffic -- the majority of load/store steps in a loop body
+    * -- translates by range check instead of region-table
+    * search. A zero size disables the window (the region table
+    * still covers the arena). */
+   uint32_t local_stack_addr;
+   const uint8_t *local_stack_host;
+   uint32_t local_stack_size;
 
    /* Outputs captured from rtwrite / zwrite, indexed [rt][lane]. */
    float rt_color[LP_LGPU_MAX_OUTPUTS][LP_LGPU_WARP_WIDTH][4];

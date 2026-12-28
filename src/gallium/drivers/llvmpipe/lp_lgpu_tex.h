@@ -62,15 +62,22 @@ typedef void (*lp_lgpu_sample_fn)(const struct lp_jit_resources *res,
                                   float *out);
 
 /* Process-lifetime cache, keyed by (memcmp of both static states,
- * sample_key, tex_unit, samp_unit). The cache is a fixed-size
- * table (LP_LGPU_TEX_CACHE_SIZE entries, a build-time parameter
- * defined in lp_lgpu_tex.c); returns NULL on build failure or when
- * the table is full. */
+ * sample_key, tex_unit, samp_unit), fixed-size table
+ * (LP_LGPU_TEX_CACHE_SIZE entries, a build-time parameter defined
+ * in lp_lgpu_tex.c). Refcounted (RFI cut): the returned fn stays
+ * alive until lp_lgpu_tex_put_fn_ref() on the token; eviction
+ * skips referenced entries, and a build with every slot
+ * referenced returns a heap entry its last put destroys. The
+ * per-launch tex ctx caches (entry, sampler, key) -> fn across a
+ * stamp's tex ops under one held reference, so the hot path
+ * takes no global lock. Returns NULL on build failure. */
 lp_lgpu_sample_fn
-lp_lgpu_tex_get_fn(const struct lp_static_texture_state *tex_state,
-                   const struct lp_static_sampler_state *samp_state,
-                   unsigned sample_key,
-                   unsigned tex_unit, unsigned samp_unit);
+lp_lgpu_tex_get_fn_ref(const struct lp_static_texture_state *tex_state,
+                       const struct lp_static_sampler_state *samp_state,
+                       unsigned sample_key,
+                       unsigned tex_unit, unsigned samp_unit,
+                       void **ref_out);
+void lp_lgpu_tex_put_fn_ref(void *ref);
 
 unsigned lp_lgpu_tex_vector_length(void);
 
@@ -106,10 +113,54 @@ unsigned lp_lgpu_tex_vector_length(void);
 #define LP_LGPU_TEX_SAMP_TABLE_BYTES \
    (LP_LGPU_MAX_SAMP_ENTRIES * LGPU_SAMP_DESC_SIZE)
 
+#define LP_LGPU_TEX_FN_CACHE 16
+struct lp_lgpu_tex_fn_cache_entry {
+   uint32_t img_entry;
+   uint32_t samp_entry;
+   uint32_t gkey;
+   lp_lgpu_sample_fn fn;
+   void *ref;
+   bool valid;
+};
+
 struct lp_lgpu_tex_ctx {
    const struct lp_lgpu_program *prog;
+   /* Per-launch sample-fn cache (RFI cut), cleared (references
+    * released) by lp_lgpu_tex_build_tables() before the entry
+    * tables are rebuilt: entry indices name this launch's
+    * descriptors only. The ctx is thread-local in every shim. */
+   struct lp_lgpu_tex_fn_cache_entry fn_cache[LP_LGPU_TEX_FN_CACHE];
+   /* FS sample memo (RFI cut): a uniform-operand read-only
+    * sample/fetch group whose (entry, sampler, key, staged
+    * operands) repeats within the launch -- the loop-invariant
+    * access of a descriptor-indexing loop -- answers from the
+    * recorded result instead of re-staging and re-sampling.
+    * Texture-cache semantics: cleared by every table build and
+    * invalidated by any image store/atomic through this ctx;
+    * FS only, where a sampled image cannot be written by the
+    * same draw outside the undefined feedback form. */
+#define LP_LGPU_TEX_MEMO 64
+   struct {
+      bool valid;
+      uint32_t img_entry;
+      uint32_t samp_entry;
+      uint32_t gkey;
+      uint32_t f3aux;
+      uint32_t slots[12];
+      uint32_t out[5];
+   } memo[LP_LGPU_TEX_MEMO];
    unsigned nr_img_entries;
    unsigned nr_samp_entries;
+   /* Previous build's table buffers/extents (RFI cut): the
+    * table memsets cover only the extent the previous build
+    * wrote -- beyond it the buffer is still zero by induction,
+    * so the published contents are identical to a full memset
+    * without rewriting megabytes per stamp. A different buffer
+    * pointer forces the full memset. */
+   const uint8_t *prev_img_table;
+   const uint8_t *prev_samp_table;
+   unsigned prev_nr_img_entries;
+   unsigned prev_nr_samp_entries;
    const struct lp_texture_functions *
       img_entry_funcs[LP_LGPU_MAX_IMG_ENTRIES];
    /* Per-entry dynamic texture state: the descriptor's
