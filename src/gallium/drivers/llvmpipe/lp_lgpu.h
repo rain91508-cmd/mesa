@@ -168,11 +168,14 @@ bool lp_lgpu_stage_publish_params(const struct lp_lgpu_program *prog,
                                   const char *stage_name,
                                   struct lp_lgpu_stage_publish *pub);
 
-/* One-warp per-lane stack arena, retained at its high-water
- * mark; replaced arenas are retired, never freed (their GPU
- * region stays registered for the process life). */
+/* Per-lane stack arena for `lanes` lanes (one warp for most
+ * stages; the GS shim runs only its 4 primitive lanes),
+ * retained at its high-water mark; replaced arenas are
+ * retired, never freed (their GPU region stays registered
+ * for the process life). */
 uint8_t *lp_lgpu_stage_stack_arena(size_t stack_per_lane,
-                                   size_t floor_per_lane);
+                                   size_t floor_per_lane,
+                                   unsigned lanes);
 
 /* Account a publish decline once per program (LGPU-ACCT line). */
 void lp_lgpu_stage_publish_declined(struct lp_lgpu_program *prog,

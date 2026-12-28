@@ -12908,7 +12908,8 @@ codegen(struct lgpu_xlate *x)
       const bool measured =
          lp_lgpu_measure_frame(prog->words, prog->n_words, &frame);
       const unsigned bound =
-         x_stage_record_graphics(x) ||
+         x->stage == MESA_SHADER_GEOMETRY ? LP_LGPU_GS_FRAME_MAX
+         : x_stage_record_graphics(x) ||
                  x->stage == MESA_SHADER_TESS_CTRL
             ? LP_LGPU_VS_FRAME_MAX
          : x_stage_workgroup(x) ? LP_LGPU_CS_FRAME_MAX

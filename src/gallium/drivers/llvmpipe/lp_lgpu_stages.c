@@ -71,14 +71,15 @@ static _Thread_local uint8_t *lp_lgpu_stage_stack;
 static _Thread_local size_t lp_lgpu_stage_stack_cap; /* bytes */
 
 uint8_t *
-lp_lgpu_stage_stack_arena(size_t stack_per_lane, size_t floor_per_lane)
+lp_lgpu_stage_stack_arena(size_t stack_per_lane, size_t floor_per_lane,
+                          unsigned lanes)
 {
-   const size_t need = LP_LGPU_WARP_WIDTH * stack_per_lane;
+   const size_t need = (size_t)lanes * stack_per_lane;
    if (lp_lgpu_stage_stack && lp_lgpu_stage_stack_cap >= need)
       return lp_lgpu_stage_stack;
    size_t cap = lp_lgpu_stage_stack_cap
                    ? lp_lgpu_stage_stack_cap
-                   : LP_LGPU_WARP_WIDTH * floor_per_lane;
+                   : (size_t)lanes * floor_per_lane;
    while (cap < need)
       cap *= 2;
    uint8_t *arena = aligned_alloc(16, cap);
@@ -314,7 +315,19 @@ patch_io_type_ok(const struct glsl_type *type)
 static bool
 tes_io_var_ok(const struct nir_shader *nir, nir_variable *var)
 {
-   if (var->data.compact) {
+   if (var->data.compact &&
+       !((var->data.mode == nir_var_shader_out ||
+          var->data.mode == nir_var_shader_in) &&
+         (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+          var->data.location == VARYING_SLOT_CLIP_DIST1 ||
+          var->data.location == VARYING_SLOT_CULL_DIST0 ||
+          var->data.location == VARYING_SLOT_CULL_DIST1))) {
+      /* Compact clip/cull-distance IO is admitted (Q6):
+       * the translator record addressing packs compact
+       * elements as channels of the claimed slot(s) and the
+       * identity out-map scatters them as the ccdistance data
+       * slots, as the VS shim already carries them. Other
+       * compact IO (tess levels) stays refused by name. */
       lp_lgpu_gate_refused("TES", "compact-io");
       return false;
    }
@@ -377,9 +390,11 @@ lp_lgpu_tes_variant_supported(const struct draw_tes_llvm_variant_key *key,
 {
    if (!key || !nir || !info)
       return tes_gate_refuse("no-nir");
-   if (info->num_written_clipdistance ||
-       info->num_written_culldistance)
-      return tes_gate_refuse("clip-cull-distance");
+   /* Clip/cull-distance writes are admitted (Q6): native TES
+    * packs clipmask 0 and the ccdistance slots scatter as
+    * ordinary data through tes_out_map, exactly as the GS
+    * shim already carries them; downstream clipping reads
+    * the data slots. */
    if (info->num_inputs > PIPE_MAX_SHADER_INPUTS ||
        info->num_outputs + extra_outputs > PIPE_MAX_SHADER_INPUTS)
       return tes_gate_refuse("io-slot-cap");
@@ -700,7 +715,8 @@ lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_TES_STACK_FLOOR;
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_TES_STACK_FLOOR);
+                                              LP_LGPU_TES_STACK_FLOOR,
+                                              LP_LGPU_WARP_WIDTH);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: TES stack arena allocation failed\n");
       return lp_lgpu_tes_fallback(resources, prog, inputs, io, prim_id,
@@ -1294,7 +1310,8 @@ lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_TCS_STACK_FLOOR;
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_TCS_STACK_FLOOR);
+                                              LP_LGPU_TCS_STACK_FLOOR,
+                                              LP_LGPU_WARP_WIDTH);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: TCS stack arena allocation failed\n");
       return lp_lgpu_tcs_fallback(resources, prog, inputs, outputs,
@@ -1881,7 +1898,7 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
                     unsigned view_id)
 {
    const struct lp_lgpu_program *prog = lp_lgpu_gs_prog;
-   if (!prog || prog->frame_size > LP_LGPU_VS_FRAME_MAX ||
+   if (!prog || prog->frame_size > LP_LGPU_GS_FRAME_MAX ||
        prog->nr_input_slots > LP_LGPU_GS_MAX_SLOTS ||
        prog->nr_output_slots > LP_LGPU_GS_MAX_SLOTS ||
        prog->gs_max_output_vertices == 0 ||
@@ -1906,8 +1923,13 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
       prog->frame_size > LP_LGPU_GS_STACK_FLOOR
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_GS_STACK_FLOOR;
+   /* Only LP_LGPU_GS_LANES lanes run (num_prims <= that, sp
+    * set per running lane below), so the arena and its
+    * registered extent cover those lanes only -- this is
+    * what bounds the retained arena under the GS frame cap. */
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_GS_STACK_FLOOR);
+                                              LP_LGPU_GS_STACK_FLOOR,
+                                              LP_LGPU_GS_LANES);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: GS stack arena allocation failed\n");
       return lp_lgpu_gs_fallback(context, resources, prog, inputs,
@@ -2003,7 +2025,7 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
    const uint32_t params_gpu =
       lp_lgpu_launch_add(lr, params, sizeof(params));
    const uint32_t stack_gpu = lp_lgpu_launch_add(
-      lr, stack, LP_LGPU_WARP_WIDTH * stack_per_lane);
+      lr, stack, LP_LGPU_GS_LANES * stack_per_lane);
    const uint32_t buf_gpu =
       lp_lgpu_launch_add(lr, buf, LP_LGPU_GS_LANES * lane_bytes);
    if (!params_gpu || !stack_gpu || !buf_gpu) {

@@ -3010,7 +3010,8 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
    uint8_t *stack_arena = prog->frame_size > LP_LGPU_FS_FRAME_MAX
                              ? NULL
                              : lp_lgpu_stage_stack_arena(
-                                  stack_stride, LP_LGPU_STACK_PER_LANE);
+                                  stack_stride, LP_LGPU_STACK_PER_LANE,
+                                  LP_LGPU_WARP_WIDTH);
    const uint32_t stack_gpu =
       stack_arena
          ? lp_lgpu_launch_add(lr, stack_arena,

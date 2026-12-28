@@ -197,6 +197,20 @@ struct lp_lgpu_as_slot {
  * threads that run such a program. */
 #define LP_LGPU_FS_FRAME_MAX (512 * 1024)
 #define LP_LGPU_VS_FRAME_MAX (512 * 1024)
+/* GS cap (fallback-311 misc, 2026-12-27): the spirv_assembly
+ * 16bit_storage geom matrix/struct programs measure GS frames
+ * of 653280..1340464 bytes -- the same uniform-conversion
+ * bodies whose FS forms measure 346592/377312, widened by the
+ * GS per-vertex IO carriage -- past the 512 KiB record-
+ * graphics cap, and declined at codegen (8 cases). The GS
+ * shim provisions its stack from the measured frame like
+ * VS/TES/TCS, but only LP_LGPU_GS_LANES (4) lanes ever run,
+ * and its arena is now sized by that lane count, so a 2 MiB
+ * cap bounds the retained arena at 4 x 2 MiB = 8 MiB per
+ * thread -- the old 32-lane x 256 KiB envelope. The cap
+ * remains an acceptance bound only; ordinary GS programs
+ * provision only their measured frame. */
+#define LP_LGPU_GS_FRAME_MAX (2 * 1024 * 1024)
 
 struct lp_lgpu_program {
    uint32_t *words;          /**< .text words; entry at word 0 */
@@ -205,7 +219,8 @@ struct lp_lgpu_program {
    /** Entry frame size in bytes: the total sp adjustment of the
     * compiled entry prologue, measured at codegen (see
     * lp_lgpu_nir.c). Bounded by LP_LGPU_CS_FRAME_MAX for CS,
-    * LP_LGPU_FRAME_MAX for FS, and LP_LGPU_VS_FRAME_MAX for VS;
+    * LP_LGPU_FS_FRAME_MAX for FS, LP_LGPU_VS_FRAME_MAX for
+    * VS/TES/TCS, and LP_LGPU_GS_FRAME_MAX for GS;
     * translation declines past the bound, so a translated
     * program's frame always fits the per-lane stack its shim
     * provisions for it. */

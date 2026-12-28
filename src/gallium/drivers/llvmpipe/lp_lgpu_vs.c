@@ -27,55 +27,71 @@
  * native unordered comparisons, edgeflag=1, vertex_id=0xffff, and
  * the return value reports whether any vertex needs clipping.
  *
- * Supported subset (lp_lgpu_vs_variant_supported), two arms:
+ * Supported subset (lp_lgpu_vs_variant_supported): one gate
+ * for both arms since the fallback-311 misc landing
+ * (2026-12-27, queue Q5/Q6/Q7), which retired the narrow
+ * rasterizer-feeding arm (0/1/2 float32 elements, at most 8
+ * outputs, no edgeflags/user clip planes, silent native
+ * fallback) in favour of the widened carriage the
+ * GS/TES-feeding arm already had (VS widening 2026-12-26),
+ * plus the rasterizer facts that arm never needed:
  *
- * GS/TES-feeding arm (key->has_gs_or_tes, VS widening
- * 2026-12-26): the blanket has_gs_or_tes refusal is retired.
- * Native draw_llvm_generate with GS/TES present bypasses the
- * viewport transform (the scatter already mirrors that),
- * disables the clip test (clipmask 0 -- the scatter now mirrors
- * that too; a frustum mask here would clip vertices before
- * TCS/GS ever see them), disables vertex-color clamping (the
- * variant key already carries clamp_vertex_color=0), and
- * forces the header edgeflag to 1, so user clip planes and an
- * edgeflag output are not VS-stage facts in this arm and do
- * not refuse. What the gate does refuse, censused LGPU-GATE
- * stage=VS reason=<r> with the native JIT kept, is exactly
- * what the carriage cannot express: more than
+ * - Vertex elements: any count up to
+ *   LP_LGPU_VS_MAX_INPUT_SLOTS, instanced or not (fetch at
+ *   start_instance + instance_id / divisor, mirroring
+ *   native), any plain 1x1-block element format with at most
+ *   32-bit channels (Q5: the fetch converts through
+ *   util_format_unpack_rgba, the format-driven conversion
+ *   native gallivm fetch applies -- pure-integer formats
+ *   land as raw sign/zero-extended integer words, everything
+ *   else as converted floats; the attribute record is one
+ *   32-bit word per channel either way). 64-bit-channel
+ *   element formats stay refused (element-format): a 64-bit
+ *   input leaf has no record carriage (input-64bit).
+ * - Outputs: up to LP_LGPU_VS_MAX_SLOTS slots. The FS interp
+ *   carriage bound (128 channels) is an FS-input fact
+ *   (32 input slots), not a VS-output one: setup coefficients
+ *   are built from the FS variant's inputs, and draw stages
+ *   iterate the vertex_header data slots the key carries.
+ * - Clip/cull distances (Q6): the ccdistance output slots
+ *   scatter as ordinary data slots -- the carriage the clip
+ *   stage, the user-cull stage and TCS/GS inputs all read --
+ *   and in the rasterizer arm the scatter also computes the
+ *   user clipmask bits exactly as native generate_clipmask
+ *   does (bit 6+i when clip distance i is negative or
+ *   NaN/Inf, over the ucp_enable plane set). Legacy user
+ *   clip planes (clip_user with no clip distances) take the
+ *   native plane dot product against the clip-vertex (or
+ *   position) output, planes from the JIT context.
+ * - Edgeflag output and vertex-color clamping (Q7): the
+ *   header edgeflag carries the edgeflag output's == 1.0
+ *   test and the return value reports it, as native; COLOR/
+ *   BCOLOR output slots clamp to [0,1] in the scatter when
+ *   the key asks, mirroring do_clamp_vertex_color. Both are
+ *   rasterizer-arm facts: with GS/TES present native disables
+ *   the clip test (clipmask 0, edgeflag forced 1), bypasses
+ *   the viewport transform and carries clamp_vertex_color=0
+ *   in the key, and the scatter mirrors all three.
+ *
+ * What the gate still refuses, censused LGPU-GATE stage=VS
+ * reason=<r> with the native JIT kept, is exactly what the
+ * carriage cannot express: more than
  * LP_LGPU_VS_MAX_INPUT_SLOTS input slots or
- * LP_LGPU_VS_MAX_SLOTS output slots, a non-float32 vertex
- * element format, 16-bit/bool IO leaves, a 64-bit input leaf
- * (the attribute record is f32 per channel; 64-bit outputs
- * ride paired channels as before), clip/cull-distance writes,
- * a dynamic IO deref index or IO deref cast (the translator
- * declines dynamic/non-slot-aligned IO offsets), derivatives
- * and other-stage intrinsics, and an output pairing the
- * prepare() bridge cannot express. Instanced elements fetch
- * at start_instance + instance_id / divisor, mirroring native.
- * The widened records are scoped to this arm: the same VS
- * shape feeding the rasterizer directly keeps the narrow arm
- * below, whose downstream (interp carriage) this landing does
- * not widen.
- *
- * Narrow arm (no GS/TES), unchanged admission: either exactly
- * two non-instanced float32 vertex elements (R32G32_FLOAT /
- * R32G32B32_FLOAT in any pairing, the S1/S2+M2 subset), or --
- * B-VSGLOBAL widening -- exactly one non-instanced float32
- * element (R32/R32G32/R32G32B32/R32G32B32A32_FLOAT) with no
- * vertex-color clamping and at most
- * LP_LGPU_VS_NARROW_MAX_SLOTS outputs, or -- zero-element
- * widening -- no vertex elements at all under the same
- * clamping/output bounds (the fullscreen-triangle and
- * gl_VertexIndex-sourced VS shapes; gl_Position itself is
- * optional in every branch -- see the no-position
- * prepare/scatter below); no edgeflags, no user clip planes
- * in any narrow branch. The two-element branch now carries
- * the same output cap as the other narrow branches: past it
- * prepare() poisoned the layout into a counted publish
- * decline with native fallback, so refusing at the gate
- * changes accounting only, never execution. Translation
- * success is an additional gate in both arms. Every other
- * variant keeps the native JIT.
+ * LP_LGPU_VS_MAX_SLOTS output slots, an element format
+ * outside the plain <=32-bit-channel classes above,
+ * 16-bit/bool IO leaves, a 64-bit input leaf, a dynamic IO
+ * deref index or IO deref cast (the translator declines
+ * dynamic/non-slot-aligned IO offsets), derivatives and
+ * other-stage intrinsics, shared memory, and an output
+ * pairing the prepare() bridge cannot express. The gate
+ * mirrors the translator subset so an admitted variant does
+ * not decline in translation for an IO shape; translation
+ * success is an additional gate. gl_Position is optional
+ * (the no-position prepare/scatter below). Zero-element
+ * variants (fullscreen-triangle and gl_VertexIndex-sourced
+ * shapes, including BDA-dereferencing ones -- the defect-8
+ * obligation recorded at the old zero-element branch) are
+ * ordinary admitted shapes under this gate.
  */
 
 #include <math.h>
@@ -104,11 +120,9 @@
 #include "lgpu_enc.h"
 
 /* Output record slots (translator slot space) the shim table
- * carries; the GS/TES-feeding arm admits up to this many, the
- * narrow arm keeps its historical 8. The translator's VS
- * store_output cap mirrors LP_LGPU_VS_MAX_SLOTS. */
+ * carries; both arms admit up to this many. The translator's
+ * VS store_output cap mirrors LP_LGPU_VS_MAX_SLOTS. */
 #define LP_LGPU_VS_MAX_SLOTS 64
-#define LP_LGPU_VS_NARROW_MAX_SLOTS 8
 /* Attribute record slots; the translator's VS load_input cap
  * mirrors this. PIPE_MAX_ATTRIBS bounds vertex elements, so
  * 32 covers every element layout the draw key can carry. */
@@ -141,6 +155,22 @@ struct lp_lgpu_vs_layout {
    bool clip_z;
    bool clip_halfz;
    bool bypass_viewport;
+   /* Rasterizer-arm facts (Q6/Q7), captured in prepare():
+    * vertex-color clamping over the COLOR/BCOLOR draw slots,
+    * the edgeflag output's translator slot, and the user
+    * clip plane set -- clip distances in the ccdistance
+    * translator slots (clip distances first, then cull
+    * distances, packed across the two vec4 slots), or legacy
+    * planes dotted with the clip-vertex translator slot. */
+   bool clamp_color;
+   uint64_t color_draw_mask;
+   bool need_edgeflags;
+   int edgeflag_xlate_slot;
+   bool clip_user;
+   unsigned ucp_enable;
+   unsigned num_clip;
+   int cd_xlate_slot[2];
+   int cv_xlate_slot;
 };
 
 /* prepare() and the jit_func it feeds always run back-to-back on the
@@ -244,37 +274,62 @@ vs_deref_ok(nir_deref_instr *deref)
    return true;
 }
 
-/* GS/TES-feeding arm: admit every shape the widened carriage
- * expresses, refuse the rest by census reason. The gate mirrors
+/* A vertex element format the fetch conversion expresses
+ * (Q5): a plain 1x1-block RGB format whose channels are at
+ * most 32 bits, so util_format_unpack_rgba lands each channel
+ * in one attribute-record word with the native fetch
+ * conversion. PIPE_FORMAT_NONE is the unbound element: native
+ * fetch zeroes it, and so does the shim. Compressed, depth/
+ * stencil, sRGB and 64-bit-channel formats stay refused --
+ * none is a Vulkan vertex format, and a 64-bit channel has
+ * no record carriage. */
+static bool
+vs_element_format_supported(enum pipe_format f)
+{
+   if (f == PIPE_FORMAT_NONE)
+      return true;
+   const struct util_format_description *desc =
+      util_format_description(f);
+   if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->block.width != 1 || desc->block.height != 1 ||
+       desc->block.depth != 1 || desc->nr_channels > 4 ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+      return false;
+   for (unsigned c = 0; c < desc->nr_channels; c++)
+      if (desc->channel[c].type != UTIL_FORMAT_TYPE_VOID &&
+          desc->channel[c].size > 32)
+         return false;
+   return true;
+}
+
+/* Admit every shape the widened carriage expresses, in both
+ * arms, and refuse the rest by census reason. The gate mirrors
  * the translator subset and the prepare() pairing so an admitted
  * variant neither declines in translation for an IO shape nor
  * poisons in prepare into a counted publish decline. */
 static bool
-lp_lgpu_vs_gs_tes_supported(const struct draw_llvm_variant_key *key,
-                            const struct nir_shader *nir,
-                            const struct tgsi_shader_info *info)
+lp_lgpu_vs_general_supported(const struct draw_llvm_variant_key *key,
+                             const struct nir_shader *nir,
+                             const struct tgsi_shader_info *info)
 {
    if (!nir || !info)
       return vs_gate_refuse("no-nir");
-   if (info->num_written_clipdistance ||
-       info->num_written_culldistance)
-      return vs_gate_refuse("clip-cull-distance");
-   /* The key carries clamp_vertex_color=0 whenever GS/TES is
-    * present (draw_llvm_make_variant_key); refuse defensively --
-    * the shim has no clamp carriage. */
-   if (key->clamp_vertex_color)
+   /* Clip/cull-distance writes are admitted (Q6): the
+    * ccdistance slots scatter as data and the rasterizer arm
+    * computes the user clipmask bits. The key carries
+    * clamp_vertex_color=0 whenever GS/TES is present
+    * (draw_llvm_make_variant_key); refuse that combination
+    * defensively -- the clamp carriage is rasterizer-arm
+    * only, as native. */
+   if (key->has_gs_or_tes && key->clamp_vertex_color)
       return vs_gate_refuse("clamp-color");
    if (key->num_outputs > LP_LGPU_VS_MAX_SLOTS ||
        key->nr_vertex_elements > LP_LGPU_VS_MAX_INPUT_SLOTS)
       return vs_gate_refuse("io-slot-cap");
-   for (unsigned i = 0; i < key->nr_vertex_elements; i++) {
-      const enum pipe_format f = key->vertex_element[i].src_format;
-      if (f != PIPE_FORMAT_R32_FLOAT &&
-          f != PIPE_FORMAT_R32G32_FLOAT &&
-          f != PIPE_FORMAT_R32G32B32_FLOAT &&
-          f != PIPE_FORMAT_R32G32B32A32_FLOAT)
+   for (unsigned i = 0; i < key->nr_vertex_elements; i++)
+      if (!vs_element_format_supported(
+             key->vertex_element[i].src_format))
          return vs_gate_refuse("element-format");
-   }
    nir_foreach_shader_in_variable(var, nir) {
       const unsigned slots = nir_variable_count_slots(var, var->type);
       if (var->data.driver_location + slots >
@@ -377,83 +432,27 @@ lp_lgpu_vs_variant_supported(const struct draw_llvm_variant_key *key,
                              const struct nir_shader *nir,
                              const struct tgsi_shader_info *info)
 {
-   if (key->has_gs_or_tes)
-      return lp_lgpu_vs_gs_tes_supported(key, nir, info);
-   if (key->need_edgeflags || key->clip_user)
-      return false;
-   /* Zero-element widening (general, ex-M3 capture-only): a
-    * zero-element VS sources everything from system values
-    * (gl_VertexIndex) and marshals trivially -- the fetch loop
-    * in the jit func never touches an element or a vertex
-    * buffer, and any input slot it nevertheless declares reads
-    * the (0,0,0,1) unbacked fill (slots past the 2-slot
-    * attribute record decline in the translator). This branch
-    * is load-bearing, not just debt retirement: shader-visible
-    * buffer device addresses are GPU-form under LGPU_SIM
-    * (defect-8: a translated shader must never see a host
-    * pointer), and the dual obligation is that a shader which
-    * dereferences such an address must not run on the native
-    * JIT, which would dereference the GPU address as a host
-    * pointer (the buffer_device_address .vert and memory_model
-    * physbuffer .vert segfaults: zero-element pipelines whose
-    * VS dereferences a BDA). Admission therefore mirrors the
-    * one-element branch's guards exactly -- no vertex-color
-    * clamp (no shim counterpart) and the distinct output-slot
-    * count inside the shim's slot table -- on top of the
-    * GS/TES/edgeflag/clip-user refusal above. A zero-element
-    * VS that then declines in translation still runs native
-    * (accounted); a BDA-dereferencing decline shape remains
-    * exposed until a native-side address-resolve floor lands,
-    * which is why declines in this population must stay 0. */
-   if (key->nr_vertex_elements == 0)
-      return !key->clamp_vertex_color &&
-             key->num_outputs <= LP_LGPU_VS_NARROW_MAX_SLOTS;
-   /* B-VSGLOBAL widening: a single non-instanced float32
-    * element (the atomic *_reference vertex pipelines: one
-    * R32G32_FLOAT GENERIC0 element feeding a vec4 shader input,
-    * missing components filled). The marshaling is already
-    * element-count generic (fetch loop over nr_input_slots,
-    * format channel count, (0,0,0,1) fill), so this admits
-    * exactly that shape and nothing else: one element only,
-    * float32 1-4 channels only, no instancing, no vertex-color
-    * clamp (the shim does not clamp COLOR outputs -- native
-    * do_clamp_vertex_color has no shim counterpart), and the
-    * distinct output-slot count inside the shim's slot table.
-    * That bound alone does not make prepare() poison-free for
-    * an admitted variant: prepare() also poisons on facts this
-    * key does not carry (clip/cull distances written -- refused
-    * at the install site in draw_llvm.c -- a non-NIR shader, a
-    * missing/multi-slot position, or a distinct-slot count
-    * mismatch against the tgsi info). Pipelines
-    * matching this branch newly translate; all other
-    * one-element (and 3+-element) variants keep native JIT. */
-   if (key->nr_vertex_elements == 1) {
-      const struct pipe_vertex_element *e0 = &key->vertex_element[0];
-      return !e0->instance_divisor &&
-             (e0->src_format == PIPE_FORMAT_R32_FLOAT ||
-              e0->src_format == PIPE_FORMAT_R32G32_FLOAT ||
-              e0->src_format == PIPE_FORMAT_R32G32B32_FLOAT ||
-              e0->src_format == PIPE_FORMAT_R32G32B32A32_FLOAT) &&
-             !key->clamp_vertex_color &&
-             key->num_outputs <= LP_LGPU_VS_NARROW_MAX_SLOTS;
-   }
-   if (key->nr_vertex_elements != 2)
-      return false;
-   const struct pipe_vertex_element *e0 = &key->vertex_element[0];
-   const struct pipe_vertex_element *e1 = &key->vertex_element[1];
-   if (e0->instance_divisor || e1->instance_divisor)
-      return false;
-   /* M2 widening (block-validation phase): the marshaling below is
-    * format-generic (util_format_description channel counts), so any
-    * pair of float32 elements is in the subset -- the S2 gate's
-    * pos+color pairing was a bring-up restriction, not a marshaling
-    * requirement. texquad (pos2+uv2) and pos3+color3 pairs land here. */
-   const bool e0_f32 = e0->src_format == PIPE_FORMAT_R32G32_FLOAT ||
-                       e0->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
-   const bool e1_f32 = e1->src_format == PIPE_FORMAT_R32G32_FLOAT ||
-                       e1->src_format == PIPE_FORMAT_R32G32B32_FLOAT;
-   return e0_f32 && e1_f32 &&
-          key->num_outputs <= LP_LGPU_VS_NARROW_MAX_SLOTS;
+   /* One gate for both arms (Q7): the rasterizer-feeding arm
+    * takes the same widened carriage as the GS/TES-feeding
+    * arm, plus the scatter's clamp/edgeflag/user-clip
+    * carriage. Every refusal is censused; the old narrow
+    * arm's silent native fallback is retired, so the native
+    * VS remainder is exactly measurable from LGPU-GATE
+    * instances. */
+   return lp_lgpu_vs_general_supported(key, nir, info);
+}
+
+/* Translator slot paired with a draw data[] slot, or -1. */
+static int
+vs_xlate_slot_for_draw(const struct lp_lgpu_vs_layout *layout,
+                       int draw_slot)
+{
+   if (draw_slot < 0)
+      return -1;
+   for (unsigned s = 0; s < LP_LGPU_VS_MAX_SLOTS; s++)
+      if (layout->out_map[s] == draw_slot)
+         return (int)s;
+   return -1;
 }
 
 void
@@ -492,6 +491,32 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
    layout->bypass_viewport =
       key->has_gs_or_tes || key->bypass_viewport ||
       draw->vs.vertex_shader->info.writes_viewport_index;
+   /* Rasterizer-arm facts (Q6/Q7). Clamping is native's
+    * do_clamp_vertex_color over the COLOR/BCOLOR info slots;
+    * the key already carries clamp_vertex_color=0 with
+    * GS/TES present. */
+   layout->clamp_color =
+      key->clamp_vertex_color && !key->has_gs_or_tes;
+   layout->need_edgeflags = key->need_edgeflags;
+   layout->clip_user = key->clip_user;
+   layout->ucp_enable = key->ucp_enable;
+   layout->num_clip =
+      draw->vs.vertex_shader->info.num_written_clipdistance;
+   layout->edgeflag_xlate_slot = -1;
+   layout->cd_xlate_slot[0] = -1;
+   layout->cd_xlate_slot[1] = -1;
+   layout->cv_xlate_slot = -1;
+   {
+      const struct tgsi_shader_info *info =
+         &draw->vs.vertex_shader->info;
+      for (unsigned i = 0; i < info->num_outputs &&
+                           i < LP_LGPU_VS_MAX_SLOTS; i++)
+         if (info->output_semantic_name[i] ==
+                TGSI_SEMANTIC_COLOR ||
+             info->output_semantic_name[i] ==
+                TGSI_SEMANTIC_BCOLOR)
+            layout->color_draw_mask |= 1ull << i;
+   }
 
    /* pos_slot < 0 is not poison by itself: a VS may write no
     * gl_Position at all (imageStore/SSBO side effects plus
@@ -502,7 +527,6 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
     * mismatch between the tgsi-info position slot and the NIR
     * VARYING_SLOT_POS variable, checked after the pairing. */
    if (!layout->prog ||
-       draw->vs.vertex_shader->info.num_written_clipdistance != 0 ||
        draw->vs.vertex_shader->state.type != PIPE_SHADER_IR_NIR) {
       layout->poison = true;
       return;
@@ -569,6 +593,31 @@ lp_lgpu_vs_prepare(struct draw_context *draw,
    }
    if ((layout->pos_slot < 0) != (layout->pos_xlate_slot < 0) ||
        n_generic_nir != n_generic_info) {
+      layout->poison = true;
+      return;
+   }
+   /* Resolve the rasterizer-arm output slots through the
+    * pairing. A fact the pairing cannot express poisons the
+    * layout into the accounted native fallback, as a pairing
+    * mismatch does; the gate admits these shapes only when
+    * the pairing it mirrors succeeds, so poison here is the
+    * backstop, not the policy surface. */
+   if (layout->need_edgeflags)
+      layout->edgeflag_xlate_slot = vs_xlate_slot_for_draw(
+         layout, (int)draw->vs.edgeflag_output);
+   layout->cd_xlate_slot[0] = vs_xlate_slot_for_draw(
+      layout, (int)draw->vs.ccdistance_output[0]);
+   layout->cd_xlate_slot[1] = vs_xlate_slot_for_draw(
+      layout, (int)draw->vs.ccdistance_output[1]);
+   layout->cv_xlate_slot = vs_xlate_slot_for_draw(
+      layout, (int)draw->vs.clipvertex_output);
+   if ((layout->need_edgeflags &&
+        layout->edgeflag_xlate_slot < 0) ||
+       (layout->num_clip > 0 && layout->cd_xlate_slot[0] < 0) ||
+       (layout->num_clip > 4 && layout->cd_xlate_slot[1] < 0) ||
+       (layout->clip_user && layout->num_clip == 0 &&
+        layout->cv_xlate_slot < 0 &&
+        (int)draw->vs.clipvertex_output != layout->pos_slot)) {
       layout->poison = true;
       return;
    }
@@ -735,7 +784,8 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_VS_STACK_FLOOR;
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
-                                              LP_LGPU_VS_STACK_FLOOR);
+                                              LP_LGPU_VS_STACK_FLOOR,
+                                              LP_LGPU_WARP_WIDTH);
    if (!stack) {
       fprintf(stderr, "lp_lgpu: VS stack arena allocation failed\n");
       return lp_lgpu_vs_fallback(context, resources, io, vbuffers, count, start,
@@ -874,6 +924,12 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             if (e >= layout->nr_elems)
                continue; /* unbacked input slot: (0,0,0,1) fill */
             const struct pipe_vertex_element *elem = &layout->elems[e];
+            if (elem->src_format == PIPE_FORMAT_NONE) {
+               /* Unbound element: native fetch zeroes every
+                * channel, alpha included. */
+               rec[3] = 0.0f;
+               continue;
+            }
             const struct util_format_description *desc =
                util_format_description(elem->src_format);
             unsigned ncomp = desc->nr_channels;
@@ -883,10 +939,21 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
              * read zero; only components the format does not
              * carry take the (0,0,1) conversion fill.  A
              * four-component format therefore reads
-             * (0,0,0,0) out of range, not (0,0,0,1). */
-            rec[3] = ncomp < 4 ? 1.0f : 0.0f;
-            /* The gate restricts elements to float32 formats; copy
-             * the raw float components verbatim. The address is
+             * (0,0,0,0) out of range, not (0,0,0,1). The fill
+             * word is typed by the format class: a pure-integer
+             * format's alpha fill is the integer 1, not 1.0f. */
+            if (util_format_is_pure_uint(elem->src_format) ||
+                util_format_is_pure_sint(elem->src_format))
+               ((uint32_t *)rec)[3] = ncomp < 4 ? 1u : 0u;
+            else
+               rec[3] = ncomp < 4 ? 1.0f : 0.0f;
+            /* The fetch conversion is format-driven (Q5):
+             * util_format_unpack_rgba below applies the same
+             * conversion native gallivm fetch applies --
+             * pure-integer formats land as raw sign/zero-
+             * extended integer words, normalized/scaled/float
+             * formats as converted floats, missing components
+             * filled (0,0,1). The address is
              * the native fetch's: buffer base + the binding's
              * buffer_offset + index * stride + src_offset (cf.
              * draw_llvm.c's buf_offset = vb_buffer_offset +
@@ -930,9 +997,11 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
                   : vi;
             if (map &&
                 (uint64_t)fetch_idx * elem->src_stride < adj)
-               memcpy(rec, map + buf_off +
-                      (size_t)fetch_idx * elem->src_stride,
-                      ncomp * sizeof(float));
+               util_format_unpack_rgba(
+                  elem->src_format, rec,
+                  map + buf_off +
+                     (size_t)fetch_idx * elem->src_stride,
+                  1);
          }
          w.x[i][10] = params_gpu; /* a0 */
          w.x[i][11] = attrs_gpu +
@@ -986,8 +1055,16 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
          struct vertex_header *vh = (struct vertex_header *)
             ((uint8_t *)io + (size_t)(base + i) * stride);
          memset(vh, 0, stride);
-         vh->edgeflag = 1;      /* need_edgeflags is gated off */
+         vh->edgeflag = 1;
          vh->vertex_id = 0xFFFF; /* UNDEFINED_VERTEX_ID, as the JIT writes */
+         /* Native enable_cliptest (draw_llvm_generate): the
+          * clip test -- frustum, user planes and the edgeflag
+          * bit -- runs only in the rasterizer arm and only
+          * when a clip fact is present. */
+         const bool enable_cliptest =
+            !layout->has_gs_or_tes &&
+            (layout->clip_xy || layout->clip_z ||
+             layout->clip_user || layout->need_edgeflags);
          unsigned mask = 0;
          if (layout->pos_xlate_slot >= 0) {
             const float *pos = &outs[i][layout->pos_xlate_slot * 4];
@@ -999,6 +1076,52 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
              * clip_pos still carries the position verbatim. */
             mask = layout->has_gs_or_tes
                       ? 0 : lp_lgpu_clipmask(layout, pos);
+            /* User clip planes (Q6), mirroring
+             * generate_clipmask: with clip distances written,
+             * bit 6+i tests clip distance i over the
+             * ucp_enable set (defaulting to every written
+             * clip distance when the key carries no user
+             * planes); otherwise the legacy plane dot product
+             * against the clip-vertex output. NaN/Inf clip
+             * distances clip, as native's unordered test plus
+             * is_inf_or_nan does. */
+            if (enable_cliptest) {
+               unsigned ucp = layout->ucp_enable;
+               if (layout->num_clip > 0 && !layout->clip_user)
+                  ucp = (1u << layout->num_clip) - 1;
+               if (layout->clip_user || layout->num_clip > 0) {
+                  while (ucp) {
+                     const unsigned p = __builtin_ctz(ucp);
+                     ucp &= ~(1u << p);
+                     if (p >= 8)
+                        break; /* 8 user planes, as native */
+                     float dist;
+                     if (layout->num_clip > 0) {
+                        const int cd =
+                           layout->cd_xlate_slot[p / 4];
+                        dist = cd >= 0
+                           ? outs[i][cd * 4 + (p % 4)] : 0.0f;
+                     } else {
+                        const float *cv =
+                           layout->cv_xlate_slot >= 0
+                              ? &outs[i][layout->cv_xlate_slot * 4]
+                              : pos;
+                        const float *plane =
+                           (*context->planes)[6 + p];
+                        dist = plane[0] * cv[0];
+                        dist = fmaf(plane[1], cv[1], dist);
+                        dist = fmaf(plane[2], cv[2], dist);
+                        dist = fmaf(plane[3], cv[3], dist);
+                     }
+                     if (layout->num_clip > 0) {
+                        if (0.0f > dist || !isfinite(dist))
+                           mask |= 1u << (6 + p);
+                     } else if (0.0f > dist) {
+                        mask |= 1u << (6 + p);
+                     }
+                  }
+               }
+            }
             memcpy(vh->clip_pos, pos, 4 * sizeof(float));
             float *dpos = vh->data[layout->pos_slot];
             if (layout->bypass_viewport) {
@@ -1037,6 +1160,34 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
             if (draw_slot < 0)
                continue;
             memcpy(vh->data[draw_slot], &outs[i][s * 4], 4 * sizeof(float));
+         }
+         /* Vertex-color clamping (Q7): COLOR/BCOLOR slots
+          * clamp to [0,1], native do_clamp_vertex_color's
+          * min-then-max (fminf/fmaxf carry the same NaN
+          * behaviour as lp_build_clamp). */
+         if (layout->clamp_color) {
+            uint64_t cm = layout->color_draw_mask;
+            while (cm) {
+               const unsigned slot = __builtin_ctzll(cm);
+               cm &= ~(1ull << slot);
+               for (unsigned c = 0; c < 4; c++)
+                  vh->data[slot][c] =
+                     fmaxf(fminf(vh->data[slot][c], 1.0f), 0.0f);
+            }
+         }
+         /* Edgeflag (Q7): with the clip test active the header
+          * bit is the edgeflag output's == 1.0 test (a
+          * no-position VS never runs generate_clipmask, so
+          * the bit stays 0, as native convert_to_aos packs
+          * it); otherwise it is forced to 1. The return value
+          * reports a cleared edgeflag as clipping, mirroring
+          * clipmask_booli8's edge-bit xor. */
+         if (enable_cliptest && layout->need_edgeflags) {
+            vh->edgeflag =
+               layout->pos_xlate_slot >= 0 &&
+               layout->edgeflag_xlate_slot >= 0 &&
+               outs[i][layout->edgeflag_xlate_slot * 4] == 1.0f;
+            any_clip = any_clip || !vh->edgeflag;
          }
          any_clip = any_clip || mask != 0;
       }
