@@ -69,6 +69,10 @@
 #define SETRECON_XFAR_FUNCT7 LGPU_SETRECON_XFAR_FUNCT7
 #define SETRECON_BREAK_XFAR_FUNCT7 LGPU_SETRECON_BREAK_XFAR_FUNCT7
 #define SETRECON_CONTINUE_XFAR_FUNCT7 LGPU_SETRECON_CONTINUE_XFAR_FUNCT7
+#define SETRECON_WIDE_HI_FUNCT7 LGPU_SETRECON_WIDE_HI_FUNCT7
+#define SETRECON_WIDE_FUNCT7 LGPU_SETRECON_WIDE_FUNCT7
+#define SETRECON_BREAK_WIDE_FUNCT7 LGPU_SETRECON_BREAK_WIDE_FUNCT7
+#define SETRECON_CONTINUE_WIDE_FUNCT7 LGPU_SETRECON_CONTINUE_WIDE_FUNCT7
 /* Hang guard, not a contract: the S5 fractal FS runs up to ~200k
  * warp steps per stamp in the worst (long-march) case, times the
  * serialization of divergent sides, so the S1-era 1M bound faults
@@ -80,8 +84,13 @@
  * warp steps, most of them waiting. Barrier arrival is the
  * progress witness the guard can see; a warp stuck between
  * barriers -- including one spinning on a device-scope counter
- * whose producer never arrives -- still faults at 32M. */
-#define MAX_WARP_STEPS 32000000u
+ * whose producer never arrives -- still faults at 32M.  Recursive ray tracing at depth 13
+ * (recursiveTraces_*_13, real call carriage) legitimately
+ * exceeds 32M warp steps between barriers -- divergent
+ * traversal serialization across 13 nested traces -- and
+ * passes at 64M; the guard doubles, hang detection latency
+ * with it. */
+#define MAX_WARP_STEPS 64000000u
 /* Slice quantum: a warp spinning on a device-scope counter (the
  * BVH build kernels' global-sync phases) must not monopolise its
  * host thread or starve sibling warps of its workgroup. Returning
@@ -1140,6 +1149,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
    const uint32_t prog_bytes = prog_words * 4;
    uint32_t active, exited, dead, killed, pc, pending_recon;
    uint32_t pending_break, pending_continue;
+   int64_t pending_wide_hi = 0;
    struct lp_lgpu_mask_frame stack[MASK_STACK_MAX];
    int sp;
    unsigned steps;
@@ -1163,6 +1173,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       pending_recon = RECON_NONE;
       pending_break = RECON_NONE;
       pending_continue = RECON_NONE;
+      pending_wide_hi = 0;
       sp = 0;
       steps = 0;
       memset(w->rt_written, 0, sizeof(w->rt_written));
@@ -1184,12 +1195,13 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
       pending_recon = w->exec_pending_recon;
       pending_break = w->exec_pending_break;
       pending_continue = w->exec_pending_continue;
+      pending_wide_hi = w->exec_pending_wide_hi;
       sp = w->exec_sp;
       steps = w->exec_steps;
       memcpy(stack, w->exec_stack, sizeof(stack));
    }
 
-#define SAVE_EXEC() do {       w->exec_active = active; w->exec_exited = exited;       w->exec_dead = dead; w->exec_killed = killed; w->exec_pc = pc;       w->exec_pending_recon = pending_recon;       w->exec_pending_break = pending_break;       w->exec_pending_continue = pending_continue; w->exec_sp = sp;       w->exec_steps = steps;       memcpy(w->exec_stack, stack, sizeof(stack)); } while (0)
+#define SAVE_EXEC() do {       w->exec_active = active; w->exec_exited = exited;       w->exec_dead = dead; w->exec_killed = killed; w->exec_pc = pc;       w->exec_pending_recon = pending_recon;       w->exec_pending_break = pending_break;       w->exec_pending_continue = pending_continue;       w->exec_pending_wide_hi = pending_wide_hi; w->exec_sp = sp;       w->exec_steps = steps;       memcpy(w->exec_stack, stack, sizeof(stack)); } while (0)
 #define RET_DONE() do { SAVE_EXEC(); w->exec_done = true;       return LP_LGPU_RUN_DONE; } while (0)
 #define FAULT() do { w->fault_pc = pc; w->fault_word = insn;       SAVE_EXEC(); w->exec_done = true; return -1; } while (0)
 
@@ -2027,7 +2039,27 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
          break;
       }
       case OP_CUSTOM0: {
-         if (f7 == LGPU_SETRECON_FAR_FUNCT7 ||
+         if (f7 == SETRECON_WIDE_HI_FUNCT7) {
+            /* setrecon.wide.hi: arm the high imm18; the next word
+             * is the wide consumer (see lgpu_enc.h). */
+            pending_wide_hi = sext((((insn >> 12) & 0x1FFF)) |
+                                   (((insn >> 7) & 0x1F) << 13), 18);
+         } else if (f7 == SETRECON_WIDE_FUNCT7 ||
+                    f7 == SETRECON_BREAK_WIDE_FUNCT7 ||
+                    f7 == SETRECON_CONTINUE_WIDE_FUNCT7) {
+            const int64_t off = (pending_wide_hi << 18) |
+               (int64_t)((((insn >> 12) & 0x1FFF)) |
+                         (((insn >> 7) & 0x1F) << 13));
+            pending_wide_hi = 0;
+            if (f7 == SETRECON_WIDE_FUNCT7) {
+               pending_recon = (uint32_t)(pc + off);
+               pending_break = RECON_NONE;
+               pending_continue = RECON_NONE;
+            } else if (f7 == SETRECON_BREAK_WIDE_FUNCT7)
+               pending_break = (uint32_t)(pc + off);
+            else
+               pending_continue = (uint32_t)(pc + off);
+         } else if (f7 == LGPU_SETRECON_FAR_FUNCT7 ||
              f7 == SETRECON_BREAK_FAR_FUNCT7 ||
              f7 == SETRECON_CONTINUE_FAR_FUNCT7 ||
              f7 == SETRECON_XFAR_FUNCT7 ||
