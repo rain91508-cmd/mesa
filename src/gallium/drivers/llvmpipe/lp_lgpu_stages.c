@@ -315,7 +315,19 @@ patch_io_type_ok(const struct glsl_type *type)
 static bool
 tes_io_var_ok(const struct nir_shader *nir, nir_variable *var)
 {
-   if (var->data.compact) {
+   if (var->data.compact &&
+       !((var->data.mode == nir_var_shader_out ||
+          var->data.mode == nir_var_shader_in) &&
+         (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+          var->data.location == VARYING_SLOT_CLIP_DIST1 ||
+          var->data.location == VARYING_SLOT_CULL_DIST0 ||
+          var->data.location == VARYING_SLOT_CULL_DIST1))) {
+      /* Compact clip/cull-distance IO is admitted (Q6):
+       * the translator record addressing packs compact
+       * elements as channels of the claimed slot(s) and the
+       * identity out-map scatters them as the ccdistance data
+       * slots, as the VS shim already carries them. Other
+       * compact IO (tess levels) stays refused by name. */
       lp_lgpu_gate_refused("TES", "compact-io");
       return false;
    }
@@ -378,9 +390,11 @@ lp_lgpu_tes_variant_supported(const struct draw_tes_llvm_variant_key *key,
 {
    if (!key || !nir || !info)
       return tes_gate_refuse("no-nir");
-   if (info->num_written_clipdistance ||
-       info->num_written_culldistance)
-      return tes_gate_refuse("clip-cull-distance");
+   /* Clip/cull-distance writes are admitted (Q6): native TES
+    * packs clipmask 0 and the ccdistance slots scatter as
+    * ordinary data through tes_out_map, exactly as the GS
+    * shim already carries them; downstream clipping reads
+    * the data slots. */
    if (info->num_inputs > PIPE_MAX_SHADER_INPUTS ||
        info->num_outputs + extra_outputs > PIPE_MAX_SHADER_INPUTS)
       return tes_gate_refuse("io-slot-cap");
@@ -1909,6 +1923,10 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
       prog->frame_size > LP_LGPU_GS_STACK_FLOOR
          ? (size_t)((prog->frame_size + 15) & ~(size_t)15)
          : (size_t)LP_LGPU_GS_STACK_FLOOR;
+   /* Only LP_LGPU_GS_LANES lanes run (num_prims <= that, sp
+    * set per running lane below), so the arena and its
+    * registered extent cover those lanes only -- this is
+    * what bounds the retained arena under the GS frame cap. */
    uint8_t *stack = lp_lgpu_stage_stack_arena(stack_per_lane,
                                               LP_LGPU_GS_STACK_FLOOR,
                                               LP_LGPU_GS_LANES);

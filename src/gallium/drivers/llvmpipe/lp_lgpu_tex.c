@@ -546,6 +546,7 @@ lp_lgpu_sparse_texel(struct lp_lgpu_tex_ctx *ctx, unsigned img_entry,
                      const struct lp_lgpu_img_desc *desc,
                      enum pipe_format format,
                      int32_t cx, int32_t cy, int32_t cz,
+                     int32_t sample,
                      uint32_t *out_offset)
 {
    const uint32_t *tile = ctx->img_entry_sparse_tile[img_entry];
@@ -564,13 +565,23 @@ lp_lgpu_sparse_texel(struct lp_lgpu_tex_ctx *ctx, unsigned img_entry,
    const uint32_t td = tile[2] / fdesc->block.depth;
    const uint32_t ntx = DIV_ROUND_UP(desc->width, tile[0]);
    const uint32_t nty = DIV_ROUND_UP(desc->height, tile[1]);
+   /* Multisample sparse entries lay each sample out as its own
+    * plane at img_entry_sample_stride (lp_texture.c: sample_stride
+    * is the single-sample total size, the allocation repeats it
+    * per sample; the tile geometry already shrinks with the
+    * sample count through util_format_get_tilesize). The sample
+    * term therefore joins the offset before the residency page
+    * test, exactly as gallivm adds the MS offset before its
+    * residency gather. Single-sample entries carry stride 0. */
    const uint64_t offset =
       ((uint64_t)(bx / tw) + (uint64_t)(by / th) * ntx +
        (uint64_t)(bz / td) * ntx * nty) * 65536 +
       ((uint64_t)(bx % tw) + (uint64_t)(by % th) * tw +
        (uint64_t)(bz % td) * tw * th) *
          util_format_get_blocksize(format) +
-      (uint64_t)layer * desc->img_stride;
+      (uint64_t)layer * desc->img_stride +
+      (uint64_t)(uint32_t)sample *
+         ctx->img_entry_sample_stride[img_entry];
    const uint64_t page_bit =
       ctx->img_entry_sparse_base_page[img_entry] +
       (offset >> lp_lgpu_sparse_page_log2());
@@ -650,13 +661,11 @@ lp_lgpu_tex_store(struct lp_lgpu_tex_ctx *ctx,
       uint8_t *dst;
       if (ctx->img_entry_sparse_residency[img_entry]) {
          /* Sparse entry: the texel resolves through the tile
-          * model; an unbound tile drops the write (the model's
-          * unbound semantics). The entry is single-sample --
-          * the table build refuses sparse multisample -- so
-          * there is no sample term. */
+          * model (sample plane included); an unbound tile drops
+          * the write (the model's unbound semantics). */
          uint32_t soff;
          if (!lp_lgpu_sparse_texel(ctx, img_entry, desc, format,
-                                   cx, cy, cz, &soff))
+                                   cx, cy, cz, sample, &soff))
             continue;
          dst = tex_base + soff;
       } else {
@@ -1164,15 +1173,14 @@ lp_lgpu_tex_iatom(struct lp_lgpu_tex_ctx *ctx,
             uint8_t *texel;
             bool bound = true;
             if (ctx->img_entry_sparse_residency[img_entry]) {
-               /* Sparse entry: tile-model addressing; an
-                * unbound tile drops the RMW and the readback
-                * stays zero -- the out-of-range outcome. The
-                * entry is single-sample (the table build
-                * refuses sparse multisample). */
+               /* Sparse entry: tile-model addressing (sample
+                * plane included); an unbound tile drops the RMW
+                * and the readback stays zero -- the
+                * out-of-range outcome. */
                uint32_t soff;
                bound = lp_lgpu_sparse_texel(ctx, img_entry, desc,
                                             format, cx, cy, cz,
-                                            &soff);
+                                            sample, &soff);
                texel = tex_base + soff +
                   fdesc->channel[0].shift / 8;
             } else {
@@ -1381,7 +1389,8 @@ lp_lgpu_tex_load64(struct lp_lgpu_tex_ctx *ctx,
          if (ctx->img_entry_sparse_residency[entry]) {
             uint32_t soff;
             resident = lp_lgpu_sparse_texel(ctx, entry, desc, format,
-                                              cx, cy, cz, &soff);
+                                              cx, cy, cz, sample,
+                                              &soff);
             if (resident)
                memcpy(&texel,
                       tex_base + soff + fdesc->channel[0].shift / 8,
@@ -1728,8 +1737,12 @@ lp_lgpu_tex_op_impl(void *opaque, struct lp_lgpu_warp_state *w,
        * static state is tiled, so ask for the gather exactly
        * as for a sparse texture; the writeback then applies
        * the storage model's unbound semantics (reads return
-       * zero) from the gathered code. Sampled forms never
-       * name storage entries. */
+       * zero) from the gathered code. A multisample sparse
+       * entry also carries FETCH_MS: gallivm composes the
+       * tiled offset, the per-sample stride offset and the
+       * residency gather over their sum, which is the native
+       * sparse-MS layout. Sampled forms never name storage
+       * entries. */
       groups[g].sparse_storage =
          is_fetch &&
          ctx->img_entry_sparse_residency[groups[g].img_entry] != NULL;
@@ -2826,18 +2839,22 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
              * so tex.load rides the fetch path unchanged. */
             const struct lp_jit_image *ji = &desc->image;
             const bool sparse = ji->residency != NULL;
-            if (sparse && ji->num_samples > 1) {
-               /* Sparse multisample storage image: the fetch
-                * state's MS encoding (nr_samples in last_level)
-                * cannot coexist with the tiled synthesis below,
-                * and no CTS population reaches this shape; keep
-                * refusing it (gates item 3, judgment call 1). */
-               if (lp_lgpu_debug_enabled())
-                  fprintf(stderr, "lp_lgpu: tex slot %u: sparse "
-                                  "multisample storage image not "
-                                  "representable\n", s);
-               return false;
-            }
+            /* Sparse multisample storage images publish like
+             * sparse single-sample ones (fallback-311 misc,
+             * 2026-12-27: the multisampled_image_sparse_binding
+             * population, 22 cases, reached this refusal). The
+             * synthesized fetch state below carries both
+             * encodings at once -- nr_samples in last_level and
+             * the sample stride in mip_offsets[SAMPLE_STRIDE]
+             * for the MS fetch, residency in the stride-array
+             * union slot and the view offset in mip_offsets[0]
+             * for the tiled fetch -- and gallivm composes them
+             * (tiled offset + sample * sample_stride, residency
+             * gathered over the sum), mirroring the native
+             * layout and the sampled sparse-MS publication in
+             * the texture branch. The manual store/iatom/load64
+             * paths add the same sample-plane term in
+             * lp_lgpu_sparse_texel. */
             if (!ji->base) {
                /* Null storage descriptor (fix E): publish the
                 * null entry, static and dynamic alike. */
@@ -2913,6 +2930,12 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                sparse_floor = (size_t)ntx * nty * 65536 *
                   (sparse_3d ? ntz
                              : (ji->depth ? ji->depth : 1));
+               /* The region extent must also cover the sample
+                * planes past the first: each plane repeats the
+                * tile space at ji->sample_stride. */
+               if (samples > 1)
+                  sparse_floor += (size_t)(samples - 1) *
+                                  ji->sample_stride;
             }
             if (ctx->nr_img_entries >= LP_LGPU_MAX_IMG_ENTRIES) {
                if (lp_lgpu_debug_enabled())

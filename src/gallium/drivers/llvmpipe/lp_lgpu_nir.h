@@ -215,18 +215,19 @@ struct lp_lgpu_as_slot {
  * threads that run such a program. */
 #define LP_LGPU_FS_FRAME_MAX (512 * 1024)
 #define LP_LGPU_VS_FRAME_MAX (512 * 1024)
-/* GS frame cap (binding_model fallback family, 2026-12-27):
- * the descriptor-buffer multiple/push geometry programs
- * measure 607-1076 KiB frames (the same unrolled descriptor
- * access the frag/vert forms measure at ~310-375 KiB, widened
- * by per-vertex input carriage and the giant-block FastISel
- * form's uncoalesced cross-block slots), past the 512 KiB
- * record-graphics bound. The GS shim provisions its stack
- * arena from the measured frame for its 4 lanes only
+/* GS frame cap (fallback311 families A+C, 2026-12-27): the
+ * descriptor-buffer multiple/push geometry programs measure
+ * 607-1076 KiB frames and the spirv_assembly 16bit_storage
+ * geom programs 653280..1340464 bytes -- the same bodies whose
+ * frag/vert forms measure ~310-377 KiB, widened by per-vertex
+ * IO carriage and uncoalesced cross-block slots -- past the
+ * 512 KiB record-graphics bound. The GS shim provisions its
+ * stack arena from the measured frame for its 4 lanes only
  * (lp_lgpu_stages.c), so a 2 MiB cap retains at most
  * 4 x 2 MiB = 8 MiB per thread, only on threads running such
- * a program -- less than the FS/VS worst case above. VS/TES/
- * TCS keep the 512 KiB bound: their arenas are warp-wide. */
+ * a program. VS/TES/TCS keep the 512 KiB bound: their arenas
+ * are warp-wide. The cap is an acceptance bound only; ordinary
+ * GS programs provision only their measured frame. */
 #define LP_LGPU_GS_FRAME_MAX (2 * 1024 * 1024)
 
 struct lp_lgpu_program {
@@ -236,7 +237,8 @@ struct lp_lgpu_program {
    /** Entry frame size in bytes: the total sp adjustment of the
     * compiled entry prologue, measured at codegen (see
     * lp_lgpu_nir.c). Bounded by LP_LGPU_CS_FRAME_MAX for CS,
-    * LP_LGPU_FRAME_MAX for FS, and LP_LGPU_VS_FRAME_MAX for VS;
+    * LP_LGPU_FS_FRAME_MAX for FS, LP_LGPU_VS_FRAME_MAX for
+    * VS/TES/TCS, and LP_LGPU_GS_FRAME_MAX for GS;
     * translation declines past the bound, so a translated
     * program's frame always fits the per-lane stack its shim
     * provisions for it. */

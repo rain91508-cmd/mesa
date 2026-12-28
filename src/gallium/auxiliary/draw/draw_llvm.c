@@ -646,18 +646,14 @@ draw_llvm_create_variant(struct draw_llvm *llvm,
           &variant->key,
           llvm->draw->vs.vertex_shader->state.type == PIPE_SHADER_IR_NIR
              ? llvm->draw->vs.vertex_shader->state.ir.nir : NULL,
-          &llvm->draw->vs.vertex_shader->info) &&
-       !llvm->draw->vs.vertex_shader->info.num_written_clipdistance &&
-       !llvm->draw->vs.vertex_shader->info.num_written_culldistance) {
+          &llvm->draw->vs.vertex_shader->info)) {
       /* S2: install the sim shim only when the real shader's NIR
-       * translated; otherwise keep the native JIT for this variant.
-       * A VS writing gl_ClipDistance/gl_CullDistance is refused:
-       * the shim has no clip/cull carriage (prepare() poisons such
-       * a layout into clip-all) and full carriage is deferred --
-       * native JIT is the correct path. In the GS/TES-feeding arm
-       * the gate censuses that refusal (LGPU-GATE stage=VS) along
-       * with every other shape the widened carriage cannot
-       * express; the check below is the backstop for both arms. */
+       * translated; otherwise keep the native JIT for this
+       * variant. The gate censuses every refusal (LGPU-GATE
+       * stage=VS) in both arms; clip/cull-distance writes are
+       * admitted since the fallback-311 misc landing (Q6: the
+       * ccdistance slots scatter as data and the rasterizer
+       * arm computes the user clipmask bits). */
       void *prog = NULL;
       if (llvm->draw->vs.vertex_shader->state.type == PIPE_SHADER_IR_NIR)
          prog = lp_lgpu_translate_nir(
