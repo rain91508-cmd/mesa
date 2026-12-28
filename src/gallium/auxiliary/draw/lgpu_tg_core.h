@@ -1,6 +1,7 @@
-/* lgpu_tg_core.h -- TG tessellation generator core (ADR-0016).
+/* lgpu_tg_core.h -- TG tessellation generator core (ADR-0016;
+ * rate width Q8.4 / ADR-0018).
  *
- * Scalar C transcription of CHWTessellator, the Microsoft D3D11
+ * C transcription of CHWTessellator, the Microsoft D3D11
  * fixed-function tessellator reference as carried in mesa
  * src/gallium/auxiliary/tessellator/ (the host generator this
  * replaces). The subdivision algorithm is transcribed operation
@@ -21,6 +22,28 @@
  *    sink form checks that (m_Error) rather than assuming it.
  *    TG state is the factor contexts plus sequencer counters:
  *    sub-KB, per the Q8 pricing.
+ *  - Rate width (Q8.4 ruled (b), ADR-0018): TG generation width
+ *    is a parameter, LGPU_TG_WIDTH_DEFAULT points/cycle, values
+ *    1/2/4. Points emit in beats of up to width points and
+ *    indices in beats of up to 6*width indices (the scalar
+ *    form's 1 point + 6 indices per cycle, scaled: the stitch
+ *    sequencer issues 2*width triangles/cycle). Beats are
+ *    consecutive slices of the scalar generation stream, so the
+ *    point/index streams are bit-identical at every width; only
+ *    beat boundaries and the cycle account change. Silicon form:
+ *    width replicated point-placement lanes (placement is a pure
+ *    function of factor context + point index, so lanes are
+ *    independent) and a stitch sequencer unrolled to issue
+ *    2*width triangles/cycle in ring order, trailing placement
+ *    by a ring so the two streams overlap; generation cycles
+ *    per patch are max(point beats, index beats). This
+ *    functional core computes the scalar stream and groups it
+ *    into beats -- rate is the architectural parameter plus the
+ *    cycle account, the function is width-invariant. Coupled
+ *    knob: SETUP bandwidth (primitives/cycle, parameter in
+ *    blocks/common/lgpu_tg.h); TG produces ~2 primitives per
+ *    generated point at high levels, so width >= ceil(SETUP/2)
+ *    keeps TG off the bottleneck path if SETUP widens.
  *
  * This header is the single TG core: identical copies live in
  * lgpu blocks/geom/ and in the mesa fork
@@ -57,6 +80,16 @@
 #include <string.h>
 
 #define LGPU_TG_MAX_FACTOR 64
+/* Rate width parameter (Q8.4/ADR-0018): points/cycle, 1/2/4.
+ * Default 2 (pricing in the Q8.4 record): covers SETUP up to
+ * 4 primitives/cycle under the width >= ceil(SETUP/2) coupling,
+ * halves the trivial-TES level-64 corner vs scalar, at half the
+ * placement-lane / stitch-issue cost of width 4. */
+#ifndef LGPU_TG_WIDTH_DEFAULT /* blocks/common/lgpu_tg.h may pin these first */
+#define LGPU_TG_WIDTH_DEFAULT 2
+#define LGPU_TG_WIDTH_MAX 4
+#endif
+#define LGPU_TG_INDICES_PER_LANE 6 /* index port per point lane */
 #ifndef LGPU_TG_MAX_POINTS /* blocks/common/lgpu_tg.h may pin these first */
 #define LGPU_TG_MAX_POINTS ((LGPU_TG_MAX_FACTOR + 1) * (LGPU_TG_MAX_FACTOR + 1)) /* 4225 */
 #define LGPU_TG_MAX_INDICES (LGPU_TG_MAX_FACTOR * LGPU_TG_MAX_FACTOR * 2 * 3)    /* 24576 */
@@ -150,11 +183,16 @@ struct lgpu_tg_index_patch_ctx2 {
 
 /* One TG instance (one per slice in the architecture; the block
  * model launches one). The emit sink receives domain points
- * (u, v f32 bit patterns) and indices in generation order;
- * counts land in m_NumPoints / m_NumIndices. m_Error is set if
- * generation ever defines a point/index out of sequence or past
- * the architectural maxima -- a transcription guard, checked by
- * every consumer. */
+ * (u, v f32 bit patterns, interleaved) and indices in generation
+ * order, in beats of up to m_Width points / 6*m_Width indices
+ * (Q8.4); counts land in m_NumPoints / m_NumIndices. m_Error is
+ * set if generation ever defines a point/index out of sequence
+ * or past the architectural maxima, or the width is not 1/2/4 --
+ * a transcription guard, checked by every consumer. Consumers
+ * call lgpu_tg_flush_beats after each patch: it emits the tail
+ * beats, returns the patch generation cycles
+ * (max(point beats, index beats), overlapped streams), and
+ * resets the beat account for the next patch. */
 struct lgpu_tg {
   enum lgpu_tg_parity m_originalParity;
   enum lgpu_tg_parity m_parity;
@@ -170,17 +208,26 @@ struct lgpu_tg {
   int m_bUsingPatchedIndices2;
   struct lgpu_tg_index_patch_ctx m_IndexPatchContext;
   struct lgpu_tg_index_patch_ctx2 m_IndexPatchContext2;
+  int m_Width;      /* points/cycle: 1, 2, or 4 */
+  int m_PointBeats; /* beats emitted this patch */
+  int m_IndexBeats;
+  int m_PointBeatN; /* points buffered in the open beat */
+  int m_IndexBeatN; /* indices buffered in the open beat */
+  uint32_t m_PointBeat[2 * LGPU_TG_WIDTH_MAX];
+  uint32_t m_IndexBeat[LGPU_TG_INDICES_PER_LANE * LGPU_TG_WIDTH_MAX];
   void *sink_ctx;
-  void (*emit_point)(void *ctx, uint32_t u_bits, uint32_t v_bits);
-  void (*emit_index)(void *ctx, uint32_t index);
+  void (*emit_points)(void *ctx, const uint32_t *uv, int n);
+  void (*emit_indices)(void *ctx, const uint32_t *indices, int n);
 };
 
 static inline void lgpu_tg_init(struct lgpu_tg *tg,
                                 enum lgpu_tg_partitioning partitioning,
                                 enum lgpu_tg_output_prim output_primitive,
-                                void *sink_ctx,
-                                void (*emit_point)(void *, uint32_t, uint32_t),
-                                void (*emit_index)(void *, uint32_t)) {
+                                int width, void *sink_ctx,
+                                void (*emit_points)(void *,
+                                                    const uint32_t *, int),
+                                void (*emit_indices)(void *,
+                                                     const uint32_t *, int)) {
   memset(tg, 0, sizeof(*tg));
   tg->m_partitioning = partitioning;
   tg->m_originalPartitioning = partitioning;
@@ -199,9 +246,37 @@ static inline void lgpu_tg_init(struct lgpu_tg *tg,
   }
   tg->m_originalParity = tg->m_parity;
   tg->m_outputPrimitive = output_primitive;
+  if (width == 0)
+    width = LGPU_TG_WIDTH_DEFAULT;
+  if (width != 1 && width != 2 && width != 4) {
+    tg->m_Error = 1;
+    width = LGPU_TG_WIDTH_DEFAULT;
+  }
+  tg->m_Width = width;
   tg->sink_ctx = sink_ctx;
-  tg->emit_point = emit_point;
-  tg->emit_index = emit_index;
+  tg->emit_points = emit_points;
+  tg->emit_indices = emit_indices;
+}
+
+/* Emit tail beats, return patch generation cycles (overlapped
+ * point/index streams: max of the two beat counts), reset the
+ * beat account. Call after every tessellate entry. */
+static inline int lgpu_tg_flush_beats(struct lgpu_tg *tg) {
+  if (tg->m_PointBeatN) {
+    tg->emit_points(tg->sink_ctx, tg->m_PointBeat, tg->m_PointBeatN);
+    tg->m_PointBeatN = 0;
+    tg->m_PointBeats++;
+  }
+  if (tg->m_IndexBeatN) {
+    tg->emit_indices(tg->sink_ctx, tg->m_IndexBeat, tg->m_IndexBeatN);
+    tg->m_IndexBeatN = 0;
+    tg->m_IndexBeats++;
+  }
+  int cycles = tg->m_PointBeats > tg->m_IndexBeats ? tg->m_PointBeats
+                                                    : tg->m_IndexBeats;
+  tg->m_PointBeats = 0;
+  tg->m_IndexBeats = 0;
+  return cycles;
 }
 
 /* ---- factor front-end: f32 bit-pattern ops, integer only ---- */
@@ -475,15 +550,25 @@ static void tg_StitchTransition(struct lgpu_tg *, int, int, int,
 
 /* Streaming DefinePoint / DefineIndex: the reference stores at
  * pointStorageOffset / indexStorageOffset; both are sequential
- * in every generation path, checked here. */
+ * in every generation path, checked here. Emit is beat-grouped
+ * at the width parameter (Q8.4): points collect into beats of
+ * m_Width, indices into beats of 6*m_Width -- consecutive slices
+ * of the scalar stream, so stream order/content are identical
+ * at every width. */
 static int tg_DefinePoint(struct lgpu_tg *tg, lgpu_tg_fxp fxpU,
                           lgpu_tg_fxp fxpV, int pointStorageOffset) {
   if (pointStorageOffset != tg->m_PointEmit ||
       pointStorageOffset >= LGPU_TG_MAX_POINTS)
     tg->m_Error = 1;
-  else
-    tg->emit_point(tg->sink_ctx, tg_fixed_to_float(fxpU),
-                   tg_fixed_to_float(fxpV));
+  else {
+    tg->m_PointBeat[2 * tg->m_PointBeatN] = tg_fixed_to_float(fxpU);
+    tg->m_PointBeat[2 * tg->m_PointBeatN + 1] = tg_fixed_to_float(fxpV);
+    if (++tg->m_PointBeatN == tg->m_Width) {
+      tg->emit_points(tg->sink_ctx, tg->m_PointBeat, tg->m_PointBeatN);
+      tg->m_PointBeatN = 0;
+      tg->m_PointBeats++;
+    }
+  }
   tg->m_PointEmit++;
   return pointStorageOffset;
 }
@@ -494,8 +579,14 @@ static void tg_DefineIndex(struct lgpu_tg *tg, int index,
       indexStorageOffset >= LGPU_TG_MAX_INDICES || index < 0 ||
       index >= LGPU_TG_MAX_POINTS)
     tg->m_Error = 1;
-  else
-    tg->emit_index(tg->sink_ctx, (uint32_t)index);
+  else {
+    tg->m_IndexBeat[tg->m_IndexBeatN] = (uint32_t)index;
+    if (++tg->m_IndexBeatN == LGPU_TG_INDICES_PER_LANE * tg->m_Width) {
+      tg->emit_indices(tg->sink_ctx, tg->m_IndexBeat, tg->m_IndexBeatN);
+      tg->m_IndexBeatN = 0;
+      tg->m_IndexBeats++;
+    }
+  }
   tg->m_IndexEmit++;
 }
 

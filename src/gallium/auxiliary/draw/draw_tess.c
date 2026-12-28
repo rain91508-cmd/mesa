@@ -27,7 +27,7 @@
 #include "draw_llvm.h"
 #endif
 
-#include "lgpu_tg_core.h" /* LGPU TG model (ADR-0016) */
+#include "lgpu_tg_core.h" /* LGPU TG model (ADR-0016, width ADR-0018) */
 #include "nir/nir_to_tgsi_info.h"
 #include "util/u_prim.h"
 #include "util/u_math.h"
@@ -277,18 +277,23 @@ llvm_fetch_tes_input(struct draw_context *draw,
 
 
 /* LGPU TG carriage (Q8.1 ruled (a), ADR-0016): patch subdivision
- * runs on the TG model -- the dedicated scalar tessellation
- * generator core (lgpu_tg_core.h, identical copy in lgpu
- * blocks/geom/) -- instead of the host CHWTessellator
- * (p_tessellate). The core is integer FXP 15.16 with an
- * integer factor front-end: factors cross as f32 bit patterns,
- * points/indices stream through the emit sink into the arrays
- * TES launch consumes. Bit-exact against the host generator
- * (lgpu blocks/checker/tg_diff.py), so TES carriage -- sim or
+ * runs on the TG model -- the dedicated tessellation generator
+ * core (lgpu_tg_core.h, identical copy in lgpu blocks/geom/) --
+ * instead of the host CHWTessellator (p_tessellate). The core
+ * is integer FXP 15.16 with an integer factor front-end:
+ * factors cross as f32 bit patterns, points/indices stream
+ * through the emit sink into the arrays TES launch consumes.
+ * Bit-exact against the host generator (lgpu
+ * blocks/checker/tg_diff.py), so TES carriage -- sim or
  * declined/native -- sees identical domain points and indices.
  * The sink arrays are the draw-side materialization TES launch
  * already required; the TG block streams the same order into
- * GPU memory. */
+ * GPU memory. Rate width (Q8.4 ruled (b), ADR-0018) is the
+ * core's width parameter, 1/2/4 points/cycle, default
+ * LGPU_TG_WIDTH_DEFAULT; LGPU_TG_WIDTH in the environment
+ * overrides it (model knob, for width-differential runs).
+ * Beats slice the scalar stream consecutively, so the arrays
+ * are identical at every width. */
 struct draw_tg_factors {
    float outer_tf[4];
    float inner_tf[2];
@@ -313,19 +318,36 @@ struct draw_tg_state {
 };
 
 static void
-draw_tg_emit_point(void *ctx, uint32_t u_bits, uint32_t v_bits)
+draw_tg_emit_points(void *ctx, const uint32_t *uv, int n)
 {
    struct draw_tg_state *st = ctx;
-   memcpy(&st->domain_points_u[st->n_points], &u_bits, sizeof(u_bits));
-   memcpy(&st->domain_points_v[st->n_points], &v_bits, sizeof(v_bits));
-   st->n_points++;
+   for (int i = 0; i < n; i++) {
+      memcpy(&st->domain_points_u[st->n_points], &uv[2 * i],
+             sizeof(uint32_t));
+      memcpy(&st->domain_points_v[st->n_points], &uv[2 * i + 1],
+             sizeof(uint32_t));
+      st->n_points++;
+   }
 }
 
 static void
-draw_tg_emit_index(void *ctx, uint32_t index)
+draw_tg_emit_indices(void *ctx, const uint32_t *indices, int n)
 {
    struct draw_tg_state *st = ctx;
-   st->indices[st->n_indices++] = index;
+   for (int i = 0; i < n; i++)
+      st->indices[st->n_indices++] = indices[i];
+}
+
+static int
+draw_tg_width(void)
+{
+   const char *env = getenv("LGPU_TG_WIDTH");
+   if (env) {
+      int w = atoi(env);
+      if (w == 1 || w == 2 || w == 4)
+         return w;
+   }
+   return LGPU_TG_WIDTH_DEFAULT;
 }
 
 static struct draw_tg_state *
@@ -351,8 +373,9 @@ draw_tg_init(enum mesa_prim prim_mode, enum pipe_tess_spacing spacing,
 
    struct draw_tg_state *st = MALLOC(sizeof(*st));
    st->prim_mode = prim_mode;
-   lgpu_tg_init(&st->tg, partitioning[spacing], out_prim, st,
-                draw_tg_emit_point, draw_tg_emit_index);
+   lgpu_tg_init(&st->tg, partitioning[spacing], out_prim,
+                draw_tg_width(), st,
+                draw_tg_emit_points, draw_tg_emit_indices);
    return st;
 }
 
@@ -399,6 +422,7 @@ draw_tg_tessellate(struct draw_tg_state *st,
       data->num_indices = 0;
       return;
    }
+   lgpu_tg_flush_beats(&st->tg); /* tail beats; cycles unused here */
    assert(!st->tg.m_Error);
    assert(st->n_points == (uint32_t)st->tg.m_NumPoints);
    assert(st->n_indices == (uint32_t)st->tg.m_NumIndices);
