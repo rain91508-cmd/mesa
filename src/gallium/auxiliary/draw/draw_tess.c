@@ -27,7 +27,7 @@
 #include "draw_llvm.h"
 #endif
 
-#include "tessellator/p_tessellator.h"
+#include "lgpu_tg_core.h" /* LGPU TG model (ADR-0016) */
 #include "nir/nir_to_tgsi_info.h"
 #include "util/u_prim.h"
 #include "util/u_math.h"
@@ -275,6 +275,140 @@ llvm_fetch_tes_input(struct draw_context *draw,
    }
 }
 
+
+/* LGPU TG carriage (Q8.1 ruled (a), ADR-0016): patch subdivision
+ * runs on the TG model -- the dedicated scalar tessellation
+ * generator core (lgpu_tg_core.h, identical copy in lgpu
+ * blocks/geom/) -- instead of the host CHWTessellator
+ * (p_tessellate). The core is integer FXP 15.16 with an
+ * integer factor front-end: factors cross as f32 bit patterns,
+ * points/indices stream through the emit sink into the arrays
+ * TES launch consumes. Bit-exact against the host generator
+ * (lgpu blocks/checker/tg_diff.py), so TES carriage -- sim or
+ * declined/native -- sees identical domain points and indices.
+ * The sink arrays are the draw-side materialization TES launch
+ * already required; the TG block streams the same order into
+ * GPU memory. */
+struct draw_tg_factors {
+   float outer_tf[4];
+   float inner_tf[2];
+};
+
+struct draw_tg_data {
+   uint32_t num_indices;
+   uint32_t num_domain_points;
+   uint32_t *indices;
+   float *domain_points_u;
+   float *domain_points_v;
+};
+
+struct draw_tg_state {
+   struct lgpu_tg tg;
+   enum mesa_prim prim_mode;
+   float domain_points_u[LGPU_TG_MAX_POINTS];
+   float domain_points_v[LGPU_TG_MAX_POINTS];
+   uint32_t indices[LGPU_TG_MAX_INDICES];
+   uint32_t n_points;
+   uint32_t n_indices;
+};
+
+static void
+draw_tg_emit_point(void *ctx, uint32_t u_bits, uint32_t v_bits)
+{
+   struct draw_tg_state *st = ctx;
+   memcpy(&st->domain_points_u[st->n_points], &u_bits, sizeof(u_bits));
+   memcpy(&st->domain_points_v[st->n_points], &v_bits, sizeof(v_bits));
+   st->n_points++;
+}
+
+static void
+draw_tg_emit_index(void *ctx, uint32_t index)
+{
+   struct draw_tg_state *st = ctx;
+   st->indices[st->n_indices++] = index;
+}
+
+static struct draw_tg_state *
+draw_tg_init(enum mesa_prim prim_mode, enum pipe_tess_spacing spacing,
+             bool vertex_order_cw, bool point_mode)
+{
+   /* Spacing and output-primitive mapping as p_tessellator's
+    * wrapper had it (equal spacing is integer partitioning). */
+   static const enum lgpu_tg_partitioning partitioning[] = {
+      [PIPE_TESS_SPACING_FRACTIONAL_ODD] = LGPU_TG_PART_FRACTIONAL_ODD,
+      [PIPE_TESS_SPACING_FRACTIONAL_EVEN] = LGPU_TG_PART_FRACTIONAL_EVEN,
+      [PIPE_TESS_SPACING_EQUAL] = LGPU_TG_PART_INTEGER,
+   };
+   enum lgpu_tg_output_prim out_prim;
+   if (point_mode)
+      out_prim = LGPU_TG_OUT_POINT;
+   else if (prim_mode == MESA_PRIM_LINES)
+      out_prim = LGPU_TG_OUT_LINE;
+   else if (vertex_order_cw)
+      out_prim = LGPU_TG_OUT_TRIANGLE_CW;
+   else
+      out_prim = LGPU_TG_OUT_TRIANGLE_CCW;
+
+   struct draw_tg_state *st = MALLOC(sizeof(*st));
+   st->prim_mode = prim_mode;
+   lgpu_tg_init(&st->tg, partitioning[spacing], out_prim, st,
+                draw_tg_emit_point, draw_tg_emit_index);
+   return st;
+}
+
+static uint32_t
+draw_tg_factor_bits(float f)
+{
+   uint32_t bits;
+   memcpy(&bits, &f, sizeof(bits));
+   return bits;
+}
+
+static void
+draw_tg_tessellate(struct draw_tg_state *st,
+                   const struct draw_tg_factors *factors,
+                   struct draw_tg_data *data)
+{
+   st->n_points = 0;
+   st->n_indices = 0;
+   switch (st->prim_mode) {
+   case MESA_PRIM_QUADS:
+      lgpu_tg_tessellate_quad(&st->tg,
+                              draw_tg_factor_bits(factors->outer_tf[0]),
+                              draw_tg_factor_bits(factors->outer_tf[1]),
+                              draw_tg_factor_bits(factors->outer_tf[2]),
+                              draw_tg_factor_bits(factors->outer_tf[3]),
+                              draw_tg_factor_bits(factors->inner_tf[0]),
+                              draw_tg_factor_bits(factors->inner_tf[1]));
+      break;
+   case MESA_PRIM_TRIANGLES:
+      lgpu_tg_tessellate_tri(&st->tg,
+                             draw_tg_factor_bits(factors->outer_tf[0]),
+                             draw_tg_factor_bits(factors->outer_tf[1]),
+                             draw_tg_factor_bits(factors->outer_tf[2]),
+                             draw_tg_factor_bits(factors->inner_tf[0]));
+      break;
+   case MESA_PRIM_LINES:
+      lgpu_tg_tessellate_isoline(&st->tg,
+                                 draw_tg_factor_bits(factors->outer_tf[0]),
+                                 draw_tg_factor_bits(factors->outer_tf[1]));
+      break;
+   default:
+      assert(0);
+      data->num_domain_points = 0;
+      data->num_indices = 0;
+      return;
+   }
+   assert(!st->tg.m_Error);
+   assert(st->n_points == (uint32_t)st->tg.m_NumPoints);
+   assert(st->n_indices == (uint32_t)st->tg.m_NumIndices);
+   data->num_domain_points = st->n_points;
+   data->domain_points_u = st->domain_points_u;
+   data->domain_points_v = st->domain_points_v;
+   data->num_indices = st->n_indices;
+   data->indices = st->indices;
+}
+
 static void
 llvm_fetch_tess_factors(struct draw_context *draw,
                         unsigned patch_id,
@@ -282,7 +416,7 @@ llvm_fetch_tess_factors(struct draw_context *draw,
                         const float (*input_ptr)[4],
                         unsigned input_vertex_stride,
                         const struct tgsi_shader_info *input_info,
-                        struct pipe_tessellation_factors *factors)
+                        struct draw_tg_factors *factors)
 {
    int outer_slot = draw_tes_get_input_index(
       TGSI_SEMANTIC_TESSOUTER, 0, input_info);
@@ -311,8 +445,8 @@ static void
 llvm_tes_run(struct draw_context *draw,
              uint32_t prim_id,
              uint32_t patch_vertices_in,
-             struct pipe_tessellator_data *tess_data,
-             struct pipe_tessellation_factors *tess_factors,
+             struct draw_tg_data *tess_data,
+             struct draw_tg_factors *tess_factors,
              struct vertex_header *output)
 {
    if (draw->tes.current_variant->lgpu_prog) {
@@ -367,9 +501,9 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
    const float (*input)[4] = (const float (*)[4])input_verts->verts->data;
    unsigned input_stride = input_verts->vertex_size;
 
-   struct pipe_tessellation_factors factors;
-   struct pipe_tessellator_data data = { 0 };
-   struct pipe_tessellator *ptess = p_tess_init(tess_info->prim_mode,
+   struct draw_tg_factors factors;
+   struct draw_tg_data data = { 0 };
+   struct draw_tg_state *ptess = draw_tg_init(tess_info->prim_mode,
                                                 tess_info->spacing,
                                                 draw->tess_ccw_flip ? !tess_info->vertex_order_ccw : tess_info->vertex_order_ccw,
                                                 tess_info->point_mode);
@@ -382,15 +516,11 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
       llvm_fetch_tess_factors(draw, i, num_input_vertices_per_patch,
                               input, input_stride, input_info, &factors);
 
-      /**
-       * Tessellate with the factors for this primitive.
-       * Make sure subnormals are not flushed to zero during tessellation.
-       * This is the behavior required by D3D11. OpenGL doesn't care.
-       */
-      unsigned fpstate = util_fpstate_get();
-      util_fpstate_set(draw->fpstate);  /* do not flush subnormals */
-      p_tessellate(ptess, &factors, &data);
-      util_fpstate_set(fpstate);                /* flush subnormals again */
+      /* Tessellate with the factors for this primitive on the
+       * TG model. The core is integer-only (factors cross as
+       * bit patterns), so the host generator's subnormal-flush
+       * fpstate dance has no counterpart here. */
+      draw_tg_tessellate(ptess, &factors, &data);
 
       if (data.num_domain_points == 0)
          continue;
@@ -434,7 +564,7 @@ int draw_tess_eval_shader_run(struct draw_context *draw,
          output_prims->primitive_lengths[i] = prim_len;
       }
    }
-   p_tess_destroy(ptess);
+   FREE(ptess);
 #endif
 
    *elts_out = elts;
