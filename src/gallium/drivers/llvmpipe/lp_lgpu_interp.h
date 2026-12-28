@@ -387,6 +387,7 @@ struct lp_lgpu_warp_state {
    uint32_t exec_pc;
    uint32_t exec_active, exec_exited, exec_dead, exec_killed;
    uint32_t exec_pending_recon;
+   int64_t exec_pending_wide_hi; /* setrecon.wide hi arm */
    uint32_t exec_pending_break;
    uint32_t exec_pending_continue;
    struct lp_lgpu_mask_frame exec_stack[LP_LGPU_MASK_STACK_MAX];

@@ -288,6 +288,33 @@ struct lgpu_xlate {
    LLVMBuilderRef bld;
    LLVMValueRef func;
    LLVMValueRef arg[4]; /* a0..a3 (i64) */
+   /* RT family: real multi-function carriage.  When the NIR call
+    * graph is cyclic (ray-tracing dispatcher calling stage impls
+    * that trace / execute-callable back), inlining cannot close
+    * it; each impl becomes an internal LLVM function taking the
+    * same a0..a3 param carriage plus the entry scratch base
+    * (payload / shader-call-data lives in scratch, shared across
+    * the call).  Only parameterless void callees are admitted --
+    * the RT stage shape; anything else declines by name. */
+   bool multi_fn;
+   bool cur_is_entry;
+   LLVMValueRef scratch_base_arg; /* callee param 4, else NULL */
+   nir_function **fn_nir;         /* [nr_fns], entry first */
+   LLVMValueRef *fn_llvm;
+   unsigned nr_fns;
+   uint64_t *fn_offsets; /* .text offset per fn, codegen */
+   /* Retry-path options (set only after a codegen decline of the
+    * plain form, so existing programs stay byte-identical):
+    * no_inline keeps acyclic multi-impl shaders as real calls
+    * (4096-shader dispatcher), setrecon_wide emits the two-word
+    * reach tier, compact_slots narrows cross-block SSA slots to
+    * the def width/component count (ray-query tess frame). */
+   bool opt_no_inline;
+   bool opt_setrecon_wide;
+   bool opt_compact_slots;
+   int decline_kind; /* 0 none, 1 xlate, 2 codegen reach/frame,
+                        3 codegen other */
+   bool saw_multi_impl;
    struct lgpu_def *defs;
    bool fail;
    char fail_reason[128];
@@ -382,6 +409,8 @@ struct lgpu_xlate {
    LLVMBasicBlockRef *block_bb;    /* [impl->num_blocks] */
    LLVMBasicBlockRef exit_bb;
    bool *def_slotted;              /* [LGPU_MAX_DEFS] */
+   uint8_t *def_bit_size;          /* [LGPU_MAX_DEFS] compact slots */
+   uint8_t *def_ncomp;             /* [LGPU_MAX_DEFS] */
    LLVMValueRef *def_slots;        /* [LGPU_MAX_DEFS * 4] i64 allocas */
    LLVMValueRef scratch_alloca;    /* per-lane scratch byte array
                                     * (mem_scratch), created lazily at
@@ -553,9 +582,16 @@ def_comp_bits(struct lgpu_xlate *x, nir_def *def, unsigned comp)
    if (!d->valid || comp >= d->ncomp || d->bit_size != def->bit_size)
       return NULL;
    if (x->def_slotted && x->def_slotted[def->index]) {
+      LLVMValueRef slot =
+         x->def_slots[def->index * NIR_MAX_VEC_COMPONENTS + comp];
+      if (x->opt_compact_slots && def->bit_size <= 32) {
+         LLVMValueRef v = LLVMBuildLoad2(
+            x->bld, LLVMInt32TypeInContext(x->ctx), slot, "");
+         return LLVMBuildZExt(x->bld, v,
+                              LLVMInt64TypeInContext(x->ctx), "");
+      }
       return LLVMBuildLoad2(
-         x->bld, LLVMInt64TypeInContext(x->ctx),
-         x->def_slots[def->index * NIR_MAX_VEC_COMPONENTS + comp], "");
+         x->bld, LLVMInt64TypeInContext(x->ctx), slot, "");
    }
    return comp_to_bits(x, d->comp[comp], d->bit_size, d->is_float);
 }
@@ -686,6 +722,9 @@ def_set(struct lgpu_xlate *x, nir_def *def, LLVMValueRef *comps,
       for (unsigned i = 0; i < ncomp; i++) {
          LLVMValueRef bits = comp_to_bits(x, comps[i], def->bit_size,
                                           is_float);
+         if (x->opt_compact_slots && def->bit_size <= 32)
+            bits = LLVMBuildTrunc(x->bld, bits,
+                                  LLVMInt32TypeInContext(x->ctx), "");
          LLVMBuildStore(x->bld, bits,
                         x->def_slots[def->index * NIR_MAX_VEC_COMPONENTS + i]);
       }
@@ -4115,13 +4154,13 @@ tex_slot_for(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
  * when it is the handle src (src[0]) of a bindless image
  * intrinsic. */
 static void
-count_handle_uses(struct lgpu_xlate *x, nir_function_impl *impl,
+count_handle_uses(struct lgpu_xlate *x,
                   const bool *plumbing, unsigned *uses_total,
                   unsigned *uses_nonplumbing)
 {
    memset(uses_total, 0, LGPU_MAX_DEFS * sizeof(unsigned));
    memset(uses_nonplumbing, 0, LGPU_MAX_DEFS * sizeof(unsigned));
-   nir_foreach_block(block, impl) {
+   nir_foreach_function(func_, x->nir) if (func_->impl) nir_foreach_block(block, func_->impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_tex) {
             nir_tex_instr *t = nir_instr_as_tex(instr);
@@ -4186,12 +4225,12 @@ dyn_stride_kind_ok(bool is_image, uint64_t stride, unsigned cbuf)
  * -- when its chain traces, and declines the variant when it
  * does not. */
 static void
-collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
+collect_tex_handles(struct lgpu_xlate *x)
 {
    bool *plumbing = calloc(LGPU_MAX_DEFS, sizeof(bool));
    bool *handle = calloc(LGPU_MAX_DEFS, sizeof(bool));
    x->tex_handle_defs = plumbing;
-   nir_foreach_block(block, impl) {
+   nir_foreach_function(func_, x->nir) if (func_->impl) nir_foreach_block(block, func_->impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_tex)
             continue;
@@ -4211,7 +4250,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
    /* Image intrinsics consume handles through src[0]: seed those
     * defs as handles too, or a shader whose only handle consumers
     * are image ops never traces its chains. */
-   nir_foreach_block(block, impl) {
+   nir_foreach_function(func_, x->nir) if (func_->impl) nir_foreach_block(block, func_->impl) {
       nir_foreach_instr(instr, block) {
          if (!is_bindless_image_intrinsic(instr))
             continue;
@@ -4226,7 +4265,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
    unsigned *uses_total = calloc(LGPU_MAX_DEFS, sizeof(unsigned));
    unsigned *uses_nonplumbing = calloc(LGPU_MAX_DEFS, sizeof(unsigned));
    for (unsigned iter = 0; iter < 16; iter++) {
-      count_handle_uses(x, impl, plumbing, uses_total, uses_nonplumbing);
+      count_handle_uses(x, plumbing, uses_total, uses_nonplumbing);
       bool changed = false;
       for (unsigned d = 0; d < LGPU_MAX_DEFS; d++) {
          if (!plumbing[d] && uses_total[d] > 0 &&
@@ -4238,7 +4277,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
       if (!changed)
          break;
    }
-   count_handle_uses(x, impl, plumbing, uses_total, uses_nonplumbing);
+   count_handle_uses(x, plumbing, uses_total, uses_nonplumbing);
 
    /* A handle seed that real code also reads used to decline
     * outright.  The handle machinery needs the seed's trace, never
@@ -4255,7 +4294,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
     * so a program that already translates keeps the identical
     * plumbing set and therefore identical emission. */
    bool unforced = false;
-   nir_foreach_block(block, impl) {
+   nir_foreach_function(func_, x->nir) if (func_->impl) nir_foreach_block(block, func_->impl) {
       nir_foreach_instr(instr, block) {
          nir_def *def = lgpu_instr_def_ptr(instr);
          if (!def || def->index >= LGPU_MAX_DEFS)
@@ -4297,7 +4336,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
     * re-check the invariant over the final set. */
    if (unforced && !x->fail) {
       for (;;) {
-         count_handle_uses(x, impl, plumbing, uses_total,
+         count_handle_uses(x, plumbing, uses_total,
                            uses_nonplumbing);
          bool changed = false;
          for (unsigned d = 0; d < LGPU_MAX_DEFS; d++) {
@@ -4331,7 +4370,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
       x->dyn_byte_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
       for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
          x->handle_slot_img[d] = x->handle_slot_samp[d] = -1;
-      nir_foreach_block(block, impl) {
+      nir_foreach_function(func_, x->nir) if (func_->impl) nir_foreach_block(block, func_->impl) {
          nir_foreach_instr(instr, block) {
             if (x->fail || instr->type != nir_instr_type_tex)
                continue;
@@ -4402,7 +4441,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
        * srcs (handle-chain admission, 2026-12-24).  A slot a tex
        * src already resolved as sampled cannot also publish as
        * storage; that shape declines exactly. */
-      nir_foreach_block(block, impl) {
+      nir_foreach_function(func_, x->nir) if (func_->impl) nir_foreach_block(block, func_->impl) {
          nir_foreach_instr(instr, block) {
             if (x->fail || !is_bindless_image_intrinsic(instr))
                continue;
@@ -4483,7 +4522,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
             plumbing[x->dyn_byte_of[d]->index] = false;
       }
       for (;;) {
-         count_handle_uses(x, impl, plumbing, uses_total,
+         count_handle_uses(x, plumbing, uses_total,
                            uses_nonplumbing);
          bool changed = false;
          for (unsigned d = 0; d < LGPU_MAX_DEFS; d++) {
@@ -6108,7 +6147,7 @@ cs_store(struct lgpu_xlate *x, nir_intrinsic_instr *instr, LLVMValueRef addr,
 static LLVMValueRef
 scratch_addr(struct lgpu_xlate *x, nir_src *off_src)
 {
-   if (!x->scratch_alloca) {
+   if (!x->scratch_alloca && !x->scratch_base_arg) {
       const unsigned size = x->nir->scratch_size ? x->nir->scratch_size : 16;
       LLVMBasicBlockRef cur = LLVMGetInsertBlock(x->bld);
       LLVMBasicBlockRef entry = x->block_bb[0];
@@ -6130,8 +6169,10 @@ scratch_addr(struct lgpu_xlate *x, nir_src *off_src)
    }
    if (LLVMGetIntTypeWidth(LLVMTypeOf(off)) != 32)
       off = LLVMBuildTrunc(x->bld, off, int_type(x, 32), "");
-   LLVMValueRef base = LLVMBuildPtrToInt(x->bld, x->scratch_alloca,
-                                         int_type(x, 32), "");
+   LLVMValueRef base = x->scratch_base_arg
+      ? x->scratch_base_arg
+      : LLVMBuildPtrToInt(x->bld, x->scratch_alloca,
+                          int_type(x, 32), "");
    return LLVMBuildAdd(x->bld, base, off, "");
 }
 
@@ -11728,11 +11769,16 @@ cf_scan_list(struct lgpu_xlate *x, struct exec_list *list, nir_block *cont,
 static bool
 cf_prepass(struct lgpu_xlate *x, nir_function_impl *impl)
 {
+   free(x->def_block); free(x->def_slotted); free(x->def_slots);
+   free(x->def_bit_size); free(x->def_ncomp); free(x->regs);
    x->def_block = malloc(LGPU_MAX_DEFS * sizeof(int));
    x->def_slotted = calloc(LGPU_MAX_DEFS, sizeof(bool));
    x->def_slots = calloc(LGPU_MAX_DEFS * NIR_MAX_VEC_COMPONENTS,
                          sizeof(LLVMValueRef));
-   if (!x->def_block || !x->def_slotted || !x->def_slots) {
+   x->def_bit_size = calloc(LGPU_MAX_DEFS, sizeof(uint8_t));
+   x->def_ncomp = calloc(LGPU_MAX_DEFS, sizeof(uint8_t));
+   if (!x->def_block || !x->def_slotted || !x->def_slots ||
+       !x->def_bit_size || !x->def_ncomp) {
       xlate_fail(x, "out of memory (cf prepass)");
       return false;
    }
@@ -11766,8 +11812,11 @@ cf_prepass(struct lgpu_xlate *x, nir_function_impl *impl)
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          nir_def *def = nir_instr_def(instr);
-         if (def && def->index < LGPU_MAX_DEFS)
+         if (def && def->index < LGPU_MAX_DEFS) {
             x->def_block[def->index] = (int)block->index;
+            x->def_bit_size[def->index] = def->bit_size;
+            x->def_ncomp[def->index] = def->num_components;
+         }
       }
    }
 
@@ -11839,6 +11888,29 @@ cf_prepass(struct lgpu_xlate *x, nir_function_impl *impl)
 }
 
 static void
+emit_setrecon_one(struct lgpu_xlate *x, unsigned funct7, unsigned label)
+{
+   if (x->opt_setrecon_wide) {
+      const unsigned wide_f7 =
+         funct7 == LGPU_SETRECON_BREAK_FUNCT7
+            ? LGPU_SETRECON_BREAK_WIDE_FUNCT7
+         : funct7 == LGPU_SETRECON_CONTINUE_FUNCT7
+            ? LGPU_SETRECON_CONTINUE_WIDE_FUNCT7
+            : LGPU_SETRECON_WIDE_FUNCT7;
+      const uint32_t imm = ((label & 0x1FFF) << 12) |
+                           (((label >> 13) & 0x1F) << 7);
+      emit_word_asm(x, (LGPU_SETRECON_WIDE_HI_FUNCT7 << 25) | imm |
+                       LGPU_OP_CUSTOM0);
+      emit_word_asm(x, (wide_f7 << 25) | imm | LGPU_OP_CUSTOM0);
+      return;
+   }
+   emit_word_asm(x, (funct7 << 25) |
+                    ((label & 0x1FFF) << 12) |
+                    (((label >> 13) & 0x1F) << 7) |
+                    LGPU_OP_CUSTOM0);
+}
+
+static void
 emit_setrecon(struct lgpu_xlate *x, struct lgpu_recon_site *site)
 {
    /* Placeholder form: the imm field carries the site's label
@@ -11851,20 +11923,13 @@ emit_setrecon(struct lgpu_xlate *x, struct lgpu_recon_site *site)
     * layout; rd is zero in placeholders today and only reused
     * after patching), so labels reach 262144. Labels < 8192
     * encode exactly as before. */
-   emit_word_asm(x, (LGPU_SETRECON_FUNCT7 << 25) |
-                    ((site->label & 0x1FFF) << 12) |
-                    (((site->label >> 13) & 0x1F) << 7) |
-                    LGPU_OP_CUSTOM0);
+   emit_setrecon_one(x, LGPU_SETRECON_FUNCT7, site->label);
    if (site->break_label)
-      emit_word_asm(x, (LGPU_SETRECON_BREAK_FUNCT7 << 25) |
-                       ((site->break_label & 0x1FFF) << 12) |
-                       (((site->break_label >> 13) & 0x1F) << 7) |
-                       LGPU_OP_CUSTOM0);
+      emit_setrecon_one(x, LGPU_SETRECON_BREAK_FUNCT7,
+                        site->break_label);
    if (site->continue_label)
-      emit_word_asm(x, (LGPU_SETRECON_CONTINUE_FUNCT7 << 25) |
-                       ((site->continue_label & 0x1FFF) << 12) |
-                       (((site->continue_label >> 13) & 0x1F) << 7) |
-                       LGPU_OP_CUSTOM0);
+      emit_setrecon_one(x, LGPU_SETRECON_CONTINUE_FUNCT7,
+                        site->continue_label);
 }
 
 static void
@@ -11878,9 +11943,27 @@ begin_block(struct lgpu_xlate *x, nir_block *block)
       for (unsigned i = 0; i < LGPU_MAX_DEFS; i++) {
          if (!x->def_slotted[i])
             continue;
-         for (unsigned c = 0; c < NIR_MAX_VEC_COMPONENTS; c++)
+         const unsigned nc = x->opt_compact_slots && x->def_ncomp[i]
+            ? x->def_ncomp[i] : NIR_MAX_VEC_COMPONENTS;
+         LLVMTypeRef sty = x->opt_compact_slots &&
+                           x->def_bit_size[i] <= 32
+            ? LLVMInt32TypeInContext(x->ctx)
+            : LLVMInt64TypeInContext(x->ctx);
+         for (unsigned c = 0; c < nc; c++)
             x->def_slots[i * NIR_MAX_VEC_COMPONENTS + c] =
-               LLVMBuildAlloca(x->bld, LLVMInt64TypeInContext(x->ctx), "");
+               LLVMBuildAlloca(x->bld, sty, "");
+      }
+      if (x->multi_fn && x->cur_is_entry && !x->scratch_alloca) {
+         /* Callees receive this base: create it before any call
+          * site can be emitted, even if the entry itself never
+          * touches scratch. */
+         const unsigned size =
+            x->nir->scratch_size ? x->nir->scratch_size : 16;
+         x->scratch_alloca = LLVMBuildArrayAlloca(
+            x->bld, LLVMInt8TypeInContext(x->ctx),
+            LLVMConstInt(LLVMInt32TypeInContext(x->ctx), size, false),
+            "");
+         LLVMSetAlignment(x->scratch_alloca, 16);
       }
       /* x->tex_stage is created lazily by tex_stage_ptr. */
       if (x->regs) {
@@ -12002,6 +12085,9 @@ emit_edge_stores(struct lgpu_xlate *x, nir_block *pred, nir_block *target)
             xlate_fail(x, "phi edge source missing");
             return;
          }
+         if (x->opt_compact_slots && edge->phi->bit_size <= 32)
+            bits = LLVMBuildTrunc(x->bld, bits,
+                                  LLVMInt32TypeInContext(x->ctx), "");
          vals[k] = bits;
          slots[k] = x->def_slots[edge->phi->index * NIR_MAX_VEC_COMPONENTS + c];
          k++;
@@ -12126,6 +12212,36 @@ emit_instr(struct lgpu_xlate *x, nir_instr *instr)
             lc->def.bit_size == 1 ? (lc->value[i].u64 != 0)
                                   : lc->value[i].u64, false);
       def_set(x, &lc->def, comps, lc->def.num_components, false);
+      break;
+   }
+   case nir_instr_type_call: {
+      nir_call_instr *call = nir_instr_as_call(instr);
+      LLVMValueRef callee = NULL;
+      if (x->multi_fn && call->num_params == 0 && call->callee &&
+          call->callee->num_params == 0)
+         for (unsigned i = 0; i < x->nr_fns; i++)
+            if (x->fn_nir[i] == call->callee)
+               callee = x->fn_llvm[i];
+      if (!callee) {
+         xlate_fail(x, "call outside parameterless multi-impl subset");
+         return;
+      }
+      LLVMValueRef scratch = x->scratch_base_arg;
+      if (!scratch) {
+         if (!x->scratch_alloca) {
+            xlate_fail(x, "call without entry scratch carriage");
+            return;
+         }
+         scratch = LLVMBuildPtrToInt(x->bld, x->scratch_alloca,
+                                     int_type(x, 32), "");
+      }
+      LLVMTypeRef i32 = int_type(x, 32);
+      LLVMTypeRef pty[5] = { i32, i32, i32, i32, i32 };
+      LLVMTypeRef fty = LLVMFunctionType(
+         LLVMVoidTypeInContext(x->ctx), pty, 5, false);
+      LLVMValueRef args[5] = { x->arg[0], x->arg[1], x->arg[2],
+                               x->arg[3], scratch };
+      LLVMBuildCall2(x->bld, fty, callee, args, 5, "");
       break;
    }
    case nir_instr_type_jump:
@@ -12321,8 +12437,14 @@ emit_cf_list(struct lgpu_xlate *x, struct exec_list *list, nir_block *cont,
 }
 
 static bool
-xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
+xlate_function(struct lgpu_xlate *x, nir_function_impl *impl,
+               bool is_entry)
 {
+   x->cur_is_entry = is_entry;
+   x->tex_stage = NULL;
+   x->scratch_alloca = NULL;
+   x->divergent_depth = 0;
+   x->loop_depth = 0;
    nir_index_blocks(impl);
    x->end_block = impl->end_block;
    if (!cf_prepass(x, impl))
@@ -12331,6 +12453,7 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
    /* One LLVM basic block per NIR block, created in block index
     * order so the entry block (index 0) starts the function and
     * the entry symbol stays at .text offset 0. */
+   free(x->block_bb);
    x->block_bb = calloc(impl->num_blocks, sizeof(*x->block_bb));
    if (!x->block_bb) {
       xlate_fail(x, "out of memory (basic blocks)");
@@ -12348,8 +12471,14 @@ xlate_function(struct lgpu_xlate *x, nir_function_impl *impl)
    if (x->fail)
       return false;
 
-   /* Stage epilogue in the shared exit block. */
+   /* Stage epilogue in the shared exit block (entry only; a
+    * callee simply returns -- returns were lowered, so every
+    * lane reaches here reconverged). */
    LLVMPositionBuilderAtEnd(x->bld, x->exit_bb);
+   if (!is_entry) {
+      LLVMBuildRetVoid(x->bld);
+      return !x->fail;
+   }
    if (x->stage == MESA_SHADER_FRAGMENT) {
       /* One rtwrite per written output slot (xlate B-OUT
        * generalized the DATA0-only epilogue).  Slots the shader
@@ -12532,6 +12661,50 @@ lp_lgpu_measure_frame(const uint32_t *words, unsigned n_words,
    return true;
 }
 
+static bool lgpu_inline_prepass_safe(nir_shader *nir);
+
+static int
+lgpu_fn_index_of(struct lgpu_xlate *x, nir_function *f)
+{
+   for (unsigned i = 0; i < x->nr_fns; i++)
+      if (x->fn_nir[i] == f)
+         return (int)i;
+   return -1;
+}
+
+/* Worst-case stack below fn idx (its own frame plus the deepest
+ * call chain), acyclic graphs only; cyclic graphs are priced by
+ * the caller at the Vulkan recursion cap. */
+static unsigned
+lgpu_worst_stack(struct lgpu_xlate *x, const unsigned *frames,
+                 unsigned idx, unsigned *memo, uint8_t *state)
+{
+   if (state[idx] == 2)
+      return memo[idx];
+   state[idx] = 1;
+   unsigned deepest = 0;
+   nir_function_impl *impl = x->fn_nir[idx]->impl;
+   if (impl) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_call)
+               continue;
+            const int ci =
+               lgpu_fn_index_of(x, nir_instr_as_call(instr)->callee);
+            if (ci < 0 || state[ci] == 1)
+               continue;
+            const unsigned v =
+               lgpu_worst_stack(x, frames, (unsigned)ci, memo, state);
+            if (v > deepest)
+               deepest = v;
+         }
+      }
+   }
+   state[idx] = 2;
+   memo[idx] = frames[idx] + deepest;
+   return memo[idx];
+}
+
 /* Emit the module through the RISC-V backend and extract .text. */
 static struct lp_lgpu_program *
 codegen(struct lgpu_xlate *x)
@@ -12607,6 +12780,7 @@ codegen(struct lgpu_xlate *x)
     * attempt that passes every check; if both attempts fail,
     * the variant declines -- never silent corruption. */
    struct lp_lgpu_program *prog = NULL;
+   x->decline_kind = 3;
    static const LLVMCodeGenOptLevel attempt_levels[2] = {
       LLVMCodeGenLevelDefault, LLVMCodeGenLevelNone
    };
@@ -12743,8 +12917,16 @@ codegen(struct lgpu_xlate *x)
          const char *sname = LLVMGetSymbolName(sym);
          if (!sname)
             continue;
-         if (strcmp(sname, "lgpu_entry") == 0)
+         if (strcmp(sname, "lgpu_entry") == 0) {
             entry_at_zero = LLVMGetSymbolAddress(sym) == 0;
+            if (x->fn_offsets && x->nr_fns > 0)
+               x->fn_offsets[0] = LLVMGetSymbolAddress(sym);
+         } else if (strncmp(sname, "lgpu_fn_", 8) == 0 &&
+                    x->fn_offsets) {
+            const unsigned fi = (unsigned)atoi(sname + 8);
+            if (fi < x->nr_fns)
+               x->fn_offsets[fi] = LLVMGetSymbolAddress(sym);
+         }
          else if (strncmp(sname, "lgpu_recon_", 11) == 0 &&
                   nr_recon_addrs < recon_cap) {
             recon_labels[nr_recon_addrs] = atoi(sname + 11);
@@ -12808,6 +12990,43 @@ codegen(struct lgpu_xlate *x)
       for (unsigned wi = 0; ok && wi < prog->n_words; wi++) {
          const uint32_t w = prog->words[wi];
          const uint32_t f7 = (w >> 25) & 0x7F;
+         if (x->opt_setrecon_wide) {
+            if ((w & 0x7F) != LGPU_OP_CUSTOM0 ||
+                f7 != LGPU_SETRECON_WIDE_HI_FUNCT7)
+               continue;
+            if (wi + 1 >= prog->n_words) { ok = false; break; }
+            const uint32_t w2 = prog->words[wi + 1];
+            const uint32_t f7b = (w2 >> 25) & 0x7F;
+            const unsigned label = ((w >> 12) & 0x1FFF) |
+                                   (((w >> 7) & 0x1F) << 13);
+            const unsigned label2 = ((w2 >> 12) & 0x1FFF) |
+                                    (((w2 >> 7) & 0x1F) << 13);
+            if ((w2 & 0x7F) != LGPU_OP_CUSTOM0 || label2 != label ||
+                (f7b != LGPU_SETRECON_WIDE_FUNCT7 &&
+                 f7b != LGPU_SETRECON_BREAK_WIDE_FUNCT7 &&
+                 f7b != LGPU_SETRECON_CONTINUE_WIDE_FUNCT7)) {
+               ok = false; fail_f7 = f7b; break;
+            }
+            found++;
+            int64_t addr = -1;
+            for (unsigned li = 0; li < nr_recon_addrs; li++)
+               if (recon_labels[li] == label)
+                  addr = (int64_t)recon_addrs[li];
+            const int64_t off = addr - (int64_t)(wi + 1) * 4;
+            if (addr < 0 || (off & 3) != 0) {
+               ok = false; fail_off = off; fail_f7 = f7b; break;
+            }
+            const uint32_t hi = (uint32_t)((off >> 18) & 0x3FFFF);
+            const uint32_t lo = (uint32_t)(off & 0x3FFFF);
+            prog->words[wi] = (LGPU_SETRECON_WIDE_HI_FUNCT7 << 25) |
+               ((hi & 0x1FFF) << 12) | (((hi >> 13) & 0x1F) << 7) |
+               LGPU_OP_CUSTOM0;
+            prog->words[wi + 1] = (f7b << 25) |
+               ((lo & 0x1FFF) << 12) | (((lo >> 13) & 0x1F) << 7) |
+               LGPU_OP_CUSTOM0;
+            wi++;
+            continue;
+         }
          if ((w & 0x7F) != LGPU_OP_CUSTOM0 ||
              (f7 != LGPU_SETRECON_FUNCT7 &&
               f7 != LGPU_SETRECON_BREAK_FUNCT7 &&
@@ -12886,6 +13105,7 @@ codegen(struct lgpu_xlate *x)
          free(prog->words);
          free(prog);
          prog = NULL;
+         x->decline_kind = 2; /* reach: wide retry may close it */
       }
    }
 
@@ -12905,8 +13125,46 @@ codegen(struct lgpu_xlate *x)
     * neighbouring lane's stack. */
    if (prog) {
       unsigned frame = 0;
-      const bool measured =
+      bool measured =
          lp_lgpu_measure_frame(prog->words, prog->n_words, &frame);
+      if (measured && x->multi_fn && x->nr_fns > 1) {
+         /* Price the call carriage: every callee frame measured
+          * at its symbol; acyclic chains sum along the deepest
+          * path, cyclic graphs (trace/callable recursion) price
+          * at the device recursion cap 31 (lavapipe
+          * maxRayRecursionDepth; its scratch formula prices
+          * callable nesting at the same 31) times the largest
+          * callee frame.  Past the bound declines by name --
+          * running it would alias the neighbouring lane. */
+         unsigned *frames = calloc(x->nr_fns, sizeof(unsigned));
+         unsigned *memo = calloc(x->nr_fns, sizeof(unsigned));
+         uint8_t *state = calloc(x->nr_fns, 1);
+         if (!frames || !memo || !state)
+            measured = false;
+         unsigned max_callee = 0;
+         for (unsigned i = 0; measured && i < x->nr_fns; i++) {
+            const uint64_t off = x->fn_offsets ? x->fn_offsets[i]
+                                               : UINT64_MAX;
+            if (off == UINT64_MAX || off / 4 >= prog->n_words ||
+                !lp_lgpu_measure_frame(prog->words + off / 4,
+                                       prog->n_words - (unsigned)(off / 4),
+                                       &frames[i]))
+               measured = false;
+            else if (i > 0 && frames[i] > max_callee)
+               max_callee = frames[i];
+         }
+         if (measured) {
+            if (lgpu_inline_prepass_safe(x->nir))
+               frame = lgpu_worst_stack(x, frames, 0, memo, state);
+            else
+               frame = frames[0] + 31 * max_callee;
+            if (lp_lgpu_debug_enabled())
+               fprintf(stderr, "lp_lgpu: multi-fn %u fns entry frame "
+                       "%u max callee %u worst stack %u\n",
+                       x->nr_fns, frames[0], max_callee, frame);
+         }
+         free(frames); free(memo); free(state);
+      }
       const unsigned bound =
          x_stage_record_graphics(x) ||
                  x->stage == MESA_SHADER_TESS_CTRL
@@ -12925,8 +13183,10 @@ codegen(struct lgpu_xlate *x)
          free(prog->words);
          free(prog);
          prog = NULL;
+         x->decline_kind = 2; /* frame: compact retry may close */
       } else {
          prog->frame_size = frame;
+         x->decline_kind = 0;
       }
    }
    if (prog) {
@@ -13069,34 +13329,42 @@ lgpu_lower_demote_if(nir_builder *b, nir_intrinsic_instr *instr,
    return true;
 }
 
-struct lp_lgpu_program *
-lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
+struct lgpu_xlate_opts {
+   bool no_inline, setrecon_wide, compact_slots;
+};
+
+static struct lp_lgpu_program *
+lgpu_translate_once(struct nir_shader *nir, unsigned stage,
+                    const struct lgpu_xlate_opts *opts,
+                    int *decline_kind_out, bool *saw_multi_out)
 {
+   *decline_kind_out = 1;
+   *saw_multi_out = false;
    if (!lgpu_stage_admitted(stage)) {
       /* An unadmitted stage declines by name
        * here and never defaults into another stage's subset.
        * Callers gate first (LGPU-GATE census), so this counted
        * decline is the backstop, not the policy surface. */
-      lp_lgpu_acct_declined(lgpu_stage_str(stage), "xlate");
       if (lp_lgpu_debug_enabled())
          fprintf(stderr, "lp_lgpu: %s translation declined: "
                  "stage not admitted\n", lgpu_stage_str(stage));
       return NULL;
    }
-   if (!nir) {
-      lp_lgpu_acct_declined(lgpu_stage_str(stage), "internal");
+   if (!nir)
       return NULL;
-   }
 
    struct lgpu_xlate *x = calloc(1, sizeof(*x));
    x->stage = stage;
+   x->opt_no_inline = opts->no_inline;
+   x->opt_setrecon_wide = opts->setrecon_wide;
+   x->opt_compact_slots = opts->compact_slots;
+   x->decline_kind = 1;
 
    /* Clone: the caller's NIR belongs to the native path and must not
     * be modified (fallback keeps it). Lower IO derefs to intrinsics
     * on the clone only (same recipe as lvp_nir_lower_blend). */
    x->nir = nir_shader_clone(NULL, nir);
    if (!x->nir) {
-      lp_lgpu_acct_declined(lgpu_stage_str(stage), "internal");
       free(x);
       return NULL;
    }
@@ -13164,7 +13432,10 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
       nir_foreach_function(func, x->nir)
          if (func->impl)
             n_impls++;
-      if (n_impls > 1 && lgpu_inline_prepass_safe(x->nir)) {
+      x->saw_multi_impl = n_impls > 1;
+      *saw_multi_out = x->saw_multi_impl;
+      if (n_impls > 1 && !opts->no_inline &&
+          lgpu_inline_prepass_safe(x->nir)) {
          NIR_PASS(_, x->nir, nir_lower_returns);
          NIR_PASS(_, x->nir, nir_inline_functions);
          NIR_PASS(_, x->nir, nir_opt_deref);
@@ -13192,6 +13463,64 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
             xlate_fail(x, "multiple function impls");
             goto out;
          }
+      } else if (n_impls > 1) {
+         /* Cyclic call graph (trace/callable recursion) or the
+          * no-inline retry: real calls.  Lower returns in every
+          * impl (a divergent early return would otherwise jump
+          * to the caller under a partial mask with callee mask
+          * frames still open), re-run the locals spine, admit
+          * only parameterless void callees, and renumber SSA
+          * defs globally (indices are per-impl in NIR; the
+          * translator tables are shader-wide). */
+         x->multi_fn = true;
+         NIR_PASS(_, x->nir, nir_lower_returns);
+         NIR_PASS(_, x->nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, x->nir, nir_remove_dead_derefs);
+         NIR_PASS(_, x->nir, nir_remove_dead_variables,
+                  nir_var_function_temp, NULL);
+         nir_convert_from_ssa(x->nir, true, true);
+         nir_lower_locals_to_regs(x->nir, 1);
+         NIR_PASS(_, x->nir, nir_lower_reg_intrinsics_to_ssa);
+         nir_foreach_function(func, x->nir) {
+            if (!func->impl)
+               continue;
+            if (func->num_params != 0) {
+               xlate_fail(x, "multi-impl function with parameters");
+               goto out;
+            }
+            nir_foreach_block(block, func->impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_call)
+                     continue;
+                  nir_call_instr *call = nir_instr_as_call(instr);
+                  if (call->num_params != 0 || !call->callee ||
+                      !call->callee->impl ||
+                      call->callee->num_params != 0) {
+                     xlate_fail(x, "call outside parameterless "
+                                   "multi-impl subset");
+                     goto out;
+                  }
+               }
+            }
+         }
+         unsigned base = 0;
+         nir_foreach_function(func, x->nir) {
+            if (!func->impl)
+               continue;
+            nir_index_ssa_defs(func->impl);
+            nir_foreach_block(block, func->impl) {
+               nir_foreach_instr(instr, block) {
+                  nir_def *def = nir_instr_def(instr);
+                  if (def)
+                     def->index += base;
+               }
+            }
+            base += func->impl->ssa_alloc;
+            if (base > LGPU_MAX_DEFS) {
+               xlate_fail(x, "multi-impl def count out of range");
+               goto out;
+            }
+         }
       }
    }
 
@@ -13202,18 +13531,19 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
       xlate_fail(x, "no entrypoint");
       goto out;
    }
-   /* Only the entrypoint may carry code in the S2 subset. */
-   nir_foreach_function(func, x->nir) {
-      if (func->impl && func->impl != impl) {
-         xlate_fail(x, "multiple function impls");
-         goto out;
+   if (!x->multi_fn) {
+      nir_foreach_function(func, x->nir) {
+         if (func->impl && func->impl != impl) {
+            xlate_fail(x, "multiple function impls");
+            goto out;
+         }
       }
    }
 
    {
       nir_function_impl *eimpl = nir_shader_get_entrypoint(x->nir);
       if (eimpl)
-         collect_tex_handles(x, eimpl);
+         collect_tex_handles(x);
       if (x->fail)
          goto out;
    }
@@ -13235,8 +13565,53 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
       x->func = LLVMAddFunction(x->mod, "lgpu_entry", fn_ty);
       for (unsigned i = 0; i < 4; i++)
          x->arg[i] = LLVMGetParam(x->func, i);
-      /* Basic blocks are created by the CF walker (xlate_function),
-       * in NIR block index order. */
+      if (x->multi_fn) {
+         /* Entry first (offset 0), then one internal function
+          * per callee impl.  Internal linkage keeps calls
+          * relocation-free in .text; noinline + no tail calls
+          * keep the recursion a real stack carriage the frame
+          * pricing in codegen can bound. */
+         unsigned n = 0;
+         nir_foreach_function(func, x->nir)
+            if (func->impl)
+               n++;
+         x->fn_nir = calloc(n, sizeof(*x->fn_nir));
+         x->fn_llvm = calloc(n, sizeof(*x->fn_llvm));
+         x->fn_offsets = malloc(n * sizeof(*x->fn_offsets));
+         for (unsigned i = 0; i < n; i++)
+            x->fn_offsets[i] = UINT64_MAX;
+         x->nr_fns = n;
+         x->fn_nir[0] = impl->function;
+         x->fn_llvm[0] = x->func;
+         unsigned idx = 1;
+         LLVMTypeRef pty5[5] = { i32, i32, i32, i32, i32 };
+         LLVMTypeRef fty5 = LLVMFunctionType(
+            LLVMVoidTypeInContext(x->ctx), pty5, 5, false);
+         nir_foreach_function(func, x->nir) {
+            if (!func->impl || func->impl == impl)
+               continue;
+            char name[32];
+            snprintf(name, sizeof(name), "lgpu_fn_%u", idx);
+            LLVMValueRef fn = LLVMAddFunction(x->mod, name, fty5);
+            LLVMSetLinkage(fn, LLVMInternalLinkage);
+            LLVMAddAttributeAtIndex(
+               fn, LLVMAttributeFunctionIndex,
+               LLVMCreateEnumAttribute(
+                  x->ctx, LLVMGetEnumAttributeKindForName(
+                             "noinline", 8), 0));
+            LLVMAddAttributeAtIndex(
+               fn, LLVMAttributeFunctionIndex,
+               LLVMCreateStringAttribute(
+                  x->ctx, "disable-tail-calls", 18, "true", 4));
+            x->fn_nir[idx] = func;
+            x->fn_llvm[idx] = fn;
+            idx++;
+         }
+         LLVMAddAttributeAtIndex(
+            x->func, LLVMAttributeFunctionIndex,
+            LLVMCreateStringAttribute(
+               x->ctx, "disable-tail-calls", 18, "true", 4));
+      }
    }
 
    for (unsigned s = 0; s < LGPU_MAX_OUTPUTS; s++)
@@ -13246,12 +13621,23 @@ lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
       x->fs_color1[i] = LLVMConstReal(f32_type(x), 0.0);
    x->fs_depth = LLVMConstReal(f32_type(x), 0.0);
 
-   if (!xlate_function(x, impl))
+   if (!xlate_function(x, impl, true))
       goto out;
+   if (x->multi_fn) {
+      for (unsigned i = 1; i < x->nr_fns; i++) {
+         x->func = x->fn_llvm[i];
+         for (unsigned a = 0; a < 4; a++)
+            x->arg[a] = LLVMGetParam(x->func, a);
+         x->scratch_base_arg = LLVMGetParam(x->func, 4);
+         if (!xlate_function(x, x->fn_nir[i]->impl, false))
+            goto out;
+      }
+      x->scratch_base_arg = NULL;
+   }
 
 out:
    if (x->fail) {
-      lp_lgpu_acct_declined(stage_name(x), "xlate");
+      *decline_kind_out = 1;
       if (lp_lgpu_debug_enabled()) {
          fprintf(stderr, "lp_lgpu: %s translation declined: %s\n",
                  stage_name(x),
@@ -13277,6 +13663,12 @@ out:
       free(x->dyn_idx_of);
       free(x->dyn_idx2_of);
       free(x->dyn_byte_of);
+      free(x->def_bit_size);
+      free(x->def_ncomp);
+      free(x->regs);
+      free(x->fn_nir);
+      free(x->fn_llvm);
+      free(x->fn_offsets);
       ralloc_free(x->nir);
       free(x);
       return NULL;
@@ -13321,6 +13713,12 @@ out:
    free(x->dyn_idx_of);
    free(x->dyn_idx2_of);
    free(x->dyn_byte_of);
+   free(x->def_bit_size);
+   free(x->def_ncomp);
+   free(x->regs);
+   free(x->fn_nir);
+   free(x->fn_llvm);
+   free(x->fn_offsets);
    ralloc_free(x->nir);
       if (prog && lp_lgpu_debug_enabled()) {
          fprintf(stderr, "lp_lgpu: %s words:", stage_name(x));
@@ -13352,11 +13750,41 @@ out:
       for (unsigned s = 0; s < prog->nr_as_slots; s++)
          fprintf(stderr, "lp_lgpu: as slot %u: cbuf %u offset 0x%x\n",
                  s, prog->as_slots[s].cbuf_idx, prog->as_slots[s].offset);
-   if (prog)
-      lp_lgpu_acct_translated(stage_name(x), prog->n_words);
-   else
-      lp_lgpu_acct_declined(stage_name(x), "codegen");
+   *decline_kind_out = prog ? 0 : x->decline_kind;
    free(x);
+   return prog;
+}
+
+struct lp_lgpu_program *
+lp_lgpu_translate_nir(struct nir_shader *nir, unsigned stage)
+{
+   /* Plain form first: every program that translates today keeps
+    * its exact emission.  Only a codegen decline for reach/frame
+    * (kind 2) retries, in order: real calls instead of inlining
+    * a multi-impl shader (the 4096-shader dispatcher), then the
+    * wide setrecon tier + compact slots (ray-query tessellation).
+    * Accounting fires once, on the final outcome. */
+   static const struct lgpu_xlate_opts attempts[3] = {
+      { false, false, false },
+      { true, false, false },
+      { true, true, true },
+   };
+   struct lp_lgpu_program *prog = NULL;
+   int kind = 1;
+   for (unsigned a = 0; a < 3 && !prog; a++) {
+      bool saw_multi = false;
+      prog = lgpu_translate_once(nir, stage, &attempts[a], &kind,
+                                 &saw_multi);
+      if (prog || kind != 2)
+         break;
+      if (a == 0 && !saw_multi)
+         a = 1; /* skip no-inline: nothing to un-inline */
+   }
+   if (prog)
+      lp_lgpu_acct_translated(lgpu_stage_str(stage), prog->n_words);
+   else
+      lp_lgpu_acct_declined(lgpu_stage_str(stage),
+                            kind == 1 ? "xlate" : "codegen");
    return prog;
 }
 

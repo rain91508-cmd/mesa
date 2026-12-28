@@ -427,4 +427,21 @@
 #define LGPU_SETRECON_BREAK_XFAR_FUNCT7 0x0Eu
 #define LGPU_SETRECON_CONTINUE_XFAR_FUNCT7 0x0Fu
 
+/* setrecon.wide (RT family, 2026-12-27; D-ISA-14 amendment
+ * candidate, spec pin owed): fourth reach tier for programs whose
+ * reconvergence points sit past .xfar range (ray-query traversal
+ * in tessellation stages, 4096-shader RT dispatchers: text up to
+ * ~1.5 MiB).  Two words: setrecon.wide.hi carries imm18 =
+ * offset[35:18] (sign-extended), the following setrecon.wide /
+ * .break.wide / .continue.wide carries imm18 = offset[17:0];
+ * both use the .far imm split (bits [24:12] + [11:7]).  The hi
+ * word only arms the interpreter pending-hi state; the wide word
+ * consumes it.  Emitted only on the translator retry path for
+ * programs the single-word tiers cannot reach, so existing
+ * programs keep their encodings byte-identical. */
+#define LGPU_SETRECON_WIDE_HI_FUNCT7 0x13u
+#define LGPU_SETRECON_WIDE_FUNCT7 0x14u
+#define LGPU_SETRECON_BREAK_WIDE_FUNCT7 0x15u
+#define LGPU_SETRECON_CONTINUE_WIDE_FUNCT7 0x16u
+
 #endif /* LGPU_ENC_H */
