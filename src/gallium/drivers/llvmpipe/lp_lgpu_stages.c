@@ -316,18 +316,34 @@ static bool
 tes_io_var_ok(const struct nir_shader *nir, nir_variable *var)
 {
    if (var->data.compact &&
-       !((var->data.mode == nir_var_shader_out ||
-          var->data.mode == nir_var_shader_in) &&
-         (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
-          var->data.location == VARYING_SLOT_CLIP_DIST1 ||
-          var->data.location == VARYING_SLOT_CULL_DIST0 ||
-          var->data.location == VARYING_SLOT_CULL_DIST1))) {
-      /* Compact clip/cull-distance IO is admitted (Q6):
-       * the translator record addressing packs compact
-       * elements as channels of the claimed slot(s) and the
-       * identity out-map scatters them as the ccdistance data
-       * slots, as the VS shim already carries them. Other
-       * compact IO (tess levels) stays refused by name. */
+       var->data.mode == nir_var_shader_in &&
+       nir_is_arrayed_io(var, nir->info.stage) &&
+       !(var->data.location == VARYING_SLOT_CLIP_DIST0 ||
+         var->data.location == VARYING_SLOT_CLIP_DIST1 ||
+         var->data.location == VARYING_SLOT_CULL_DIST0 ||
+         var->data.location == VARYING_SLOT_CULL_DIST1)) {
+      /* Compact IO is admitted at TES (Q15, completing Q6):
+       * patch inputs (the tessellation levels are a compact
+       * float[4]/float[2] patch input when the shader reads
+       * gl_TessLevelOuter/Inner as a variable) ride the
+       * translator channel-linear patch addressing over the
+       * shim-repacked [32][slots][4] input array -- draw's
+       * fetch copies the TCS TESSOUTER/TESSINNER slot into
+       * the TES input slot by semantic, compact elements as
+       * channels, exactly the layout patch_io_chan addresses
+       * (constant index folded into the component, dynamic
+       * index rescaled to the one-channel element stride).
+       * Compact outputs (clip/cull distances, Q6) pack as
+       * channels of the claimed record slot(s) and scatter
+       * through the identity out-map. The one compact shape
+       * with no carriage is a per-vertex (arrayed) input:
+       * the translator compact-stride record keys on the
+       * var's scalar-array type, which the vertex axis wraps,
+       * so a dynamic element index would keep the vec4-slot
+       * stride; it stays refused by name. Per-vertex compact
+       * clip/cull inputs are the Q6 exception: constant
+       * indices fold into the component, and tes_deref_ok
+       * keeps a dynamic element index refused. */
       lp_lgpu_gate_refused("TES", "compact-io");
       return false;
    }
@@ -346,9 +362,13 @@ tes_io_var_ok(const struct nir_shader *nir, nir_variable *var)
    return true;
 }
 
-/* A deref of an IO variable whose array indices past the vertex
- * axis are not constant lowers to a dynamic IO offset, which the
- * translator declines; refuse it at the gate. */
+/* A deref of an output variable whose array indices past the
+ * vertex axis are not constant lowers to a dynamic IO offset,
+ * which the translator record store declines; refuse it at the
+ * gate. Input derefs lower to the channel-linear patch load
+ * addressing, where a dynamic index (compact tess-level index
+ * included) is address arithmetic over the repacked input
+ * array, as at TCS. */
 static bool
 tes_deref_ok(const struct nir_shader *nir, nir_deref_instr *deref)
 {
@@ -371,7 +391,13 @@ tes_deref_ok(const struct nir_shader *nir, nir_deref_instr *deref)
       if (d->deref_type == nir_deref_type_array) {
          if (arrayed && first_array) {
             /* The vertex axis: any index is address arithmetic. */
-         } else if (!nir_src_is_const(d->arr.index)) {
+         } else if ((var->data.mode == nir_var_shader_out ||
+                     (var->data.compact && arrayed)) &&
+                    !nir_src_is_const(d->arr.index)) {
+            /* Dynamic output index: record store declines.
+             * Dynamic element index into a per-vertex compact
+             * input (clip/cull): no compact-stride record, so
+             * the offset would keep the vec4-slot stride. */
             return tes_gate_refuse("dynamic-io-offset");
          }
          first_array = false;
@@ -507,7 +533,28 @@ lp_lgpu_tes_variant_supported(const struct draw_tes_llvm_variant_key *key,
                return tes_gate_refuse("barrier-scope");
             break;
          case nir_intrinsic_load_input:
-         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_load_per_vertex_input: {
+            /* Patch/per-vertex loads: constant or dynamic io
+             * offset, slot-aligned or compact-channel, all
+             * address the repacked input array through
+             * patch_io_chan; an out-of-range dynamic channel
+             * faults the warp through the region check. The
+             * exception mirrors tes_deref_ok for the lowered
+             * form: a dynamic offset into a per-vertex compact
+             * input (clip/cull) has no compact-stride record
+             * to rescale it, so it stays refused. */
+            nir_src *off = nir_get_io_offset_src(ii);
+            if (off && !nir_src_is_const(*off)) {
+               nir_foreach_shader_in_variable(var, nir) {
+                  if (var->data.compact &&
+                      nir_is_arrayed_io(var, nir->info.stage) &&
+                      var->data.driver_location ==
+                         nir_intrinsic_base(ii))
+                     return tes_gate_refuse("dynamic-io-offset");
+               }
+            }
+            break;
+         }
          case nir_intrinsic_store_output:
          case nir_intrinsic_load_output: {
             nir_src *off = nir_get_io_offset_src(ii);
