@@ -2149,6 +2149,39 @@ lp_lgpu_publish_null_img_entry(struct lp_lgpu_tex_ctx *ctx,
 }
 
 
+/* Descriptor kind validation (binding_model fallback family,
+ * 2026-12-27): a descriptor-form image element may be
+ * dereferenced only when its functions field is a registered
+ * lp_texture_functions record (pointer membership, never a
+ * dereference of the field itself) registered for the slot's
+ * kind (sampled vs storage). This is what makes dual-noted
+ * mutable descriptor-buffer bindings sound
+ * (lvp_descriptor_set.c): an element currently holding another
+ * kind, or buffer bytes where an image descriptor was expected
+ * (whose functions field is no registered record), fails
+ * validation and publishes the null entry instead of being
+ * reinterpreted (wild deref of a garbage functions field, or a
+ * storage descriptor's lp_jit_image fields read as sampled
+ * addressing). A record carrying both flags is a texel-buffer
+ * state registered both ways -- the descriptor form is
+ * identical either way, so either publish is faithful -- while
+ * image states differ between the forms (a storage state's
+ * dynamic_state is zeroed where a sampled state's carries the
+ * view geometry), so an image descriptor of the other kind
+ * never validates. It also closes the same reinterpretation
+ * for legacy mutable sets and heap runs, which previously
+ * validated registry membership only (heap) or not at all
+ * (noted sets). */
+static bool
+lp_lgpu_tex_desc_kind_ok(const void *functions, bool is_storage)
+{
+   if (!functions ||
+       !lp_lgpu_texture_functions_known(functions))
+      return false;
+   const struct lp_texture_functions *funcs = functions;
+   return is_storage ? funcs->storage : funcs->sampled;
+}
+
 bool
 lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                          const struct lp_jit_resources *res,
@@ -2541,7 +2574,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
          const bool found = cbuf_base &&
             lp_lgpu_desc_extent_for(cbuf_base, slot->offset,
                                     slot->dyn_stride, slot->is_image,
-                                    slot->is_storage, &extent_count,
+                                    slot->is_storage, slot->dyn_wide,
+                                    &extent_count,
                                     &dyn_bias, dyn_valid,
                                     sizeof(dyn_valid));
          heap_run = !found && cbuf_base &&
@@ -2574,8 +2608,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                if (slot->is_image) {
                   const struct lp_image_descriptor *d =
                      (const struct lp_image_descriptor *)rec;
-                  plausible =
-                     lp_lgpu_texture_functions_known(d->functions);
+                  plausible = lp_lgpu_tex_desc_kind_ok(
+                     d->functions, slot->is_storage);
                } else {
                   uint64_t q[4];
                   memcpy(q, rec, sizeof(q));
@@ -2681,14 +2715,22 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
           * publishes the null entry the dynamic runs already
           * use for unwritten elements, instead of refusing the
           * launch. */
-         const bool heap_static =
-            !slot->is_dynamic && slot->cbuf_idx >= 1 &&
-            slot->cbuf_idx <= 3 &&
-            !lp_lgpu_desc_set_noted(cbuf_base);
          if (!slot->is_dynamic &&
-             (!desc->functions ||
-              (heap_static &&
-               !lp_lgpu_texture_functions_known(desc->functions)))) {
+             !lp_lgpu_tex_desc_kind_ok(desc->functions,
+                                       slot->is_storage)) {
+            /* Seed the sampler matrix from any registered
+             * record, even a kind-mismatched one: the matrix is
+             * the device's, and a following sampler slot must
+             * not refuse for want of it. */
+            if (!samp_matrix && desc->functions &&
+                lp_lgpu_texture_functions_known(desc->functions)) {
+               const struct lp_texture_functions *mf =
+                  (const struct lp_texture_functions *)
+                     desc->functions;
+               if (mf->matrix)
+                  samp_matrix =
+                     (const struct lp_sampler_matrix *)mf->matrix;
+            }
             const unsigned e = ctx->nr_img_entries;
             if (!lp_lgpu_publish_null_img_entry(ctx, slot, s,
                                                 img_table, lr))
@@ -2707,8 +2749,7 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
          const struct lp_texture_functions *funcs =
             (const struct lp_texture_functions *)desc->functions;
          const bool funcs_known = funcs &&
-            (!heap_run ||
-             lp_lgpu_texture_functions_known(desc->functions));
+            lp_lgpu_texture_functions_known(desc->functions);
          if (!samp_matrix && funcs_known && funcs->matrix)
             samp_matrix = (const struct lp_sampler_matrix *)
                funcs->matrix;
@@ -2761,10 +2802,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                (const struct lp_image_descriptor *)
                   (cbuf_base + (int32_t)slot->offset +
                    (int64_t)j * slot->dyn_stride);
-            if (!desc->functions ||
-                (heap_run &&
-                 !lp_lgpu_texture_functions_known(
-                    desc->functions))) {
+            if (!lp_lgpu_tex_desc_kind_ok(desc->functions,
+                                          true)) {
                if (!lp_lgpu_publish_null_img_entry(
                       ctx, slot, s, img_table, lr))
                   return false;
@@ -2997,10 +3036,8 @@ lp_lgpu_tex_build_tables(const struct lp_lgpu_program *prog,
                   (const struct lp_image_descriptor *)
                      (cbuf_base + (int32_t)slot->offset +
                       (int64_t)j * slot->dyn_stride);
-               if (!edesc->functions ||
-                   (heap_run &&
-                    !lp_lgpu_texture_functions_known(
-                       edesc->functions))) {
+               if (!lp_lgpu_tex_desc_kind_ok(edesc->functions,
+                                             false)) {
                   if (!lp_lgpu_publish_null_img_entry(
                          ctx, slot, s, img_table, lr))
                      return false;

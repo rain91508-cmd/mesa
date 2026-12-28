@@ -374,6 +374,11 @@ struct lgpu_xlate {
                             * unaligned: scaledMappingStrides off,
                             * the mapping value is already a byte
                             * offset); the tex use adds byte/stride */
+   uint32_t *dyn_bias_of;  /* [LGPU_MAX_DEFS] constant element
+                            * bias per dynamic handle def, nonzero
+                            * only for a canonical wide slot (see
+                            * dyn_wide in lp_lgpu_nir.h); the tex
+                            * use adds it to the index */
 
    /* S4 control flow: NIR block -> LLVM basic block map, stack
     * slots for SSA defs that cross block boundaries (and all phi
@@ -2668,6 +2673,12 @@ tex_handle_value(struct lgpu_xlate *x, int slot, nir_def *handle_def)
                        LLVMConstInt(i32, ts->dyn_stride, false), ""),
          "");
    }
+   const uint32_t bias = (x->dyn_bias_of && handle_def)
+                            ? x->dyn_bias_of[handle_def->index]
+                            : 0;
+   if (bias)
+      idx = LLVMBuildAdd(x->bld, idx,
+                         LLVMConstInt(i32, bias, false), "");
    /* Guard bound: the count the builder resolved at publish
     * and wrote to the slot's count word -- the declared count
     * for a descriptor-set array, the noted extent when the
@@ -4058,18 +4069,36 @@ lgpu_dyn_array_size(struct lgpu_xlate *x)
 
 /* Dedupe a dynamically-traced array binding into the slot table:
  * keyed by (cbuf, element-0 offset, kind, stride) -- the index
- * is per-use and lives on the handle def, not the slot. */
+ * is per-use and lives on the handle def, not the slot.
+ *
+ * Canonical form (canonical && count == 0): when the program's
+ * exact handle identities exceed the slot cap, count==0 chains
+ * of one (cbuf, kind, storage form, stride) merge into a wide
+ * slot keyed by the offset residue; *bias_out receives the
+ * chain's constant element bias.  The storage form is part of
+ * the canonical identity because a merged sampled slot and a
+ * merged storage slot publish different entries for the same
+ * positions and must not collide into the sampled/storage
+ * conflict the exact form declines on. */
 static int
 tex_slot_for_dyn(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
-                 bool is_image, uint64_t stride, uint32_t count)
+                 bool is_image, uint64_t stride, uint32_t count,
+                 bool canonical, bool is_storage,
+                 uint32_t *bias_out)
 {
-   if (offset > UINT32_MAX || stride > UINT32_MAX)
+   if (offset > UINT32_MAX || stride > UINT32_MAX || !stride)
       return -1;
+   const bool wide = canonical && count == 0;
+   const uint32_t slot_off = wide ? (uint32_t)(offset % stride)
+                                  : (uint32_t)offset;
+   *bias_out = wide ? (uint32_t)(offset / stride) : 0;
    for (unsigned s = 0; s < x->nr_tex_slots; s++)
       if (x->tex_slots[s].is_dynamic &&
+          x->tex_slots[s].dyn_wide == wide &&
           x->tex_slots[s].cbuf_idx == cbuf &&
-          x->tex_slots[s].offset == (uint32_t)offset &&
+          x->tex_slots[s].offset == slot_off &&
           x->tex_slots[s].is_image == is_image &&
+          (!wide || x->tex_slots[s].is_storage == is_storage) &&
           x->tex_slots[s].dyn_stride == (uint32_t)stride &&
           x->tex_slots[s].dyn_count == count)
          return (int)s;
@@ -4077,11 +4106,13 @@ tex_slot_for_dyn(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
       return -1;
    const unsigned s = x->nr_tex_slots++;
    x->tex_slots[s].cbuf_idx = (uint8_t)cbuf;
-   x->tex_slots[s].offset = (uint32_t)offset;
+   x->tex_slots[s].offset = slot_off;
    x->tex_slots[s].is_image = is_image;
+   x->tex_slots[s].is_storage = wide && is_storage;
    x->tex_slots[s].is_dynamic = true;
    x->tex_slots[s].dyn_stride = (uint32_t)stride;
    x->tex_slots[s].dyn_count = count;
+   x->tex_slots[s].dyn_wide = wide;
    return (int)s;
 }
 
@@ -4107,6 +4138,90 @@ tex_slot_for(struct lgpu_xlate *x, unsigned cbuf, uint64_t offset,
    x->tex_slots[s].offset = (uint32_t)offset;
    x->tex_slots[s].is_image = is_image;
    return (int)s;
+}
+
+/* Count the program's distinct exact handle identities (static
+ * (cbuf, offset, kind) and dynamic (cbuf, offset, kind, stride,
+ * count)) over every tex handle src and bindless image intrinsic,
+ * mirroring the resolution loops in collect_tex_handles.  The
+ * count selects the canonical wide-slot form: only a program
+ * whose exact identities exceed the param-area slot cap merges
+ * its count==0 dynamic chains, so every program that translates
+ * today keeps the identical slot table and emission.  Returns
+ * early once the cap is exceeded. */
+static unsigned
+count_exact_handle_slots(struct lgpu_xlate *x, nir_function_impl *impl,
+                         uint32_t dyn_size)
+{
+   struct {
+      unsigned cbuf;
+      uint64_t offset;
+      uint64_t stride; /* 0 = static */
+      uint32_t count;
+      bool is_image;
+   } keys[LP_LGPU_MAX_TEX_SLOTS + 1];
+   unsigned n = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *defs[2];
+         bool images[2];
+         unsigned ndefs = 0;
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            for (unsigned i = 0; i < t->num_srcs && ndefs < 2; i++) {
+               if (t->src[i].src_type == nir_tex_src_texture_handle ||
+                   t->src[i].src_type == nir_tex_src_sampler_handle) {
+                  defs[ndefs] = t->src[i].src.ssa;
+                  images[ndefs] =
+                     t->src[i].src_type == nir_tex_src_texture_handle;
+                  ndefs++;
+               }
+            }
+         } else if (is_bindless_image_intrinsic(instr)) {
+            defs[0] = nir_instr_as_intrinsic(instr)->src[0].ssa;
+            images[0] = true;
+            ndefs = 1;
+         }
+         for (unsigned k = 0; k < ndefs; k++) {
+            nir_def *d = defs[k];
+            if (!d || d->index >= LGPU_MAX_DEFS)
+               continue;
+            nir_def *chain = unwrap_rfi_handle(d);
+            unsigned cbuf;
+            uint64_t off, stride = 0;
+            uint32_t count = 0;
+            nir_def *idx_dummy;
+            if (trace_handle_def(chain, 0, &cbuf, &off)) {
+               /* static identity */
+            } else if (trace_handle_def_dyn(chain, &cbuf, &off,
+                                            &stride, &idx_dummy,
+                                            NULL, NULL)) {
+               count = dyn_size;
+            } else {
+               continue; /* declines at resolution regardless */
+            }
+            bool seen = false;
+            for (unsigned i = 0; i < n; i++)
+               if (keys[i].cbuf == cbuf && keys[i].offset == off &&
+                   keys[i].stride == stride &&
+                   keys[i].count == count &&
+                   keys[i].is_image == images[k]) {
+                  seen = true;
+                  break;
+               }
+            if (!seen) {
+               keys[n].cbuf = cbuf;
+               keys[n].offset = off;
+               keys[n].stride = stride;
+               keys[n].count = count;
+               keys[n].is_image = images[k];
+               if (++n > LP_LGPU_MAX_TEX_SLOTS)
+                  return n;
+            }
+         }
+      }
+   }
+   return n;
 }
 
 /* Count, for every def, its total uses and its non-plumbing uses
@@ -4321,6 +4436,9 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
     * resolve at launch from the bound set's noted binding extent
     * (handle-chain admission, 2026-12-24). */
    const uint32_t dyn_size = lgpu_dyn_array_size(x);
+   const bool canonical =
+      count_exact_handle_slots(x, impl, dyn_size) >
+      LP_LGPU_MAX_TEX_SLOTS;
    bool dyn_used = false;
    bool tex_slot_seen[LP_LGPU_MAX_TEX_SLOTS] = { false };
    if (!x->fail) {
@@ -4329,6 +4447,7 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
       x->dyn_idx_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
       x->dyn_idx2_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
       x->dyn_byte_of = calloc(LGPU_MAX_DEFS, sizeof(nir_def *));
+      x->dyn_bias_of = calloc(LGPU_MAX_DEFS, sizeof(uint32_t));
       for (unsigned d = 0; d < LGPU_MAX_DEFS; d++)
          x->handle_slot_img[d] = x->handle_slot_samp[d] = -1;
       nir_foreach_block(block, impl) {
@@ -4366,13 +4485,17 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                            stride_bad = true;
                         } else {
                            traced = true;
+                           uint32_t bias;
                            slot = tex_slot_for_dyn(x, cbuf, off,
                                                    is_image, stride,
-                                                   dyn_size);
+                                                   dyn_size,
+                                                   canonical, false,
+                                                   &bias);
                            if (slot >= 0) {
                               x->dyn_idx_of[d->index] = idx_def;
                               x->dyn_idx2_of[d->index] = idx2_def;
                               x->dyn_byte_of[d->index] = byte_def;
+                              x->dyn_bias_of[d->index] = bias;
                               dyn_used = true;
                            }
                         }
@@ -4429,12 +4552,16 @@ collect_tex_handles(struct lgpu_xlate *x, nir_function_impl *impl)
                         stride_bad = true;
                      } else {
                         traced = true;
+                        uint32_t bias;
                         slot = tex_slot_for_dyn(x, cbuf, off, true,
-                                                stride, dyn_size);
+                                                stride, dyn_size,
+                                                canonical, true,
+                                                &bias);
                         if (slot >= 0) {
                            x->dyn_idx_of[d->index] = idx_def;
                            x->dyn_idx2_of[d->index] = idx2_def;
                            x->dyn_byte_of[d->index] = byte_def;
+                           x->dyn_bias_of[d->index] = bias;
                            dyn_used = true;
                         }
                      }
@@ -12908,7 +13035,9 @@ codegen(struct lgpu_xlate *x)
       const bool measured =
          lp_lgpu_measure_frame(prog->words, prog->n_words, &frame);
       const unsigned bound =
-         x_stage_record_graphics(x) ||
+         x->stage == MESA_SHADER_GEOMETRY
+            ? LP_LGPU_GS_FRAME_MAX
+         : x_stage_record_graphics(x) ||
                  x->stage == MESA_SHADER_TESS_CTRL
             ? LP_LGPU_VS_FRAME_MAX
          : x_stage_workgroup(x) ? LP_LGPU_CS_FRAME_MAX
@@ -13277,6 +13406,7 @@ out:
       free(x->dyn_idx_of);
       free(x->dyn_idx2_of);
       free(x->dyn_byte_of);
+      free(x->dyn_bias_of);
       ralloc_free(x->nir);
       free(x);
       return NULL;
@@ -13321,6 +13451,7 @@ out:
    free(x->dyn_idx_of);
    free(x->dyn_idx2_of);
    free(x->dyn_byte_of);
+   free(x->dyn_bias_of);
    ralloc_free(x->nir);
       if (prog && lp_lgpu_debug_enabled()) {
          fprintf(stderr, "lp_lgpu: %s words:", stage_name(x));

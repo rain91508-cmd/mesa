@@ -168,11 +168,14 @@ bool lp_lgpu_stage_publish_params(const struct lp_lgpu_program *prog,
                                   const char *stage_name,
                                   struct lp_lgpu_stage_publish *pub);
 
-/* One-warp per-lane stack arena, retained at its high-water
+/* Per-lane stack arena for `lanes` lanes (one warp for most
+ * stages; GS provisions only its 4 primitive lanes, so its
+ * larger frame cap stays cheap), retained at its high-water
  * mark; replaced arenas are retired, never freed (their GPU
  * region stays registered for the process life). */
 uint8_t *lp_lgpu_stage_stack_arena(size_t stack_per_lane,
-                                   size_t floor_per_lane);
+                                   size_t floor_per_lane,
+                                   unsigned lanes);
 
 /* Account a publish decline once per program (LGPU-ACCT line). */
 void lp_lgpu_stage_publish_declined(struct lp_lgpu_program *prog,
@@ -463,7 +466,8 @@ void lp_lgpu_note_desc_extents(const void *set_base,
  * no compatible extent is reachable from K. */
 bool lp_lgpu_desc_extent_for(const void *set_base, uint32_t offset,
                              uint32_t stride, bool is_image,
-                             bool is_storage, uint32_t *count_out,
+                             bool is_storage, bool wide,
+                             uint32_t *count_out,
                              uint32_t *bias_out,
                              uint8_t *valid_out, uint32_t valid_cap);
 

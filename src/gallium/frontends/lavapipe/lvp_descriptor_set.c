@@ -651,6 +651,94 @@ lvp_lgpu_descbuf_buffer_pair(
               (1u << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
 }
 
+/* Dual-noted mutable bindings (binding_model fallback family,
+ * 2026-12-27): a mutable binding whose allowed types are all
+ * image kinds (sampled/storage/input/texel) and/or the plain
+ * uniform/storage buffer pair is noted for every carriage its
+ * elements could currently hold, because the current type of an
+ * app-written element is recorded nowhere:
+ *  - one image extent per extent kind present, spanning the
+ *    whole binding, so a dynamic slot of either kind resolves;
+ *  - a buffer note per element when a buffer type is allowed,
+ *    so the shadow rewrites the element's first word to the GPU
+ *    address of whatever it names (buffer data, or a texel
+ *    descriptor's base -- the same backing either way).
+ * Soundness rests on the tex table builder's kind validation
+ * (lp_lgpu_tex.c): every descriptor-form image element's
+ * functions field must be a registered record of the slot's
+ * kind (sampled vs storage) before any descriptor
+ * byte is dereferenced, and an element of another kind -- or
+ * buffer bytes where an image descriptor was expected, whose
+ * functions field is not a registered record -- publishes the
+ * null entry instead of being reinterpreted. A shader access
+ * whose type matches the element's current type (the only
+ * defined access) therefore publishes exactly as the
+ * non-mutable layout does, and no host pointer reaches a
+ * shader: buffer-form reads go through the shadow, image-form
+ * reads through the validated builder. Sampler/combined (the
+ * sampler half has no registry-validated kind), dynamic-buffer
+ * (offset adjustment), AS (device-address form) and inline
+ * types stay refused. */
+static bool
+lvp_lgpu_descbuf_mutable_dual(
+   const struct lvp_descriptor_set_binding_layout *bind)
+{
+   const uint32_t allowed =
+      (1u << VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) |
+      (1u << VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) |
+      (1u << VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) |
+      (1u << VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) |
+      (1u << VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) |
+      (1u << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) |
+      (1u << VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+   return bind->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+          !bind->mutable_type_other && bind->mutable_type_mask &&
+          !(bind->mutable_type_mask & ~allowed);
+}
+
+/* Extent kinds present in a dual-noted binding, as a bitmask of
+ * 1 << LP_LGPU_EXTENT_*. */
+static unsigned
+lvp_lgpu_descbuf_dual_extent_kinds(
+   const struct lvp_descriptor_set_binding_layout *bind)
+{
+   unsigned kinds = 0;
+   if (bind->mutable_type_mask &
+       ((1u << VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) |
+        (1u << VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)))
+      kinds |= 1u << LP_LGPU_EXTENT_SAMPLED;
+   if (bind->mutable_type_mask &
+       ((1u << VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) |
+        (1u << VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) |
+        (1u << VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)))
+      kinds |= 1u << LP_LGPU_EXTENT_STORAGE;
+   return kinds;
+}
+
+static bool
+lvp_lgpu_descbuf_dual_has_buffer(
+   const struct lvp_descriptor_set_binding_layout *bind)
+{
+   return bind->mutable_type_mask &
+          ((1u << VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) |
+           (1u << VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
+}
+
+/* A dual-noted binding whose buffer carriage is ambiguous with
+ * another allowed type: the note size cannot come from
+ * num_elements (its meaning depends on the unrecorded current
+ * type), so it names the registered range remaining at the
+ * data pointer, as the uniform+storage pair already does. */
+static bool
+lvp_lgpu_descbuf_dual_buffer_ambiguous(
+   const struct lvp_descriptor_set_binding_layout *bind)
+{
+   return lvp_lgpu_descbuf_mutable_dual(bind) &&
+          lvp_lgpu_descbuf_dual_has_buffer(bind) &&
+          (bind->mutable_type_mask &
+           (bind->mutable_type_mask - 1));
+}
+
 /* The shared re-note core: note every buffer/AS slot and image
  * extent of the set at base, from the layout and the descriptor
  * bytes themselves. set is the legacy descriptor set when there
@@ -692,7 +780,7 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
       unsigned cap = 0;
       for (uint32_t i = 0; i < layout->binding_count; i++)
          if (layout->binding[i].valid)
-            cap += layout->binding[i].array_size;
+            cap += 2 * layout->binding[i].array_size;
       struct lp_lgpu_desc_extent *extents = NULL;
       unsigned n_extents = 0;
       if (cap)
@@ -703,6 +791,28 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
                &layout->binding[i];
             if (!bind->valid || bind->array_size == 0)
                continue;
+            if (!set && lvp_lgpu_descbuf_mutable_dual(bind)) {
+               /* Dual-noted mutable binding: one whole-binding
+                * extent per kind present; the builder's kind
+                * validation nulls the other-kind positions. */
+               const unsigned kinds =
+                  lvp_lgpu_descbuf_dual_extent_kinds(bind);
+               for (unsigned kind = 0; kind < 2; kind++) {
+                  if (!(kinds & (1u << kind)))
+                     continue;
+                  extents[n_extents].offset = bind->offset;
+                  extents[n_extents].count = bind->array_size;
+                  extents[n_extents].stride = bind->stride;
+                  extents[n_extents].bind_end =
+                     bind->offset + bind->array_size * bind->stride;
+                  extents[n_extents].binding = i;
+                  extents[n_extents].kind = (uint8_t)kind;
+                  extents[n_extents].planes =
+                     (uint8_t)bind->max_plane_count;
+                  n_extents++;
+               }
+               continue;
+            }
             const unsigned bind_start = n_extents;
             uint32_t j = 0;
             while (j < bind->array_size) {
@@ -759,7 +869,9 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
          const VkDescriptorType type =
             set ? bind->type : lvp_lgpu_descbuf_effective_type(bind);
          if (lvp_lgpu_type_is_buffer(type, &is_const) ||
-             type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+             type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR ||
+             (!set && lvp_lgpu_descbuf_mutable_dual(bind) &&
+              lvp_lgpu_descbuf_dual_has_buffer(bind)))
             total += bind->array_size;
          continue;
       }
@@ -786,6 +898,9 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
             set ? lvp_effective_descriptor_type(set, i, j)
                 : lvp_lgpu_descbuf_effective_type(bind);
          bool is_const;
+         const bool dual_buffer =
+            !set && lvp_lgpu_descbuf_mutable_dual(bind) &&
+            lvp_lgpu_descbuf_dual_has_buffer(bind);
          if (type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) {
             /* An AS descriptor is a bare u64 device address in set
              * memory.  Note it like a buffer slot so the shadow
@@ -828,7 +943,8 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
             n++;
             continue;
          }
-         if (!lvp_lgpu_type_is_buffer(type, &is_const))
+         if (!lvp_lgpu_type_is_buffer(type, &is_const) &&
+             !dual_buffer)
             continue;
          struct lp_buffer_descriptor *desc =
             (struct lp_buffer_descriptor *)(base + bind->offset +
@@ -836,7 +952,8 @@ lvp_lgpu_renote_layout_base(const struct lvp_descriptor_set_layout *layout,
          notes[n].slot_off = (uint32_t)((uint8_t *)&desc->jit - base);
          notes[n].data = is_const ? (const void *)desc->jit.f
                                   : (const void *)desc->jit.u;
-         if (!set && lvp_lgpu_descbuf_buffer_pair(bind)) {
+         if (!set && (lvp_lgpu_descbuf_buffer_pair(bind) ||
+                      lvp_lgpu_descbuf_dual_buffer_ambiguous(bind))) {
             /* Uniform+storage mutable pair: num_elements means
              * elements x4 for uniform, bytes for storage, and the
              * element's current type is unrecorded. The shadow
@@ -890,7 +1007,9 @@ lvp_lgpu_renote_set_base(struct lvp_descriptor_set *set,
  *    noting cannot know whether a slot holds a buffer (rewrite)
  *    or an image (leave). Singleton allowed sets and the
  *    uniform+storage buffer pair are determined and noted
- *    (lvp_lgpu_descbuf_effective_type);
+ *    (lvp_lgpu_descbuf_effective_type), and image/buffer-kind
+ *    allowed sets are dual-noted under builder kind validation
+ *    (lvp_lgpu_descbuf_mutable_dual);
  *  - an extent not backed by the allocation the base names
  *    (no registered range contains it, or the layout extent
  *    runs past the registered range: sparse holes inside the
@@ -908,7 +1027,8 @@ lvp_lgpu_renote_descriptor_buffer(
       size += layout->binding[i].uniform_block_size;
       if (layout->binding[i].valid &&
           lvp_lgpu_descbuf_effective_type(&layout->binding[i]) ==
-             VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+             VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+          !lvp_lgpu_descbuf_mutable_dual(&layout->binding[i]))
          mutable_layout = true;
    }
    if (mutable_layout ||

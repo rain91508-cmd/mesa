@@ -901,7 +901,8 @@ lgpu_extent_cand_cmp(const void *a_, const void *b_)
 bool
 lp_lgpu_desc_extent_for(const void *set_base_, uint32_t offset,
                         uint32_t stride, bool is_image,
-                        bool is_storage, uint32_t *count_out,
+                        bool is_storage, bool wide,
+                        uint32_t *count_out,
                         uint32_t *bias_out,
                         uint8_t *valid_out, uint32_t valid_cap)
 {
@@ -984,13 +985,14 @@ lp_lgpu_desc_extent_for(const void *set_base_, uint32_t offset,
          const int64_t first = cand[0].base;
          const int64_t bias = first > k
             ? (first - k) / (int64_t)stride : 0;
-         if (bias <= 1024) {
+         if (wide || bias <= 1024) {
             int64_t cluster_end = cand[0].end > cand[0].bind_end
                ? cand[0].end : cand[0].bind_end;
             uint32_t last_binding = cand[0].binding;
             unsigned last = 0;
             for (unsigned i = 1; i < n_cand; i++) {
-               if (cand[i].base > cluster_end + (int64_t)stride &&
+               if (!wide &&
+                   cand[i].base > cluster_end + (int64_t)stride &&
                    cand[i].binding != last_binding)
                   break;
                if (cand[i].end > cluster_end)
