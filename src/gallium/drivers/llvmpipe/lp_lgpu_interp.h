@@ -175,7 +175,7 @@ typedef uint64_t (*lp_lgpu_atomic_fn)(void *opaque,
 
 /* One mask/PC-stack frame: a divergent branch parks one side of
  * the split here until the reconvergence point (spec sections
- * 5.1/5.2, D-ISA-9: every nesting level's restore mask is a proper
+ * 5.1/5.2, ADR-0009: every nesting level's restore mask is a proper
  * subset of its parent's, so depth == warp width is unreachable
  * overflow). Public because warp_state embeds the saved stack for
  * bar.wg suspension (S4). */

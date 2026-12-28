@@ -2403,7 +2403,7 @@ lp_build_ifloor_fract_safe(struct lp_build_context *bld,
 /* When the LGPU_REF_SFU environment variable is set, the f32          */
 /* shader-arithmetic builders lp_build_exp2, lp_build_log2,            */
 /* lp_build_log2_safe, lp_build_sin_or_cos and lp_build_pow emit the   */
-/* D-ISA-12 SFU algorithms (lgpu docs/SFU_Algorithms.md; executable    */
+/* ADR-0012 SFU algorithms (lgpu docs/SFU_Algorithms.md; executable    */
 /* reference lgpu tools/sfu_ref.py) instead of gallivm's own           */
 /* approximations -- the same operation graphs the LGPU sim executes   */
 /* (translator lp_lgpu_nir.c + the interpreter SFU block in            */
@@ -2707,7 +2707,7 @@ lp_build_lgpu_sin_or_cos(struct lp_build_context *bld, LLVMValueRef a,
    return res;
 }
 
-/* pow as the sim composes it: exp2(y * log2(x)) with the D-ISA-12
+/* pow as the sim composes it: exp2(y * log2(x)) with the ADR-0012
  * log2/exp2 -- and NO x == 0 select (native lp_build_pow has one;
  * the sim's composition does not). */
 static LLVMValueRef

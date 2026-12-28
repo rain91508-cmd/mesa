@@ -13728,7 +13728,7 @@ codegen(struct lgpu_xlate *x)
                               ((uint32_t)(off & 0x1FFF) << 12) |
                               LGPU_OP_CUSTOM0;
          } else if (off >= -131072 && off <= 131068) {
-            /* setrecon.far (pinned, spec D-ISA-14):
+            /* setrecon.far (pinned, spec ADR-0014):
              * funct7 = LGPU_SETRECON_FAR_FUNCT7, signed byte offset
              * split imm[12:0] -> bits [24:12], imm[17:13] -> bits
              * [11:7] (the rd field position); range +-128 KiB. The
@@ -13750,7 +13750,7 @@ codegen(struct lgpu_xlate *x)
                               (((imm >> 13) & 0x1F) << 7) |
                               LGPU_OP_CUSTOM0;
          } else {
-            /* setrecon.xfar (D-ISA-14 amendment, 2026-12-27):
+            /* setrecon.xfar (ADR-0014 amendment, 2026-12-27):
              * .far layout, 18-bit field a signed word offset
              * (byte offset >> 2), range +-512 KiB.  Only when
              * .far cannot reach; near/.far encodings unchanged. */

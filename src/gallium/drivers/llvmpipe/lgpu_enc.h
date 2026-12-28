@@ -165,7 +165,7 @@
 #define LGPU_TRACE_RAY_FLAG_CULL_NO_OPAQUE 0x080u
 #define LGPU_TRACE_HIT_FRONT_FACE_BIT 0x100u
 
-/* Descriptor sizes (D-ISA-13; isa/lgpu_isa.py IMG/SAMP_DESC_FIELDS). */
+/* Descriptor sizes (ADR-0013; isa/lgpu_isa.py IMG/SAMP_DESC_FIELDS). */
 #define LGPU_IMG_DESC_SIZE 32u
 #define LGPU_SAMP_DESC_SIZE 16u
 
@@ -359,7 +359,7 @@
 #define LGPU_PARAM_TES_TESS_LEVEL_W 484u
 
 /* FS constant-buffer bases (S5; pinned as PARAM_FS_CONST_BASE_W
- * in isa/lgpu_isa.py, spec section 9 map, D-ISA-14): FS load_ubo
+ * in isa/lgpu_isa.py, spec section 9 map, ADR-0014): FS load_ubo
  * (llvmpipe carries Vulkan push constants as UBO 0) reads bases
  * published at param qwords 36..51 (after the tex handle area at
  * qwords 4..35 -- at most 32 one-qword-per-slot handles). */
@@ -399,7 +399,7 @@
 #define LGPU_SHFL_F3_DOWN_BIT 1u
 
 /* setrecon.far (S5; adopted into the ISA contract 2026-11-29,
- * spec D-ISA-14, pinned in isa/lgpu_isa.py): custom-0 funct7 =
+ * spec ADR-0014, pinned in isa/lgpu_isa.py): custom-0 funct7 =
  * 0x04, signed byte
  * offset split imm[12:0] -> bits [24:12], imm[17:13] -> bits [11:7];
  * range +-128 KiB. Emitted only by the translator's setrecon fixup
@@ -419,7 +419,7 @@
 #define LGPU_SETRECON_BREAK_FAR_FUNCT7 0x0Bu
 #define LGPU_SETRECON_CONTINUE_FAR_FUNCT7 0x0Cu
 
-/* setrecon.xfar trio (D-ISA-14 amendment, pinned 2026-12-27):
+/* setrecon.xfar trio (ADR-0014 amendment, pinned 2026-12-27):
  * third reach tier, .far layout with the 18-bit field a signed
  * WORD offset (byte offset >> 2), range -524288..524284 step 4.
  * Encoders choose near, then .far, then .xfar. */
@@ -427,7 +427,7 @@
 #define LGPU_SETRECON_BREAK_XFAR_FUNCT7 0x0Eu
 #define LGPU_SETRECON_CONTINUE_XFAR_FUNCT7 0x0Fu
 
-/* setrecon.wide (D-ISA-14 amendment, pinned 2026-12-27):
+/* setrecon.wide (ADR-0014 amendment, pinned 2026-12-27):
  * fourth reach tier, two words. setrecon.wide.hi (f7=0x13)
  * arms pending-hi with imm18 = offset[35:18] (sign-extended);
  * the following setrecon.wide/.break.wide/.continue.wide
