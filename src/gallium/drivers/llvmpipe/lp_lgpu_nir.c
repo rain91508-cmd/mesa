@@ -11141,15 +11141,30 @@ xlate_alu(struct lgpu_xlate *x, nir_alu_instr *alu)
       }
       /* NIR shift amounts need not share the shifted value's
        * width; LLVM requires both shift operands to share a type,
-       * so normalize the amount to a's width (amounts are
-       * unsigned; excess bits are dead by the shift semantics). */
+       * so normalize the amount to a's width. Then mask the
+       * amount to the shifted value's width - 1, exactly as the
+       * reference gallivm lowering does for ishl/ishr/ushr
+       * (lp_bld_nir_soa.c: amount & (src_bit_size - 1), at every
+       * width; vectors reach here per component). An unmasked
+       * amount >= width is LLVM poison, and the poison propagates
+       * through the selects/branches that would otherwise fix the
+       * result up (graphicsfuzz cov-fold-shift-gte32 shifts a
+       * 32-bit value by 32/33/345 and diverged). The mask is on
+       * def->bit_size, not the lane width, so a narrow value
+       * carried in a wider lane still shifts by the reference
+       * amount. */
       if ((op == nir_op_ishl || op == nir_op_ishr ||
-           op == nir_op_ushr) && a && b &&
-          LLVMTypeOf(a) != LLVMTypeOf(b)) {
-         const unsigned aw = LLVMGetIntTypeWidth(LLVMTypeOf(a));
-         const unsigned bw = LLVMGetIntTypeWidth(LLVMTypeOf(b));
-         b = bw < aw ? LLVMBuildZExt(x->bld, b, LLVMTypeOf(a), "")
-                     : LLVMBuildTrunc(x->bld, b, LLVMTypeOf(a), "");
+           op == nir_op_ushr) && a && b) {
+         if (LLVMTypeOf(a) != LLVMTypeOf(b)) {
+            const unsigned aw = LLVMGetIntTypeWidth(LLVMTypeOf(a));
+            const unsigned bw = LLVMGetIntTypeWidth(LLVMTypeOf(b));
+            b = bw < aw ? LLVMBuildZExt(x->bld, b, LLVMTypeOf(a), "")
+                        : LLVMBuildTrunc(x->bld, b, LLVMTypeOf(a), "");
+         }
+         b = LLVMBuildAnd(x->bld, b,
+                          LLVMConstInt(LLVMTypeOf(b),
+                                       def->bit_size - 1, false),
+                          "");
       }
       LLVMValueRef r = NULL;
       switch (op) {
