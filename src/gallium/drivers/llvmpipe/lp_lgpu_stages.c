@@ -919,6 +919,7 @@ lp_lgpu_tes_jit_func(const struct lp_jit_resources *resources,
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
       w.stack_stride = (uint32_t)stack_per_lane;
+      w.stack_lanes = LP_LGPU_WARP_WIDTH;
       w.local_stack_addr = stack_gpu;
       w.local_stack_host = stack;
       w.local_stack_size =
@@ -1483,6 +1484,7 @@ lp_lgpu_tcs_jit_func(const struct lp_jit_resources *resources,
    w.region_cache = -1;
    w.stack_gpu_base = stack_gpu;
    w.stack_stride = (uint32_t)stack_per_lane;
+   w.stack_lanes = LP_LGPU_WARP_WIDTH;
    w.local_stack_addr = stack_gpu;
    w.local_stack_host = stack;
    w.local_stack_size =
@@ -2134,6 +2136,7 @@ lp_lgpu_gs_jit_func(struct draw_gs_jit_context *context,
    w.region_cache = -1;
    w.stack_gpu_base = stack_gpu;
    w.stack_stride = (uint32_t)stack_per_lane;
+   w.stack_lanes = LP_LGPU_GS_LANES; /* 4-primitive packing (Q13) */
    w.local_stack_addr = stack_gpu;
    w.local_stack_host = stack;
    w.local_stack_size =

@@ -674,11 +674,17 @@ lp_lgpu_cs_func(const void *prog_,
       w->stack_gpu_base = stacks_gpu + (uint32_t)wi *
                           LP_LGPU_WARP_WIDTH * (uint32_t)stack_per_lane;
       w->stack_stride = (uint32_t)stack_per_lane;
-      w->local_stack_addr = w->stack_gpu_base;
-      w->local_stack_host = stacks + (size_t)wi *
-                             LP_LGPU_WARP_WIDTH * stack_per_lane;
+      w->stack_lanes = LP_LGPU_WARP_WIDTH;
+      /* The direct window covers the whole arena, not just this
+       * warp's slice (Q13): the transposed mapping is defined
+       * over every slice, so an address in a sibling warp's
+       * stack also resolves through it instead of the region
+       * table's contiguous backing. */
+      w->local_stack_addr = stacks_gpu;
+      w->local_stack_host = stacks;
       w->local_stack_size =
-         (uint32_t)(LP_LGPU_WARP_WIDTH * stack_per_lane);
+         (uint32_t)((size_t)n_warps * LP_LGPU_WARP_WIDTH *
+                    stack_per_lane);
       w->csr_read = lp_lgpu_cs_csr_read;
       w->csr_opaque = c;
       w->atomic_op = lp_lgpu_host_atomic;

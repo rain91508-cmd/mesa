@@ -3417,6 +3417,7 @@ lp_lgpu_frag_func_mode(const struct lp_jit_context *context,
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
       w.stack_stride = (uint32_t)stack_stride;
+      w.stack_lanes = LP_LGPU_WARP_WIDTH;
       w.local_stack_addr = stack_gpu;
       w.local_stack_host = stack_arena;
       w.local_stack_size =

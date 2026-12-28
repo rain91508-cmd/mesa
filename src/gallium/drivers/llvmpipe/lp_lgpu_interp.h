@@ -301,20 +301,28 @@ struct lp_lgpu_warp_state {
     * per-lane stride it provisioned (frame-size dependent where
     * the shim sizes stacks to the program). Lane l's own stack
     * window is [stack_gpu_base + l*stack_stride,
-    * stack_gpu_base + (l+1)*stack_stride). Stores into it are the
-    * lane's private data flow (the translator demotes cross-block
-    * SSA values and phis to stack slots), not side effects, and
-    * are exempt from the killed gate in the interpreter's store
-    * cases; stores that leave the lane (global/SSBO/image) and
-    * AMOs stay gated. */
+    * stack_gpu_base + (l+1)*stack_stride) -- the guest-visible,
+    * logical layout, unchanged by the transposed physical backing
+    * below. Stores into it are the lane's private data flow (the
+    * translator demotes cross-block SSA values and phis to stack
+    * slots), not side effects, and are exempt from the killed
+    * gate in the interpreter's store cases; stores that leave
+    * the lane (global/SSBO/image) and AMOs stay gated. */
    uint32_t stack_gpu_base;
    uint32_t stack_stride;
+   /* Lanes in one stack slice for the transposed SoA backing
+    * (Q13): the warp width, except the GS shim's 4-primitive
+    * packing. 0 reads as the warp width. The physical layout
+    * and binding contract are in lp_lgpu_interp.c. */
+   uint32_t stack_lanes;
    /* Direct stack window (RFI cut; same fields the block
-    * interpreter's bus seam declares): the host backing of this
-    * warp's stack arena slice, so the translator's stack-slot
-    * traffic -- the majority of load/store steps in a loop body
-    * -- translates by range check instead of region-table
-    * search. A zero size disables the window (the region table
+    * interpreter's bus seam declares): the host backing of the
+    * whole stack arena (every warp slice; stack_gpu_base names
+    * this warp's slice inside it), so the translator's
+    * stack-slot traffic -- the majority of load/store steps in
+    * a loop body -- translates by range check instead of
+    * region-table search, through the transposed SoA mapping
+    * (Q13). A zero size disables the window (the region table
     * still covers the arena). */
    uint32_t local_stack_addr;
    const uint8_t *local_stack_host;
@@ -463,6 +471,16 @@ int lp_lgpu_warp_run(struct lp_lgpu_warp_state *w,
  * already validated or that arrive as handles. */
 uint8_t *lp_lgpu_host_ptr(struct lp_lgpu_warp_state *w, uint32_t addr,
                           uint32_t size);
+
+/* One AMO against the transposed stack arena (Q13): returns
+ * true and the old value when [addr, addr+size) lies wholly in
+ * the arena, false otherwise. The atomic provider tries this
+ * before lp_lgpu_host_ptr, whose contiguous pointer cannot
+ * name a word-crossing stack access. */
+bool lp_lgpu_stack_atomic(struct lp_lgpu_warp_state *w, uint32_t addr,
+                          unsigned amo_op, unsigned size,
+                          uint64_t operand, uint64_t comparand,
+                          uint64_t *old_out);
 
 /* The shared host-memory atomic provider (lp_lgpu.c): every
  * shim binds it as warp_state.atomic_op. It performs the AMO

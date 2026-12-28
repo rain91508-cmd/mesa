@@ -1713,6 +1713,10 @@ lp_lgpu_host_atomic(void *opaque, struct lp_lgpu_warp_state *w,
                     uint64_t operand, uint64_t comparand)
 {
    (void)opaque;
+   uint64_t stack_old;
+   if (lp_lgpu_stack_atomic(w, addr, amo_op, size, operand,
+                            comparand, &stack_old))
+      return stack_old; /* transposed stack arena (Q13) */
    uint8_t *p = lp_lgpu_host_ptr(w, addr, size);
    if (!p)
       return 0;

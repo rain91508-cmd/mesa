@@ -114,6 +114,248 @@ sext(uint64_t v, unsigned bits)
    return (int64_t)((v ^ sign) - sign);
 }
 
+/* ------------------------------------------------------------------ */
+/* Transposed SoA per-lane stack layout (Q13, HW shape).
+ *
+ * Guest-visible stack addresses are unchanged: lane l's stack is
+ * the logical contiguous range [stack_gpu_base + l*stack_stride,
+ * stack_gpu_base + (l+1)*stack_stride), sp starts at its top, and
+ * frame offsets, spills, allocas, call frames and private-array
+ * addressing all keep ordinary contiguous arithmetic. The
+ * transposition lives below the guest address, in the memory
+ * path, exactly as a CUDA-style local-memory window interleaves
+ * in the LSU: the physical backing of one warp slice stores the
+ * lanes' stacks word-interleaved, so the 4-byte word at logical
+ * offset o (a multiple of 4) in lane l sits at physical offset
+ * (o/4)*(lanes*4) + l*4 within the slice. Same-offset accesses
+ * from every lane of the warp therefore touch one contiguous
+ * lanes*4-byte row (128 B at warp width 32) and coalesce, where
+ * the old contiguous-per-lane backing scattered them a stride
+ * apart. Bytes inside a word keep their order; an access that
+ * crosses a logical word boundary (unaligned, or an 8-byte AMO)
+ * gathers/scatters byte-wise through the same mapping, so every
+ * byte of the arena maps bijectively and no access form changes
+ * semantics. The mapping is a pure function of the guest offset
+ * within the arena: warp slice = off / (lanes*stride), lane and
+ * within-lane offset from the remainder.
+ *
+ * Binding contract (every shim): local_stack_* covers the whole
+ * stack arena (all warp slices), stack_stride is a multiple of
+ * 4, local_stack_size is a whole number of warp slices, and
+ * stack_gpu_base names this warp's slice inside the arena.
+ * stack_lanes is the lane count of one slice: the warp width
+ * (32) everywhere except the GS shim's 4-primitive packing,
+ * whose arena bound is priced on 4 lanes; 0 reads as the warp
+ * width. A binding outside the contract falls back to the
+ * contiguous backing rather than mapping non-bijectively.
+ * ------------------------------------------------------------------ */
+
+static inline unsigned
+stack_lanes_of(struct lp_lgpu_warp_state *w)
+{
+   return w->stack_lanes ? w->stack_lanes : LP_LGPU_WARP_WIDTH;
+}
+
+static inline bool
+stack_transposed(struct lp_lgpu_warp_state *w)
+{
+   const unsigned lanes = stack_lanes_of(w);
+   if (!w->local_stack_size || !w->stack_stride ||
+       (w->stack_stride & 3u) || lanes > LP_LGPU_WARP_WIDTH)
+      return false;
+   /* The slice divisibility of local_stack_size and the slice
+    * alignment of stack_gpu_base are the binding contract above
+    * (every shim provisions whole slices); only the cheap
+    * guards run per access. */
+   const uint64_t slice = (uint64_t)lanes * w->stack_stride;
+   const uint32_t base_off = w->stack_gpu_base - w->local_stack_addr;
+   return (uint64_t)base_off + slice <= w->local_stack_size;
+}
+
+/* True when [addr, addr+size) lies wholly in the transposed
+ * stack arena; *off receives the guest offset in the arena. */
+static inline bool
+stack_range(struct lp_lgpu_warp_state *w, uint32_t addr,
+            unsigned size, uint32_t *off)
+{
+   if (!stack_transposed(w))
+      return false;
+   const uint32_t o = addr - w->local_stack_addr;
+   if (o >= w->local_stack_size || size > w->local_stack_size - o)
+      return false;
+   *off = o;
+   return true;
+}
+
+/* Physical backing offset of the arena byte at guest offset off
+ * (generic form, any lane/warp; the own-lane fast paths below
+ * avoid the divisions). */
+static inline uint32_t
+stack_host_off(struct lp_lgpu_warp_state *w, uint32_t off)
+{
+   const unsigned lanes = stack_lanes_of(w);
+   const uint32_t slice = lanes * w->stack_stride;
+   const uint32_t warp = off / slice;
+   const uint32_t rem = off - warp * slice;
+   const unsigned lane = rem / w->stack_stride;
+   const uint32_t within = rem - lane * w->stack_stride;
+   return warp * slice + (within >> 2) * (lanes * 4u) +
+          lane * 4u + (within & 3u);
+}
+
+/* Gather size (1/2/4) stack bytes at addr into *out. The lane
+ * argument is the executing lane when known (-1 otherwise): an
+ * access inside that lane's own stack -- the translator's slot
+ * traffic, the common case -- maps division-free. Returns false
+ * when addr is not wholly inside the transposed arena. */
+static inline bool
+stack_load(struct lp_lgpu_warp_state *w, uint32_t addr,
+           unsigned size, int lane, uint32_t *out)
+{
+   if (!stack_transposed(w))
+      return false;
+   const unsigned lanes = stack_lanes_of(w);
+   if (lane >= 0 && (unsigned)lane < lanes) {
+      const uint32_t base = w->stack_gpu_base +
+                            (unsigned)lane * w->stack_stride;
+      const uint32_t within = addr - base;
+      if (within < w->stack_stride &&
+          size <= w->stack_stride - within) {
+         const uint8_t *host = w->local_stack_host +
+            (w->stack_gpu_base - w->local_stack_addr) +
+            (unsigned)lane * 4u;
+         if (size == 4 && !(within & 3u)) {
+            memcpy(out, host + (within >> 2) * (lanes * 4u), 4);
+         } else {
+            uint32_t v = 0;
+            for (unsigned i = 0; i < size; i++) {
+               const uint32_t o = within + i;
+               v |= (uint32_t)host[(o >> 2) * (lanes * 4u) +
+                                   (o & 3u)] << (8 * i);
+            }
+            *out = v;
+         }
+         return true;
+      }
+   }
+   uint32_t off;
+   if (!stack_range(w, addr, size, &off))
+      return false;
+   uint32_t v = 0;
+   for (unsigned i = 0; i < size; i++)
+      v |= (uint32_t)w->local_stack_host[stack_host_off(w, off + i)]
+           << (8 * i);
+   *out = v;
+   return true;
+}
+
+/* Scatter the low size (1/2/4) bytes of v to the stack at addr;
+ * the store twin of stack_load. */
+static inline bool
+stack_store(struct lp_lgpu_warp_state *w, uint32_t addr,
+            uint32_t v, unsigned size, int lane)
+{
+   if (!stack_transposed(w))
+      return false;
+   const unsigned lanes = stack_lanes_of(w);
+   if (lane >= 0 && (unsigned)lane < lanes) {
+      const uint32_t base = w->stack_gpu_base +
+                            (unsigned)lane * w->stack_stride;
+      const uint32_t within = addr - base;
+      if (within < w->stack_stride &&
+          size <= w->stack_stride - within) {
+         uint8_t *host = (uint8_t *)w->local_stack_host +
+            (w->stack_gpu_base - w->local_stack_addr) +
+            (unsigned)lane * 4u;
+         if (size == 4 && !(within & 3u)) {
+            memcpy(host + (within >> 2) * (lanes * 4u), &v, 4);
+         } else {
+            for (unsigned i = 0; i < size; i++) {
+               const uint32_t o = within + i;
+               host[(o >> 2) * (lanes * 4u) + (o & 3u)] =
+                  (uint8_t)(v >> (8 * i));
+            }
+         }
+         return true;
+      }
+   }
+   uint32_t off;
+   if (!stack_range(w, addr, size, &off))
+      return false;
+   for (unsigned i = 0; i < size; i++)
+      ((uint8_t *)w->local_stack_host)[stack_host_off(w, off + i)] =
+         (uint8_t)(v >> (8 * i));
+   return true;
+}
+
+/* One AMO against the transposed stack arena. An 8-byte AMO's
+ * two words sit a row apart in the backing, so no single host
+ * pointer names it; the RMW gathers, computes and scatters
+ * under a lock, which also serializes AMO-vs-AMO across warps
+ * (a private stack address is legitimately reachable only by
+ * its owning warp, whose lanes already serialize, but the lock
+ * keeps even an escaped pointer's AMOs indivisible). Plain
+ * load/store traffic is not locked, matching the pre-existing
+ * model where an AMO.W CAS raced plain stores. amo_op is the
+ * funct5[6:2] decode; size is 4, or 8 for amocas.d. Returns
+ * false when addr is not wholly inside the arena. */
+bool
+lp_lgpu_stack_atomic(struct lp_lgpu_warp_state *w, uint32_t addr,
+                     unsigned amo_op, unsigned size,
+                     uint64_t operand, uint64_t comparand,
+                     uint64_t *old_out)
+{
+   uint32_t off;
+   if (!stack_range(w, addr, size, &off))
+      return false;
+   static int stack_amo_lock;
+   while (__atomic_exchange_n(&stack_amo_lock, 1, __ATOMIC_ACQUIRE))
+      ;
+   uint64_t old = 0;
+   for (unsigned i = 0; i < size; i++)
+      old |= (uint64_t)w->local_stack_host[stack_host_off(w, off + i)]
+             << (8 * i);
+   uint64_t newv;
+   if (size == 4) {
+      const uint32_t o = (uint32_t)old, v = (uint32_t)operand;
+      uint32_t n;
+      switch (amo_op) {
+      case 0x00: n = o + v; break;
+      case 0x01: n = v; break;
+      case 0x04: n = o ^ v; break;
+      case 0x05: n = o == (uint32_t)comparand ? v : o; break;
+      case 0x08: n = o | v; break;
+      case 0x0C: n = o & v; break;
+      case 0x10: n = (int32_t)o < (int32_t)v ? o : v; break;
+      case 0x14: n = (int32_t)o > (int32_t)v ? o : v; break;
+      case 0x18: n = o < v ? o : v; break;
+      case 0x1C: n = o > v ? o : v; break;
+      default:   n = o; break;
+      }
+      newv = n;
+   } else {
+      switch (amo_op) {
+      case 0x00: newv = old + operand; break;
+      case 0x01: newv = operand; break;
+      case 0x04: newv = old ^ operand; break;
+      case 0x05: newv = old == comparand ? operand : old; break;
+      case 0x08: newv = old | operand; break;
+      case 0x0C: newv = old & operand; break;
+      case 0x10: newv = (int64_t)old < (int64_t)operand ? old : operand; break;
+      case 0x14: newv = (int64_t)old > (int64_t)operand ? old : operand; break;
+      case 0x18: newv = old < operand ? old : operand; break;
+      case 0x1C: newv = old > operand ? old : operand; break;
+      default:   newv = old; break;
+      }
+   }
+   for (unsigned i = 0; i < size; i++)
+      ((uint8_t *)w->local_stack_host)[stack_host_off(w, off + i)] =
+         (uint8_t)(newv >> (8 * i));
+   __atomic_store_n(&stack_amo_lock, 0, __ATOMIC_RELEASE);
+   *old_out = old;
+   return true;
+}
+
 /* GPU address -> host backing (spec section 6): the SLM aperture
  * maps to the shim's scratch buffer; any other address must fall
  * inside one registered region. Returns NULL for an unmapped
@@ -124,8 +366,32 @@ translate(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size)
    if (w->local_stack_size) {
       const uint32_t off = addr - w->local_stack_addr;
       if (off < w->local_stack_size &&
-          size <= w->local_stack_size - off)
-         return w->local_stack_host + off;
+          size <= w->local_stack_size - off) {
+         if (!stack_transposed(w))
+            return w->local_stack_host + off;
+         /* Transposed backing (Q13): a contiguous host pointer
+          * names the access only when it lies inside one logical
+          * word of one lane. A word-crossing stack access has no
+          * such pointer and returns NULL here; the interpreter's
+          * load/store path and the atomic provider gather/scatter
+          * it through the mapping instead, and mem_check
+          * validates it separately. Service callers that probe
+          * with lp_lgpu_host_ptr (tex descriptors, handles)
+          * never name stack addresses. */
+         const unsigned lanes = stack_lanes_of(w);
+         const uint32_t rem = off % (lanes * w->stack_stride);
+         const uint32_t within = rem % w->stack_stride;
+         if ((within & 3u) + size <= 4 &&
+             size <= w->stack_stride - within)
+            return w->local_stack_host + stack_host_off(w, off);
+         return NULL;
+      }
+      if (off < w->local_stack_size ||
+          (addr < w->local_stack_addr &&
+           size > w->local_stack_addr - addr))
+         return NULL; /* partial overlap of the arena: fault,
+                       * never the region table's contiguous
+                       * backing, whose bytes are transposed */
    }
    if (addr >= LP_LGPU_SLM_APERTURE_BASE && w->slm) {
       const uint32_t off = addr - LP_LGPU_SLM_APERTURE_BASE;
@@ -207,6 +473,10 @@ static bool
 mem_check(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
           unsigned access)
 {
+   uint32_t stack_off;
+   if (stack_range(w, addr, size, &stack_off))
+      return true; /* transposed stack: valid even when no
+                    * contiguous host pointer names it (Q13) */
    if (translate(w, addr, size))
       return true;
    w->fault_addr = addr;
@@ -216,8 +486,19 @@ mem_check(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
 
 static inline bool
 load_mem(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
-         bool sign_extend, bool lane_dead, uint32_t *out)
+         bool sign_extend, bool lane_dead, int lane, uint32_t *out)
 {
+   uint32_t stack_v;
+   if (stack_load(w, addr, size, lane, &stack_v)) {
+      if (sign_extend) {
+         if (size == 1)
+            stack_v = (uint32_t)(int32_t)(int8_t)stack_v;
+         else if (size == 2)
+            stack_v = (uint32_t)(int32_t)(int16_t)stack_v;
+      }
+      *out = stack_v;
+      return true;
+   }
    const uint8_t *p = translate(w, addr, size);
    if (!p) {
       if (lane_dead) {
@@ -254,8 +535,10 @@ load_mem(struct lp_lgpu_warp_state *w, uint32_t addr, unsigned size,
 
 static inline bool
 store_mem(struct lp_lgpu_warp_state *w, uint32_t addr, uint32_t v,
-          unsigned size)
+          unsigned size, int lane)
 {
+   if (stack_store(w, addr, v, size, lane))
+      return true;
    const uint8_t *p = translate(w, addr, size);
    if (!p) {
       w->fault_addr = addr;
@@ -1451,7 +1734,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             const unsigned l = __builtin_ctz(lane_m);
             uint32_t v;
             if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, size, sign,
-                          (dead >> l) & 1, &v))
+                          (dead >> l) & 1, (int)l, &v))
                FAULT();
             w->x[l][rd] = v;
          }
@@ -1470,7 +1753,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
             const unsigned l = __builtin_ctz(lane_m);
             const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
             if (!(killed & (1u << l)) || in_own_stack(w, l, addr, size))
-               if (!store_mem(w, addr, w->x[l][rs2], size))
+               if (!store_mem(w, addr, w->x[l][rs2], size, (int)l))
                   FAULT();
          }
          break;
@@ -1484,7 +1767,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                const unsigned l = __builtin_ctz(lane_m);
                uint32_t v;
                if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 2, false,
-                             (dead >> l) & 1, &v))
+                             (dead >> l) & 1, (int)l, &v))
                   FAULT();
                w->x[l][rd] = 0xFFFF0000u | v;
             }
@@ -1493,7 +1776,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                const unsigned l = __builtin_ctz(lane_m);
                uint32_t v;
                if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false,
-                             (dead >> l) & 1, &v))
+                             (dead >> l) & 1, (int)l, &v))
                   FAULT();
                w->x[l][rd] = v;
             }
@@ -1504,9 +1787,9 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                const unsigned l = __builtin_ctz(lane_m);
                uint32_t lo, hi;
                if (!load_mem(w, w->x[l][rs1] + (uint32_t)imm, 4, false,
-                             (dead >> l) & 1, &lo) ||
+                             (dead >> l) & 1, (int)l, &lo) ||
                    !load_mem(w, w->x[l][rs1] + (uint32_t)imm + 4, 4, false,
-                             (dead >> l) & 1, &hi))
+                             (dead >> l) & 1, (int)l, &hi))
                   FAULT();
                w->x[l][rd] = lo;
                w->x[l][rd + 1] = hi;
@@ -1524,7 +1807,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                const unsigned l = __builtin_ctz(lane_m);
                const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
                if (!(killed & (1u << l)) || in_own_stack(w, l, addr, size))
-                  if (!store_mem(w, addr, w->x[l][rs2], size))
+                  if (!store_mem(w, addr, w->x[l][rs2], size, (int)l))
                      FAULT();
             }
          } else if (f3 == 3) {
@@ -1534,8 +1817,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                const unsigned l = __builtin_ctz(lane_m);
                const uint32_t addr = w->x[l][rs1] + (uint32_t)imm;
                if (!(killed & (1u << l)) || in_own_stack(w, l, addr, 8)) {
-                  if (!store_mem(w, addr, w->x[l][rs2], 4) ||
-                      !store_mem(w, addr + 4, w->x[l][rs2 + 1], 4))
+                  if (!store_mem(w, addr, w->x[l][rs2], 4, (int)l) ||
+                      !store_mem(w, addr + 4, w->x[l][rs2 + 1], 4, (int)l))
                      FAULT();
                }
             }
@@ -1686,12 +1969,12 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                 * performed.  In range it reads the current value,
                 * exactly as before. */
                uint32_t lo;
-               if (!load_mem(w, addr, 4, false, true, &lo))
+               if (!load_mem(w, addr, 4, false, true, (int)l, &lo))
                   FAULT();
                old = lo;
                if (size == 8) {
                   uint32_t hi;
-                  if (!load_mem(w, addr + 4, 4, false, true, &hi))
+                  if (!load_mem(w, addr + 4, 4, false, true, (int)l, &hi))
                      FAULT();
                   old |= (uint64_t)hi << 32;
                }
@@ -2435,7 +2718,8 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                   for (unsigned b = 0; b < nbanks; b++)
                      for (unsigned s = 0; s < 8; s++, addr += 4)
                         if (!store_mem(w, addr,
-                                       w->spr[l][(bank + b) * 8 + s], 4))
+                                       w->spr[l][(bank + b) * 8 + s], 4,
+                                       (int)l))
                            FAULT();
                   w->x[l][2] = sp;
                } else {
@@ -2443,7 +2727,7 @@ lp_lgpu_warp_run_slice_impl(struct lp_lgpu_warp_state *w,
                   for (unsigned b = 0; b < nbanks; b++)
                      for (unsigned s = 0; s < 8; s++, addr += 4) {
                         uint32_t v;
-                        if (!load_mem(w, addr, 4, false, false, &v))
+                        if (!load_mem(w, addr, 4, false, false, (int)l, &v))
                            FAULT();
                         w->spr[l][(bank + b) * 8 + s] = v;
                      }

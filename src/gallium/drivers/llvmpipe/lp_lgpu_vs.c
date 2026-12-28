@@ -1023,6 +1023,7 @@ lp_lgpu_vs_jit_func(struct draw_vs_jit_context *context,
       w.region_cache = -1;
       w.stack_gpu_base = stack_gpu;
       w.stack_stride = (uint32_t)stack_per_lane;
+      w.stack_lanes = LP_LGPU_WARP_WIDTH;
       w.local_stack_addr = stack_gpu;
       w.local_stack_host = stack;
       w.local_stack_size =
