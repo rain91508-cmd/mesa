@@ -361,19 +361,44 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
    struct lgpu_reg_entry *e = lgpu_reg_find(host);
    if (e && size > 0) {
       const uint32_t off = (uint32_t)(host - e->host);
-      if (off + size > e->size && e->gpu + e->span == lgpu_reg_next) {
-         /* The tail entry may grow into unassigned space. */
-         const uint32_t grown = lgpu_align_up((uint32_t)(off + size),
-                                              LP_LGPU_GPU_ALIGN);
+      if (off + size > e->size &&
+          (off + size <= e->span ||
+           e->gpu + e->span == lgpu_reg_next)) {
+         /* The containing entry grows to cover the range: within
+          * its span the GPU space is already reserved for it, and
+          * the tail entry may also grow into unassigned space.
+          * Growing keeps one GPU address for the bytes.  The
+          * within-span case is the sub-element descriptor: a
+          * 1-3 byte uniform buffer registers at its true size,
+          * its descriptor note extent rounds up to one element
+          * (num_elements 1, note size 4), and the shadow names
+          * this entry's address (gpu_addr_of first, for address
+          * equality) -- so the robust load of that element,
+          * which native serves from the host word, faulted in
+          * the interpreter against the 1-3 byte region and the
+          * warp's stores never ran (robustness oob_uniform_read
+          * range_1/3_bytes, first/fresh-address occurrence in a
+          * process; later occurrences reused a host address an
+          * earlier sized assign had already registered at 4
+          * bytes and passed).  Registering an overlapping entry
+          * instead, as before, backs the extent only at the new
+          * entry's address, not at the address the shadow
+          * published. */
+         uint32_t grown = lgpu_align_up((uint32_t)(off + size),
+                                        LP_LGPU_GPU_ALIGN);
+         if (grown < e->span)
+            grown = e->span;
          if (e->gpu + grown < LP_LGPU_GPU_SPACE_END) {
             const uintptr_t old_last =
                ((uintptr_t)e->host + e->size - 1) >>
                   LGPU_REG_PAGE_SHIFT;
+            const bool tail = e->gpu + e->span == lgpu_reg_next;
             e->size = (uint32_t)(off + size);
             e->span = grown;
             if (lgpu_reg_regions)
                lgpu_reg_regions[e - lgpu_reg].size = e->size;
-            lgpu_reg_next = e->gpu + grown;
+            if (tail)
+               lgpu_reg_next = e->gpu + grown;
             const uintptr_t new_last =
                ((uintptr_t)e->host + e->size - 1) >>
                   LGPU_REG_PAGE_SHIFT;
@@ -395,8 +420,8 @@ lgpu_reg_assign(const uint8_t *host, size_t size,
       return 0;
    }
    if (e && lgpu_debug_enabled())
-      /* A containing entry exists but cannot cover the range and
-       * is not the growable tail: a new overlapping entry is
+      /* A containing entry exists but cannot grow to cover the
+       * range: a new overlapping entry is
        * about to be registered.  Under host reuse this is the
        * onset shape (a stale small range inside a live larger
        * object); earliest-containing keeps naming the stale
