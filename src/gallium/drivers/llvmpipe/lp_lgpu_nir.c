@@ -1023,7 +1023,7 @@ emit_endpgm(struct lgpu_xlate *x)
 }
 
 /* Tex (S3), Landing 2 bank operand model, Landing 3 staging
- * (docs/spec/top/LGPU_SPR_RV32_Design.md section 2,
+ * (docs/records/LGPU_SPR_RV32_Design.md section 2,
  * docs/spec/top/LGPU_SPR_Slot_Table.md): operands are staged
  * into SPR banks through the
  * mapped window and results read back the same way. The bank

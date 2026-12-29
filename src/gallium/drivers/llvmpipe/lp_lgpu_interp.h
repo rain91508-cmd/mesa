@@ -71,7 +71,7 @@ struct lp_lgpu_warp_state;
  * for the descriptor-query group (Landing 2).
  *
  * Landing 2 bank operand model
- * (docs/spec/top/LGPU_SPR_RV32_Design.md section 2.1,
+ * (docs/records/LGPU_SPR_RV32_Design.md section 2.1,
  * docs/spec/top/LGPU_SPR_Slot_Table.md): for tex/stex/iatom,
  * dst_bank is the rd field (destination SPR bank), src_bank is
  * the rs2 field (source SPR bank), aux is the raw funct7 aux
