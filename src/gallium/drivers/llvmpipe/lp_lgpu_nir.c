@@ -4444,7 +4444,19 @@ lgpu_rfi_operand_bounded(struct lgpu_xlate *x, nir_def *def,
          return false;
       const unsigned slot = nir_intrinsic_base(ii) +
                             (unsigned)nir_src_as_uint(*io_off) / 4;
-      return slot < LGPU_MAX_SLOTS &&
+      /* in_interp_mode is -1 for a slot collect_io_info did not
+       * record -- the position slot (gl_FragCoord) among them,
+       * whose mode is never written. -1 has every bit set, so a
+       * bare FLAT mask test calls fragcoord-derived values flat:
+       * the helper-free scan then launched coverage lanes only
+       * for an implicit-derivative sample on fragcoord
+       * coordinates, the quad derivative collapsed to zero, and
+       * lod = fast_log2(0) / 2 + shader bias sampled level 0
+       * (pipeline sampler.max_sampler_lod_bias.shader_bias).
+       * Require a recorded flat mode, and never the position
+       * slot. */
+      return slot < LGPU_MAX_SLOTS && !x->in_is_position[slot] &&
+             x->in_interp_mode[slot] >= 0 &&
              (x->in_interp_mode[slot] & LGPU_INTERP_MODE_FLAT) != 0;
    }
    default:
